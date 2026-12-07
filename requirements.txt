@@ -2,3 +2,5 @@ PySide6-Essentials==6.8.1
 requests>=2.31.0
 nbtlib>=2.0.4
 pyinstaller>=6.0
+# PyInstaller 在 macOS 打包 .app 时需要 Pillow 把 PNG 图标自动转换为 .icns
+pillow>=10.0.0

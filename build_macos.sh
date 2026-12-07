@@ -22,7 +22,9 @@ python3 -m pip install --upgrade pip
 python3 -m pip install -r requirements.txt
 
 echo "[2/2] PyInstaller 打包（.app）..."
-ICON="SUCL.png"
+# macOS .app 只接受 .icns 作为图标；优先用 icns，缺失时回退 png（需 Pillow 自动转换）
+ICON="SUCL.icns"
+[ -f "$ICON" ] || ICON="SUCL.png"
 ICON_ARG=()
 if [ -f "$ICON" ]; then
     ICON_ARG=(--icon "$ICON")
