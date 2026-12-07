@@ -21,6 +21,8 @@ if errorlevel 1 goto :fail
 echo [2/2] PyInstaller 打包...
 python -m PyInstaller --noconfirm --onefile --windowed ^
     --icon SUCL.ico --name PCLDownloader ^
+    --add-data "SUCL.ico;." ^
+    --add-data "SUCL.png;." ^
     --hidden-import shiboken6 ^
     --hidden-import nbtlib ^
     --hidden-import requests ^
