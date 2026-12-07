@@ -1,0 +1,103 @@
+name: build-cross-platform
+
+# PySide6 / Python 应用无法在 Linux 上交叉编译出 Windows EXE：
+# PyInstaller 不是交叉编译器，Qt 库 / shiboken6 / Python 运行时均为平台专属二进制。
+# 因此三平台产物分别在 GitHub 各自的原生 runner 上打包：
+#   Windows  -> windows-latest  -> PCLDownloader.exe
+#   Linux    -> ubuntu-latest  -> PCLDownloader-linux
+#   macOS    -> macos-latest   -> PCLDownloader.app
+# 前置条件：仓库根目录已包含 main.py 与 SUCL.ico / SUCL.png。
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Build Windows EXE
+        run: >-
+          pyinstaller --noconfirm --onefile --windowed
+          --icon SUCL.ico --name PCLDownloader
+          --hidden-import shiboken6
+          --hidden-import nbtlib
+          --hidden-import requests
+          main.py
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PCLDownloader-windows
+          path: dist/PCLDownloader.exe
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Build Linux binary
+        run: >-
+          pyinstaller --noconfirm --onefile --windowed
+          --icon SUCL.png --name PCLDownloader-linux
+          --hidden-import shiboken6
+          --hidden-import nbtlib
+          --hidden-import requests
+          main.py
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PCLDownloader-linux
+          path: dist/PCLDownloader-linux
+
+  macos:
+    # macos-latest 当前为 Apple Silicon (arm64)；如需 Intel 包改为 macos-13。
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Build macOS app
+        run: >-
+          pyinstaller --noconfirm --onedir --windowed
+          --icon SUCL.png --name PCLDownloader
+          --hidden-import shiboken6
+          --hidden-import nbtlib
+          --hidden-import requests
+          main.py
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PCLDownloader-macos
+          path: dist/PCLDownloader.app
