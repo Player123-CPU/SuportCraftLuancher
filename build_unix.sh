@@ -33,6 +33,8 @@ fi
 python3 -m PyInstaller --noconfirm --onefile --windowed \
     "${ICON_ARG[@]}" \
     --name PCLDownloader \
+    --add-data "SUCL.png:." \
+    --add-data "SUCL.ico:." \
     --hidden-import shiboken6 \
     --hidden-import nbtlib \
     --hidden-import requests \
