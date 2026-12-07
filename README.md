@@ -1,61 +1,66 @@
-# SuportCraftLuancher
+# PCL 资源下载器
 
-PCL 风格 Minecraft 资源下载器（PySide6，Python 3.10+）。
+PCL 风格的 Minecraft 资源下载器，支持 MOD / 光影 / 材质包 / 整合包下载，兼容 PCL2 目录结构与版本隔离。
 
-## 功能
-- MOD / 光影 / 材质包 / 整合包下载，兼容 PCL2 目录结构与版本隔离
-- 存档管理、截图管理、版本管理
-- 账号：离线登录 + 微软正版登录（设备码流程）
-- 智能内存推荐、下载限速、主题与磨砂玻璃圆角界面
-- 缺失 Java 运行时自动下载、启动器在线更新
-- 跨平台：Windows / Linux / macOS
+## 自动构建（推荐）
 
-## 三个平台版本
+本仓库配置了 GitHub Actions，三平台产物自动构建，无需本地环境。
 
-| 平台 | 打包脚本 | 产物 | 说明 |
-| --- | --- | --- | --- |
-| Windows 10/11 | `build_windows.bat` | `dist\PCLDownloader.exe` | 见 `README_WINDOWS.md` |
-| Linux（x86_64 / ARM64） | `build_linux.sh` | `dist/PCLDownloader-linux` | 见 `README_LINUX.md` |
-| macOS（Intel / Apple Silicon） | `build_macos.sh` | `dist/PCLDownloader.app` | 见 `README_MACOS.md` |
+### 获取 Windows EXE（最常用）
 
-## 从源码运行
+1. 把代码 push 到 GitHub 仓库的 `main` 分支
+2. 打开仓库的 **Actions** 标签页
+3. 左侧点 **build-cross-platform**，右侧点 **Run workflow**（或等 push 自动触发）
+4. 等 `Windows EXE` 这个 job 变成绿色 ✅
+5. 点进这次运行，页面底部 **Artifacts** 区域下载 `PCLDownloader-windows`
+6. 解压得到 `PCLDownloader.exe`，双击运行
+
+### 发正式版本
+
+打 tag 会自动创建 Release 并附上三平台产物：
 
 ```bash
-pip install -r requirements.txt
-python main.py
+git tag v1.26.7
+git push origin v1.26.7
 ```
 
-## GitHub Actions 构建
+## 本地构建
 
-PySide6 / Python 应用**不能在 Linux 上交叉编译出 Windows EXE**：PyInstaller 不是交叉编译器，Qt 库、shiboken6 绑定、Python 运行时都是平台专属二进制。因此 `.github/workflows/build.yml` 在三个**原生 runner** 上分别打包：
+### Windows
 
-| Job | Runner | 产物 artifact |
-| --- | --- | --- |
-| `windows` | `windows-latest` | `PCLDownloader-windows`（`.exe`） |
-| `linux` | `ubuntu-latest` | `PCLDownloader-linux` |
-| `macos` | `macos-latest` | `PCLDownloader-macos`（`.app`） |
+双击 `build_windows.bat`，或在命令行运行：
 
-推送 `main` 或在 Actions 页手动触发即可。**流水线跑通的前提**：仓库根目录已包含 `main.py` 与 `SUCL.ico` / `SUCL.png`。
+```cmd
+python -m pip install -r requirements.txt
+pyinstaller --noconfirm --onefile --windowed --icon SUCL.ico --name PCLDownloader --add-data "SUCL.ico;." --add-data "SUCL.png;." --hidden-import shiboken6 --hidden-import nbtlib --hidden-import requests main.py
+```
 
-## 目录
+产物：`dist\PCLDownloader.exe`
 
-- `main.py` 主程序（三平台同源，各发行版仅锁定对应平台常量）
-- `requirements.txt` Python 依赖
-- `SUCL.ico` / `SUCL.png` 程序图标
-- `build_windows.bat` / `build_linux.sh` / `build_macos.sh` 各平台打包脚本
-- `README_WINDOWS.md` / `README_LINUX.md` / `README_MACOS.md` 分平台说明
+### Linux / macOS
 
-## 当前源码入库状态
+```bash
+chmod +x build_unix.sh && ./build_unix.sh
+```
 
-> 主程序 `main.py` 与图标二进制暂未通过当前在线连接器纳入仓库（连接器仅支持内联文本，无本地文件 / 二进制上传通道）。当前仓库已包含依赖清单、三平台打包脚本、分平台说明与三平台 CI 流水线。
->
-> 补齐主程序与图标的可选方式：
-> 1. 在本机配置勾选 `repo` 权限的 Personal Access Token 后用 `git push` 推送；
-> 2. 在 GitHub 网页端 `Add file → Upload files` 上传 `main.py` 与图标；
-> 3. 在已克隆仓库的设备上本机提交并推送。
+产物：`dist/PCLDownloader`
 
-## 已知限制
+## 为什么不能在 Linux 上编出 Windows EXE
 
-- 三版本均需在对应真实桌面复核：窗口磨砂 / 圆角、字体渲染、原生库（`.dll` / `.so` / `.dylib`）实际加载与游戏启动。
-- macOS 分发前需 `codesign` 签名并按需公证；`.dmg` 未自动生成。
-- Linux 分发包（`.AppImage` / `.deb`）需在对应系统另行打包。
+PyInstaller **不是交叉编译器**。它把「当前系统的 Python 解释器 + 依赖库」打包成可执行文件：
+
+- `PySide6-Essentials` 里是 Qt 的平台专属二进制（`.dll` / `.so` / `.dylib`）
+- `shiboken6` 是 C++ 绑定扩展，编译产物与平台强绑定
+- Python 运行时本身也分平台
+
+在 Linux 上跑 PyInstaller，只会产出 Linux ELF 文件，不可能变成 Windows PE 格式的 `.exe`。这不是配置问题，是工具链的物理边界。
+
+所以正确做法是：**每个平台在各自的原生环境构建**，也就是本仓库 workflow 的做法。
+
+## 依赖
+
+- Python 3.12（3.9-3.13 均兼容）
+- PySide6-Essentials 6.8.1
+- requests >= 2.31.0
+- nbtlib >= 2.0.4
+- pyinstaller >= 6.0
