@@ -1,0 +1,10150 @@
+# -*- coding: utf-8 -*-
+"""
+PCL 风格 Minecraft 资源下载器
+支持 MOD / 光影 / 材质包 / 整合包下载，兼容 PCL2 目录结构与版本隔离
+"""
+import sys
+import os
+import json
+import time
+import re
+import threading
+import shutil
+import shlex
+import uuid
+import hashlib
+import subprocess
+import platform
+import requests
+import nbtlib
+from nbtlib import Byte, Short, Int, Long, Float, String, Compound, List
+from pathlib import Path
+
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QLabel, QPushButton, QLineEdit, QComboBox, QScrollArea,
+    QFrame, QSizePolicy, QProgressBar, QFileDialog, QMessageBox,
+    QButtonGroup, QGraphicsEffect,
+    QCheckBox, QRadioButton, QTableWidget, QTableWidgetItem,
+    QSpinBox, QListWidget, QListWidgetItem, QInputDialog, QHeaderView,
+    QDialog, QGridLayout, QDialogButtonBox, QMenu, QToolTip, QSizeGrip
+)
+from PySide6.QtCore import (
+    Qt, QThread, Signal, QSize, QPoint, QTimer, QUrl, Property, QRect, QRectF, QEasingCurve
+)
+from PySide6.QtGui import (
+    QFont, QColor, QPixmap, QIcon, QCursor, QPainter, QPainterPath,
+    QDesktopServices, QBrush, QPen, QLinearGradient, QRegion, QImage
+)
+
+# ============ 全局配置 ============
+APP_NAME = "PCL 资源下载器"
+APP_VERSION = "1.26.7"
+PRIMARY_COLOR = "#0078D7"
+PRIMARY_HOVER = "#1B85D9"
+PRIMARY_DARK = "#0063B1"
+BG_COLOR = "#F2F3F5"
+CARD_BG = "#FFFFFF"
+TEXT_PRIMARY = "#1B1B1B"
+TEXT_SECONDARY = "#666666"
+NAV_BG = "#FFFFFF"
+NAV_SELECTED = "#E5F1FB"
+NAV_SELECTED_BG = "#0078D7"
+NAV_SELECTED_TEXT = "#FFFFFF"
+NAV_HOVER = "#F0F5FA"
+BORDER_COLOR = "#E5E5E5"
+SCROLL_HANDLE = "#C7CBD1"
+DISABLED_BTN = "#C8CCD2"
+TITLE_BAR_GRADIENT = "#0078D7"
+
+# 全局提示弹窗（QMessageBox）圆润卡片样式
+MSG_BOX_QSS = f"""
+QMessageBox {{
+    background: {CARD_BG};
+    border: 1px solid {BORDER_COLOR};
+    border-radius: 16px;
+    padding: 18px 20px;
+}}
+QMessageBox QLabel {{
+    color: {TEXT_PRIMARY};
+    font-size: 13px;
+    spacing: 10px;
+}}
+QMessageBox QPushButton {{
+    min-width: 92px;
+    min-height: 32px;
+    border: none;
+    border-radius: 10px;
+    padding: 0 20px;
+    background: {PRIMARY_COLOR};
+    color: #FFFFFF;
+    font-size: 12px;
+    font-weight: 600;
+}}
+QMessageBox QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
+QMessageBox QPushButton:pressed {{ background: {PRIMARY_DARK}; }}
+QMessageBox QPushButton:disabled {{ background: {DISABLED_BTN}; }}
+"""
+
+# ============ 平台探测（Windows / Linux / macOS 跨系统适配） ============
+IS_WIN = sys.platform.startswith("win")
+IS_MAC = sys.platform == "darwin"
+IS_LINUX = sys.platform.startswith("linux")
+# Minecraft 版本规则里的 OS 名：windows / linux / osx
+MC_OS_NAME = "windows" if IS_WIN else ("osx" if IS_MAC else "linux")
+# 规范架构：MC 规则用 x86_64 / arm64
+_mach = platform.machine().lower()
+IS_ARM = _mach in ("arm64", "aarch64", "arm")
+ARCH = "arm64" if IS_ARM else "x86_64"
+# Java 可执行文件名（Unix 无独立 javaw 子系统，回退 java）
+JAVA_EXE = "java.exe" if IS_WIN else "java"
+JAVAW_EXE = "javaw.exe" if IS_WIN else "java"
+# 本机原生库后缀
+NATIVE_EXT = (".dll",) if IS_WIN else (".dylib",) if IS_MAC else (".so",)
+# Adoptium API 用的 os / arch 标识
+ADOPTIUM_OS = "windows" if IS_WIN else ("mac" if IS_MAC else "linux")
+ADOPTIUM_ARCH = "aarch64" if IS_ARM else "x64"
+# natives classifier 键名与路径片段（windows / linux / osx）
+NATIVES_CLASSIFIER = "windows" if IS_WIN else ("osx" if IS_MAC else "linux")
+NATIVES_SLUG = "natives-" + NATIVES_CLASSIFIER
+# 自动更新 Release 资产按平台匹配的后缀；本地下载文件名后缀
+#
+# 注意：这里刻意不收 ".zip" / ".tar.gz"。
+# GitHub 会给每个 Release 自动附带 "Source code (zip)" 和 "Source code (tar.gz)"，
+# 后缀与源码包完全一致。若把它们放进匹配列表，Linux/macOS 客户端可能把
+# 源码包当成新版程序下载下来，替换后程序无法启动。
+RELEASE_ASSET_SUFFIXES = (
+    (".exe",) if IS_WIN
+    else (".dmg", ".pkg", ".app") if IS_MAC
+    else (".appimage", ".deb", ".rpm")
+)
+# 更新资产名必须以此前缀开头，避免误匹配同仓库里的其他可执行文件（如安装器、工具）
+UPDATE_ASSET_PREFIX = "pcldownloader"
+UPDATE_BIN_SUFFIX = ".exe" if IS_WIN else ".bin"
+
+
+def _pick_release_asset(assets):
+    """从 GitHub Release 资产列表里挑出当前平台的更新包。
+
+    规则（从严到宽，命中即返回）：
+      1. 文件名以 UPDATE_ASSET_PREFIX 开头，且后缀在当前平台白名单内
+      2. 排除明显的源码包（source / src / 仅含版本号无平台标识的归档）
+      3. 多个候选时，优先带 sha256 digest 的（可做完整性校验）
+
+    返回 (download_url, sha256_hex) 或 ("", "")。
+    """
+    suffix_ok, suffix_weak = [], []
+    for a in assets or []:
+        aname = str(a.get("name", "") or "")
+        low = aname.lower()
+        if not low:
+            continue
+        # 硬排除 GitHub 自动生成的源码包
+        if low.startswith("source code") or "source" in low or low.startswith("src"):
+            continue
+        if not low.startswith(UPDATE_ASSET_PREFIX):
+            continue
+        digest = str(a.get("digest") or "")
+        sha = ""
+        if digest.lower().startswith("sha256:"):
+            sha = digest.split(":", 1)[1].strip().lower()
+        url = a.get("browser_download_url") or ""
+        if not url:
+            continue
+        item = (url, sha)
+        if any(low.endswith(s) for s in RELEASE_ASSET_SUFFIXES):
+            suffix_ok.append(item)
+        else:
+            suffix_weak.append(item)
+    # 先选带校验的；都带校验则取第一个
+    for bucket in (suffix_ok, suffix_weak):
+        if not bucket:
+            continue
+        verified = [x for x in bucket if x[1]]
+        return verified[0] if verified else bucket[0]
+    return "", ""
+
+
+def _is_expected_binary(path):
+    """检查文件头，确认下载物是当前平台的可执行文件而非源码压缩包。
+
+    只读前 8 个字节，开销可忽略：
+      Windows -> "MZ" (PE)
+      Linux   -> 0x7F 'E' 'L' 'F'
+      macOS   -> Mach-O (FEEDFACE / FEEDFACF / CAFEBABE) 或 .app/.dmg 归档
+    """
+    try:
+        with open(path, "rb") as f:
+            head = f.read(8)
+        if len(head) < 4:
+            return False
+        if IS_WIN:
+            return head[:2] == b"MZ"
+        if IS_LINUX:
+            return head[:4] == b"\x7fELF"
+        # macOS：可能是 Mach-O 可执行文件，也可能是 dmg / zip 归档
+        if head[:4] in (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf",
+                        b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",
+                        b"\xca\xfe\xba\xbe"):
+            return True
+        return head[:4] in (b"PK\x03\x04", b"koly")
+    except Exception:
+        return False
+
+# 架构别名：版本规则里 64 位可能写成 x86_64/x64，arm 写成 arm64/aarch64
+_ARCH_ALIAS = {"x86_64": ("x86_64", "x64"), "arm64": ("arm64", "aarch64", "arm")}
+
+
+def _arch_rule_match(arch):
+    """版本规则里的架构条件是否匹配当前机器；空条件视为匹配。"""
+    if not arch:
+        return True
+    return str(arch).lower() in _ARCH_ALIAS[ARCH]
+
+# ============ 用户设置（按平台持久化到各自配置目录） ============
+_home = Path.home()
+if IS_WIN:
+    CONFIG_DIR = Path(os.environ.get("APPDATA") or str(_home)) / "PCLDownloader"
+elif IS_MAC:
+    CONFIG_DIR = _home / "Library" / "Application Support" / "PCLDownloader"
+else:
+    CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or str(_home / ".config")) / "PCLDownloader"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+# 自动下载的内置 Java 运行时存放目录
+RUNTIME_DIR = CONFIG_DIR / "runtime"
+
+
+def _java_download_urls():
+    """按当前平台返回自动下载的 JRE 候选源。
+
+    Windows 沿用 Temurin 25 win-x64 zip（含加速代理 + 官方 API + 微软 JDK）；
+    Linux / macOS 走 Adoptium 官方 API，按 os/arch 取对应 tar.gz/zip。
+    """
+    if IS_WIN:
+        _jre = ("https://github.com/adoptium/temurin25-binaries/releases/download/"
+                "jdk-25.0.5.1%2B2/OpenJDK25U-jre_x64_windows_hotspot_25.0.5.1_2.zip")
+        return [
+            "https://ghfast.top/" + _jre,
+            "https://gh-proxy.com/" + _jre,
+            "https://ghproxy.net/" + _jre,
+            "https://api.adoptium.net/v3/binary/latest/25/ga/windows/x64/jre/hotspot/normal/eclipse",
+            "https://aka.ms/download-jdk/microsoft-jdk-25-windows-x64.zip",
+        ]
+    api = (f"https://api.adoptium.net/v3/binary/latest/25/ga/"
+           f"{ADOPTIUM_OS}/{ADOPTIUM_ARCH}/jre/hotspot/normal/eclipse")
+    return [api]
+
+
+JAVA_DOWNLOAD_URLS = _java_download_urls()
+
+
+def _java_search_roots():
+    """按平台返回常见 JDK/JRE 安装根目录（仅用于兜底扫描，不覆盖 JAVA_HOME / PATH）。"""
+    if IS_WIN:
+        return [Path(r"C:\Program Files\Java"), Path(r"C:\Program Files (x86)\Java"),
+                Path(r"C:\Program Files\Eclipse Adoptium"), Path(r"C:\Program Files\Microsoft"),
+                Path(r"C:\Program Files\Zulu"), Path(r"C:\Program Files\Amazon Corretto")]
+    if IS_MAC:
+        return [Path("/Library/Java/JavaVirtualMachines"), Path("/System/Library/Java/JavaVirtualMachines"),
+                Path("/opt/homebrew/Cellar/openjdk"), Path("/usr/local/Cellar/openjdk")]
+    return [Path("/usr/lib/jvm"), Path("/usr/java"), Path("/opt/java"), Path("/usr/lib64/jvm")]
+
+# 自动更新：GitHub 仓库（owner/name），可在设置页覆盖；留空则不检查更新
+UPDATE_DIR = CONFIG_DIR / "update"
+UPDATE_REPO_API = "https://api.github.com/repos/{repo}/releases/latest"
+
+CONFIG = {
+    "minecraft_dir": "",        # 空则自动检测
+    "theme": "tech",            # tech / dark / light
+    "accent": "cyan",           # cyan / blue / green / purple / orange / pink
+    "asset_threads": 24,        # 资源下载并发线程
+    "source_mode": "auto",      # auto 智能测速 / mirror 国内镜像 / official 官方源
+    "download_assets": True,    # 下载完整资源（关闭则仅核心文件，需 PCL 补全）
+    "default_loader": "vanilla",  # MC 下载页默认加载器
+    "retries": 2,               # 每个下载源失败后的重试次数（1-3）
+    "connect_timeout": 8,       # 连接超时（秒）
+    "preload_on_start": True,   # 启动时后台预加载版本清单与热门资源
+    "verify_assets": True,      # 下载资源后校验 SHA1，损坏自动重下
+    "prefer_mirror": True,      # 旧字段，仅用于兼容老配置，不再直接控制选源
+    "memory_mb": 2048,          # 手动模式下游戏最大内存（MB）
+    "memory_mode": "auto",      # auto 智能推荐 / manual 手动档位
+    "speed_limit_kbps": 0,      # 下载总限速 KB/s，0 表示不限速
+    # ---- 启动自定义 ----
+    "game_width": 854,          # 游戏窗口宽
+    "game_height": 480,         # 游戏窗口高
+    "jvm_extra": "",            # 附加 JVM 参数（空格分隔，原样追加）
+    "close_on_launch": False,   # 启动游戏后关闭启动器
+    # ---- 背景图 ----
+    "bg_enabled": False,        # 是否启用自定义背景图
+    "bg_image": "",             # 背景图本地路径
+    "bg_opacity": 0.35,         # 背景图不透明度 0.1–1.0
+    "bg_mode": "cover",         # 填充方式：cover 封面裁切 / contain 完整适应 / stretch 拉伸填满
+    "bg_scrim": 0.25,           # 背景压暗强度 0–0.6，保证文字可读
+    "update_repo": "Player123-CPU/SuportCraftLuancher",  # GitHub 更新仓库 owner/name，留空不检查更新
+}
+
+
+def load_config():
+    data = {}
+    try:
+        if CONFIG_FILE.exists():
+            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if k in CONFIG:
+                        CONFIG[k] = v
+    except Exception:
+        pass
+    # 兼容旧版「prefer_mirror」布尔：仅当老配置文件里确实有该字段、
+    # 且没有显式 source_mode 时，才把旧布尔映射为镜像/官方；全新安装保留默认 auto
+    if "source_mode" not in data and "prefer_mirror" in data:
+        CONFIG["source_mode"] = "mirror" if data.get("prefer_mirror", True) else "official"
+    if CONFIG.get("source_mode") not in ("auto", "mirror", "official"):
+        CONFIG["source_mode"] = "auto"
+    return CONFIG
+
+
+def save_config():
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        CONFIG_FILE.write_text(json.dumps(CONFIG, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def cfg_int(key, default, lo, hi):
+    """读取整型配置并钳制到 [lo, hi]，防止配置文件里的非法值影响下载"""
+    try:
+        v = int(CONFIG.get(key, default))
+        return max(lo, min(hi, v))
+    except Exception:
+        return default
+
+
+# ============ 内存智能推荐（参考 PCL2 / PiancraftLauncher） ============
+def detect_physical_memory_mb():
+    """返回整机物理内存（MB）。Windows 走 GlobalMemoryStatusEx，类 Unix 读 sysconf，失败回退 8192。"""
+    try:
+        if IS_WIN:
+            import ctypes
+
+            class _MemStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            ms = _MemStatus()
+            ms.dwLength = ctypes.sizeof(_MemStatus)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms))
+            return int(ms.ullTotalPhys // (1024 * 1024))
+        total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        return int(total // (1024 * 1024))
+    except Exception:
+        return 8192
+
+
+def recommend_memory_mb(total_mb=None):
+    """按整机内存分档推荐游戏最大堆内存：给系统预留至少 1.5GB，封顶 8GB。"""
+    total = detect_physical_memory_mb() if total_mb is None else int(total_mb)
+    usable = total - 1536
+    if usable <= 1024:
+        rec = 1024
+    elif usable <= 1792:
+        rec = 1536
+    elif usable <= 2560:
+        rec = 2048
+    elif usable <= 3584:
+        rec = 3072
+    elif usable <= 5120:
+        rec = 4096
+    else:
+        rec = 6144
+    return max(512, min(rec, 8192, usable))
+
+
+def resolve_memory_mb(memory_mb=None):
+    """解析本次启动实际使用的内存上限：显式传入优先；自动模式按整机推荐，手动模式用配置档位。"""
+    if memory_mb is not None:
+        return max(512, min(16384, int(memory_mb)))
+    if CONFIG.get("memory_mode", "auto") == "auto":
+        return recommend_memory_mb()
+    return cfg_int("memory_mb", 2048, 512, 16384)
+
+
+def human_size(nbytes):
+    """字节数转易读文本（B/KB/MB/GB）。"""
+    try:
+        n = float(nbytes or 0)
+    except Exception:
+        return "0 B"
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+def dir_size(path):
+    """递归统计目录大小（字节），不可读项按 0 计。"""
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(path):
+            for f in files:
+                try:
+                    total += (Path(root) / f).stat().st_size
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return total
+
+
+# ============ 全局下载限速（令牌桶，0 不限速） ============
+_rate_lock = threading.Lock()
+_rate_bucket = {"bytes": 0.0, "ts": time.time()}
+
+
+def _rate_throttle(nbytes):
+    limit_bps = cfg_int("speed_limit_kbps", 0, 0, 100000) * 1024
+    if limit_bps <= 0:
+        return
+    now = time.time()
+    with _rate_lock:
+        window = now - _rate_bucket["ts"]
+        if window >= 1.0:
+            _rate_bucket["bytes"] = 0.0
+            _rate_bucket["ts"] = now
+        allowed = limit_bps * window
+        if _rate_bucket["bytes"] > allowed:
+            time.sleep(min(1.0, (_rate_bucket["bytes"] - allowed) / limit_bps))
+        _rate_bucket["bytes"] += nbytes
+
+
+# ============ 账号体系：离线登录 + 微软正版登录 ============
+ACCOUNTS_FILE = CONFIG_DIR / "accounts.json"
+
+
+class AuthError(Exception):
+    """账号登录/启动相关的可读错误"""
+
+
+def offline_uuid(name: str) -> str:
+    """离线账号 UUID：与原版离线模式一致的 Java nameUUIDFromBytes 算法（MD5 v3）"""
+    digest = hashlib.md5(("OfflinePlayer:" + str(name)).encode("utf-8")).digest()
+    b = bytearray(digest)
+    b[6] = (b[6] & 0x0F) | 0x30   # version 3
+    b[8] = (b[8] & 0x3F) | 0x80   # RFC 4122 variant
+    return str(uuid.UUID(bytes=bytes(b)))
+
+
+def load_accounts():
+    """读取本地账号表；结构 {"current": uuid, "accounts": [...]}"""
+    data = {"current": "", "accounts": []}
+    try:
+        if ACCOUNTS_FILE.exists():
+            raw = json.loads(ACCOUNTS_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                data["current"] = raw.get("current", "") or ""
+                data["accounts"] = raw.get("accounts") or []
+    except Exception:
+        pass
+    if not isinstance(data["accounts"], list):
+        data["accounts"] = []
+    return data
+
+
+def save_accounts(data):
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        ACCOUNTS_FILE.write_text(
+            json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def find_account(uuid_str):
+    data = load_accounts()
+    for acc in data["accounts"]:
+        if str(acc.get("uuid")) == str(uuid_str):
+            return acc
+    return None
+
+
+def current_account():
+    data = load_accounts()
+    acc = find_account(data.get("current", ""))
+    if acc is None and data["accounts"]:
+        acc = data["accounts"][0]
+    return acc
+
+
+def upsert_account(acc):
+    """新增或覆盖账号，并把它设为当前账号；返回账号 dict"""
+    data = load_accounts()
+    uuid_str = str(acc.get("uuid") or "")
+    idx = next((i for i, a in enumerate(data["accounts"])
+                if str(a.get("uuid")) == uuid_str), -1)
+    if idx >= 0:
+        data["accounts"][idx] = acc
+    else:
+        data["accounts"].append(acc)
+    data["current"] = uuid_str
+    save_accounts(data)
+    return acc
+
+
+def remove_account(uuid_str):
+    data = load_accounts()
+    data["accounts"] = [a for a in data["accounts"]
+                        if str(a.get("uuid")) != str(uuid_str)]
+    if data["current"] == str(uuid_str):
+        data["current"] = data["accounts"][0].get("uuid", "") if data["accounts"] else ""
+    save_accounts(data)
+
+
+def select_account(uuid_str):
+    data = load_accounts()
+    if any(str(a.get("uuid")) == str(uuid_str) for a in data["accounts"]):
+        data["current"] = str(uuid_str)
+        save_accounts(data)
+
+
+def make_offline_account(name: str):
+    name = str(name or "").strip()
+    if not name:
+        raise AuthError("请输入离线昵称")
+    if not re.fullmatch(r"[A-Za-z0-9_\u4e00-\u9fa5]{2,16}", name):
+        raise AuthError("昵称需为 2-16 位中英文、数字或下划线")
+    return {
+        "type": "offline",
+        "name": name,
+        "uuid": offline_uuid(name),
+        "mc_token": "",
+        "ms_refresh": "",
+        "ms_access": "",
+        "expires_at": 0,
+        "skin_url": "",
+    }
+
+
+# ---------- 微软正版登录：设备码流程 → Xbox Live → XSTS → Minecraft ----------
+MS_CLIENT_ID = "4a07b708-b86d-4365-a55f-f4f23ecb85ab"
+MS_SCOPE = "XboxLive.signin offline_access openid profile email"
+MS_DEVICE_CODE_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode"
+MS_TOKEN_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+XBL_AUTH_URL = "https://user.auth.xboxlive.com/user/authenticate"
+XSTS_AUTH_URL = "https://xsts.auth.xboxlive.com/xsts/authorize"
+MC_LOGIN_URL = "https://api.minecraftservices.com/authentication/login_with_xbox"
+MC_PROFILE_URL = "https://api.minecraftservices.com/minecraft/profile"
+
+_XSTS_ERRORS = {
+    2148916233: "该账号没有 Xbox Live 档案，请先在 xbox.com 注册后重试",
+    2148916235: "该账号已被 Xbox Live 封禁",
+    2148916236: "该账号需要成年身份验证",
+    2148916238: "该账号未满 18 岁，需要家长同意",
+}
+
+
+def _ms_post(url, **kw):
+    return HTTP_SESSION.post(url, timeout=30, **kw)
+
+
+def ms_start_device_code():
+    """第一步：向微软申请设备码（用户在浏览器里登录并输入短码）"""
+    try:
+        r = _ms_post(MS_DEVICE_CODE_URL,
+                     data={"client_id": MS_CLIENT_ID, "scope": MS_SCOPE},
+                     headers={"Content-Type": "application/x-www-form-urlencoded"})
+        r.raise_for_status()
+        return r.json()
+    except requests.exceptions.RequestException as e:
+        raise AuthError(f"无法获取登录码：{str(e)[:110]}")
+
+
+def ms_poll_device_code(device, should_stop=None):
+    """第二步：轮询令牌端点，等待用户在浏览器完成授权"""
+    device_code = device.get("device_code")
+    interval = max(int(device.get("interval", 5) or 5), 5)
+    expires_in = int(device.get("expires_in", 900) or 900)
+    max_attempts = max(1, expires_in // interval)
+    for _ in range(max_attempts):
+        if should_stop and should_stop():
+            raise AuthError("登录已取消")
+        try:
+            r = _ms_post(MS_TOKEN_URL, data={
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                "client_id": MS_CLIENT_ID,
+                "device_code": device_code,
+            }, headers={"Content-Type": "application/x-www-form-urlencoded"})
+        except requests.exceptions.RequestException:
+            time.sleep(interval)
+            continue
+        if r.status_code == 200:
+            return r.json()
+        try:
+            err = r.json().get("error")
+            desc = r.json().get("error_description") or err
+        except Exception:
+            raise AuthError(f"令牌响应异常（HTTP {r.status_code}）")
+        if err in ("authorization_pending", "slow_down"):
+            if err == "slow_down":
+                interval += 5
+            time.sleep(interval)
+            continue
+        raise AuthError(f"登录未通过：{desc or err}")
+    raise AuthError("授权超时，请在 15 分钟内完成浏览器登录")
+
+
+def _xbl_exchange(ms_access_token):
+    for ticket in (f"d={ms_access_token}", ms_access_token):
+        try:
+            r = _ms_post(XBL_AUTH_URL, json={
+                "Properties": {"AuthMethod": "RPS", "SiteName": "user.auth.xboxlive.com",
+                                "RpsTicket": ticket},
+                "RelyingParty": "http://auth.xboxlive.com", "TokenType": "JWT",
+            }, headers={"Content-Type": "application/json", "Accept": "application/json"})
+            r.raise_for_status()
+            return r.json()
+        except requests.exceptions.HTTPError:
+            continue
+    raise AuthError("Xbox Live 认证失败，请检查网络后重试")
+
+
+def _xsts_exchange(xbl_token):
+    try:
+        r = _ms_post(XSTS_AUTH_URL, json={
+            "Properties": {"SandboxId": "RETAIL", "UserTokens": [xbl_token]},
+            "RelyingParty": "rp://api.minecraftservices.com/", "TokenType": "JWT",
+        }, headers={"Content-Type": "application/json", "Accept": "application/json"})
+        r.raise_for_status()
+        return r.json()
+    except requests.exceptions.HTTPError:
+        try:
+            body = r.json()
+            xerr = body.get("XErr")
+            raise AuthError(_XSTS_ERRORS.get(xerr) or body.get("Message") or "XSTS 授权失败")
+        except AuthError:
+            raise
+        except Exception:
+            raise AuthError("XSTS 授权失败（账号区域或年龄受限）")
+
+
+def ms_exchange_to_account(ms_access_token, ms_refresh_token=None):
+    """第三步起：Xbox Live → XSTS → 服务令牌 → 玩家档案，组装成本地账号"""
+    xbl = _xbl_exchange(ms_access_token)
+    xbl_token = xbl["Token"]
+    user_hash = xbl["DisplayClaims"]["xui"][0]["uhs"]
+    xsts = _xsts_exchange(xbl_token)
+    xsts_token = xsts["Token"]
+
+    try:
+        mc = _ms_post(MC_LOGIN_URL,
+                      json={"identityToken": f"XBL3.0 x={user_hash};{xsts_token}"},
+                      headers={"Content-Type": "application/json"})
+        mc.raise_for_status()
+        mc_data = mc.json()
+    except requests.exceptions.HTTPError:
+        raise AuthError("Minecraft 服务登录失败（应用注册或网络受限）")
+
+    mc_token = mc_data.get("access_token", "")
+    try:
+        pr = HTTP_SESSION.get(MC_PROFILE_URL,
+                              headers={"Authorization": f"Bearer {mc_token}"}, timeout=30)
+        if pr.status_code == 404:
+            raise AuthError("该微软账号未购买 Minecraft 或尚未创建角色")
+        pr.raise_for_status()
+        profile = pr.json()
+    except AuthError:
+        raise
+    except requests.exceptions.RequestException:
+        raise AuthError("获取玩家档案失败，请稍后重试")
+
+    raw_uuid = str(profile.get("id") or "")
+    # 微软返回的 UUID 不带横杠，补成标准 8-4-4-4-12 格式
+    if len(raw_uuid) == 32 and "-" not in raw_uuid:
+        uuid_str = str(uuid.UUID(raw_uuid))
+    else:
+        uuid_str = raw_uuid
+    skins = profile.get("skins") or []
+    return {
+        "type": "microsoft",
+        "name": profile.get("name") or "",
+        "uuid": uuid_str,
+        "mc_token": mc_token,
+        "ms_refresh": ms_refresh_token or "",
+        "ms_access": ms_access_token,
+        "xsts": xsts_token,
+        "expires_at": int(time.time()) + int(mc_data.get("expires_in", 86400) or 86400),
+        "skin_url": (skins[0].get("url") if skins else ""),
+    }
+
+
+def ms_refresh_account(refresh_token):
+    """用刷新令牌静默续期，失败时抛 AuthError（需重新走设备码登录）"""
+    if not refresh_token:
+        raise AuthError("缺少刷新令牌，请重新登录")
+    try:
+        r = _ms_post(MS_TOKEN_URL, data={
+            "grant_type": "refresh_token", "client_id": MS_CLIENT_ID,
+            "refresh_token": refresh_token, "scope": MS_SCOPE,
+        }, headers={"Content-Type": "application/x-www-form-urlencoded"})
+        r.raise_for_status()
+        tok = r.json()
+    except requests.exceptions.RequestException:
+        raise AuthError("刷新令牌失效或网络不可用，请重新登录")
+    new_refresh = tok.get("refresh_token", refresh_token)
+    return ms_exchange_to_account(tok["access_token"], new_refresh)
+
+
+# ============ 主题 ============
+THEME_VALUES = {
+    "light": {
+        "BG_COLOR": "#F2F3F5", "CARD_BG": "#FFFFFF", "TEXT_PRIMARY": "#1B1B1B",
+        "TEXT_SECONDARY": "#666666", "NAV_BG": "#FFFFFF", "NAV_HOVER": "#F0F5FA",
+        "BORDER_COLOR": "#E5E5E5", "SCROLL_HANDLE": "#C7CBD1", "DISABLED_BTN": "#C8CCD2",
+    },
+    "dark": {
+        "BG_COLOR": "#1E1F22", "CARD_BG": "#2B2D31", "TEXT_PRIMARY": "#E9EAEC",
+        "TEXT_SECONDARY": "#9BA1A8", "NAV_BG": "#232428", "NAV_HOVER": "#2E3136",
+        "BORDER_COLOR": "#3A3D43", "SCROLL_HANDLE": "#4A4D52", "DISABLED_BTN": "#3A3D43",
+    },
+    # 科技深空：近黑底 + 冷青强调，卡片有微弱冷色描边，整体偏“舱内仪表盘”质感
+    "tech": {
+        "BG_COLOR": "#0B0E14", "CARD_BG": "#141A24", "TEXT_PRIMARY": "#E6EDF7",
+        "TEXT_SECONDARY": "#7F8FA6", "NAV_BG": "#0E131C", "NAV_HOVER": "#18202D",
+        "BORDER_COLOR": "#1F2A3A", "SCROLL_HANDLE": "#2C3A4E", "DISABLED_BTN": "#222C3A",
+    },
+}
+
+# 主题色: (主色, hover, 按下, 浅色高亮底, 深色高亮底)
+ACCENTS = {
+    "blue": ("#0078D7", "#1B85D9", "#0063B1", "#E5F1FB", "#2F3B4A"),
+    "green": ("#00A467", "#12B97A", "#008552", "#E3F6EE", "#26382F"),
+    "purple": ("#7C4DFF", "#8F67FF", "#6636D9", "#EFEAFF", "#332D4A"),
+    "orange": ("#F08A24", "#FF9B3D", "#D0731A", "#FEF0E2", "#3D3226"),
+    "pink": ("#E1467C", "#F05C90", "#C13368", "#FCE7EF", "#3A2830"),
+    # 科技青：偏青蓝，深色底下最亮眼
+    "cyan": ("#00C2D1", "#2FD8E5", "#009BA8", "#E0F9FB", "#173B40"),
+}
+
+# ============ 设计令牌（统一体系；亮色/深色共用同一套圆角、间距、层级、动画规则） ============
+# 字体栈：优先中英文等宽/几何无衬线，Windows 上 Consolas 有很好的技术感
+FONT_UI = '"HarmonyOS Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif'
+FONT_MONO = '"JetBrains Mono", "Cascadia Code", "Consolas", "SF Mono", monospace'
+
+# --- 圆角档位：窗口 > 大面板 > 卡片 > 按钮/输入 > 小标签，全站不混用直角/碎圆角 ---
+RADIUS_XS = 6
+RADIUS_SM = 8
+RADIUS_MD = 12
+RADIUS_LG = 16
+WINDOW_RADIUS = 18          # 主窗口四角圆角半径（主流软件窗体质感）
+RADIUS_BUTTON = RADIUS_SM
+RADIUS_INPUT = RADIUS_SM
+RADIUS_CARD = RADIUS_MD
+RADIUS_PANEL = RADIUS_LG
+
+# --- 间距档位 ---
+SP_XS, SP_SM, SP_MD, SP_LG, SP_XL = 4, 8, 12, 16, 20
+
+# --- 字号层级：辅助 > 正文 > 小节 > 标题 > 大标题 ---
+FS_CAP, FS_SM, FS_BODY, FS_MD, FS_TITLE, FS_H = 10, 11, 12, 13, 14, 16
+
+# --- 动画时长（ms）：快速反馈 / 普通过渡 / 弹性 / 慢速 ---
+DUR_FAST, DUR_NORMAL, DUR_SPRING, DUR_SLOW = 100, 160, 280, 420
+ANIM_FAST, ANIM_NORMAL, ANIM_SLOW = DUR_FAST, DUR_SPRING, DUR_SLOW  # 旧名别名，保持兼容
+SPRING_MAX_SCALE = 1.06     # 弹性回弹上限，scale 不得超过 1.06
+
+# --- 缓动曲线键名（映射到 QEasingCurve，见下方 EASING） ---
+EASE_STD = "std"            # 普通过渡 cubic-bezier(0.25, 0.8, 0.25, 1)
+EASE_LIGHT = "light"        # 轻微弹性 cubic-bezier(0.34, 1.56, 0.64, 1)
+EASE_TECH = "tech"          # 科技微弹 cubic-bezier(0.2, 0.9, 0.3, 1.2)
+EASE_ENTER = "enter"        # 弹性进入 cubic-bezier(0.3, 1.6, 0.5, 1)
+
+# --- 磨砂材质层级（透明度档位；Qt 无 CSS backdrop-filter，用分层半透明填充等效磨砂） ---
+# 每组 (浅色主题 alpha, 深色主题 alpha)，按层级固定，不允许组件随手写不同数值
+MAT_ALPHA = {
+    "nav":      (30, 34),    # 高透磨砂：标题栏 / 侧边导航 / 顶部栏，明显透出背景
+    "panel":    (72, 84),    # 普通卡片 / 列表项 / 分区容器，中等磨砂
+    "overlay":  (150, 168),   # 弹窗 / 菜单 / tooltip / 输入框，更实以保证文字清晰
+    "button":   (40, 48),    # 按钮 / 开关 / 选中项等交互元素的半透明底
+}
+
+# --- 柔和投影层级（QSS 不支持 box-shadow，预留阴影参数供自绘/后续原生实现使用） ---
+SHADOW_CARD = "0 2px 8px rgba(0,0,0,0.10)"
+SHADOW_MENU = "0 6px 20px rgba(0,0,0,0.18)"
+SHADOW_DIALOG = "0 12px 36px rgba(0,0,0,0.26)"
+
+
+def _hex_to_rgb(h):
+    """#RRGGBB -> (r, g, b)，非法输入回退白色。"""
+    try:
+        s = str(h).lstrip("#")
+        if len(s) == 3:
+            s = "".join(c * 2 for c in s)
+        return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+    except Exception:
+        return (255, 255, 255)
+
+
+def apply_theme(theme=None, accent=None):
+    """把主题与主题色写入全局颜色常量（必须在创建界面之前调用）"""
+    global PRIMARY_COLOR, PRIMARY_HOVER, PRIMARY_DARK, BG_COLOR, CARD_BG
+    global TEXT_PRIMARY, TEXT_SECONDARY, NAV_BG, NAV_SELECTED, NAV_HOVER
+    global BORDER_COLOR, TITLE_BAR_GRADIENT, NAV_SELECTED_BG, NAV_SELECTED_TEXT
+
+    theme = theme or CONFIG.get("theme", "tech")
+    accent = accent or CONFIG.get("accent", "cyan")
+    if theme not in THEME_VALUES:
+        theme = "tech"
+    if accent not in ACCENTS:
+        accent = "cyan"
+
+    vals = THEME_VALUES[theme]
+    for key, val in vals.items():
+        globals()[key] = val
+
+    p, ph, pd, light_hl, dark_hl = ACCENTS[accent]
+    PRIMARY_COLOR, PRIMARY_HOVER, PRIMARY_DARK = p, ph, pd
+    TITLE_BAR_GRADIENT = p
+    NAV_SELECTED = light_hl if theme == "light" else dark_hl
+    # 科技主题下高亮底需要带一点主题色倾向，纯灰会显得脏
+    if theme == "tech":
+        rgb = _hex_to_rgb(p)
+        NAV_SELECTED = _rgba(rgb[0], rgb[1], rgb[2], 30)
+    NAV_SELECTED_BG = p
+    NAV_SELECTED_TEXT = "#FFFFFF"
+    return theme, accent
+
+
+# ============ 背景透明 / 磨砂面板配色 ============
+def _bg_on():
+    """是否启用了有效的自定义背景图。"""
+    return bool(CONFIG.get("bg_enabled") and CONFIG.get("bg_image"))
+
+
+def _is_dark_theme():
+    return str(CONFIG.get("theme", "tech")) in ("dark", "tech")
+
+
+def _rgba(r, g, b, a):
+    return f"rgba({r},{g},{b},{a})"
+
+
+def container_bg():
+    """内容大容器底色：启用背景时透明，让底层背景图透出；否则用主题底色。"""
+    return "transparent" if _bg_on() else BG_COLOR
+
+
+def soft_surface_bg():
+    """工具栏 / 状态栏等软面板底色：背景开启时完全透明，把位置留给背景图。"""
+    if not _bg_on():
+        return BG_COLOR
+    return "transparent"
+
+
+def card_surface_bg():
+    """卡片底色：背景开启时为更透的半透明磨砂（按主题取白/深灰），关闭时用纯色卡片底。"""
+    return _frost("panel", (255, 255, 255), (36, 38, 43), CARD_BG)
+
+
+# ============ 缓动曲线映射（统一 Q 弹参数，避免各处随手选曲线） ============
+EASING = {
+    EASE_STD: QEasingCurve.OutCubic,      # 普通过渡
+    EASE_LIGHT: QEasingCurve.OutBack,    # 轻微弹性
+    EASE_TECH: QEasingCurve.OutQuart,    # 科技微弹
+    EASE_ENTER: QEasingCurve.OutBack,    # 弹性进入
+}
+
+
+def easing_curve(key=EASE_STD):
+    return EASING.get(key, QEasingCurve.OutCubic)
+
+
+def _frost(level, light_rgb, dark_rgb, fallback):
+    """按材质层级返回半透明磨砂底色；未启用自定义背景时回退纯色 fallback。"""
+    if not _bg_on():
+        return fallback
+    light = not _is_dark_theme()
+    rgb = light_rgb if light else dark_rgb
+    alpha = MAT_ALPHA[level][0] if light else MAT_ALPHA[level][1]
+    return _rgba(rgb[0], rgb[1], rgb[2], alpha)
+
+
+def nav_surface_bg():
+    """标题栏 / 侧边导航 / 顶部栏：高透磨砂，明显透出背景。"""
+    return _frost("nav", (255, 255, 255), (20, 21, 24), NAV_BG)
+
+
+def overlay_surface_bg():
+    """弹窗 / 右键菜单 / 下拉菜单 / tooltip：更实的磨砂，优先保证文字与操作清晰。"""
+    return _frost("overlay", (255, 255, 255), (30, 32, 37), CARD_BG)
+
+
+def input_surface_bg():
+    """输入框 / 下拉框 / 复选框底板：介于卡片与浮层之间，可读且不突兀。"""
+    return _frost("overlay", (248, 249, 251), (34, 36, 41), CARD_BG)
+
+
+def button_surface_bg():
+    """按钮 / 开关 / 选中项等交互元素的半透明底色。"""
+    return _frost("button", (255, 255, 255), (38, 40, 45), CARD_BG)
+
+
+def build_global_qss():
+    """全局基础控件样式：统一圆角档位、描边、材质层级与 default/hover/pressed/focus/selected/disabled 状态。
+
+    技术说明：Qt 没有 CSS 的 backdrop-filter，这里的“磨砂”用分层半透明填充等效；
+    真实高斯模糊需要平台原生后端（Win11 Mica/Acrylic），当前未假装支持。
+    各页面内联样式会覆盖对应控件，本 QSS 主要补齐原生类型的默认态、浮层与控件状态。
+    """
+    return f"""
+    * {{ outline: none; }}
+
+    QPushButton {{
+        background: {button_surface_bg()};
+        color: {TEXT_PRIMARY};
+        border: 1px solid {BORDER_COLOR};
+        border-radius: {RADIUS_BUTTON}px;
+        padding: 6px 14px;
+        font-size: {FS_BODY}px;
+    }}
+    QPushButton:hover {{ border: 1px solid {PRIMARY_HOVER}; background: {NAV_HOVER}; }}
+    QPushButton:pressed {{ background: {BORDER_COLOR}; }}
+    QPushButton:focus {{ border: 1px solid {PRIMARY_COLOR}; }}
+    QPushButton:disabled {{ background: {DISABLED_BTN}; color: {TEXT_SECONDARY}; border: 1px solid transparent; }}
+
+    QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
+        background: {input_surface_bg()};
+        color: {TEXT_PRIMARY};
+        border: 1px solid {BORDER_COLOR};
+        border-radius: {RADIUS_INPUT}px;
+        padding: 5px 10px;
+        min-height: 28px;
+        selection-background-color: {PRIMARY_COLOR};
+        selection-color: #FFFFFF;
+    }}
+    QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {{ border: 1px solid {PRIMARY_HOVER}; }}
+    QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{ border: 1px solid {PRIMARY_COLOR}; }}
+    QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {{ background: {BG_COLOR}; color: {TEXT_SECONDARY}; }}
+
+    QComboBox::drop-down {{ border: none; width: 22px; }}
+    QComboBox::down-arrow {{
+        image: none; border-left: 4px solid transparent; border-right: 4px solid transparent;
+        border-top: 5px solid {PRIMARY_COLOR}; margin-right: 8px;
+    }}
+    QComboBox QAbstractItemView {{
+        background: {overlay_surface_bg()}; color: {TEXT_PRIMARY};
+        border: 1px solid {BORDER_COLOR}; border-radius: {RADIUS_SM}px; padding: 4px;
+        selection-background-color: {NAV_SELECTED}; selection-color: {PRIMARY_COLOR};
+    }}
+
+    QCheckBox, QRadioButton {{ spacing: 8px; color: {TEXT_PRIMARY}; }}
+    QCheckBox::indicator {{
+        width: 18px; height: 18px; border-radius: {RADIUS_XS}px;
+        border: 1px solid {BORDER_COLOR}; background: {input_surface_bg()};
+    }}
+    QCheckBox::indicator:hover {{ border: 1px solid {PRIMARY_HOVER}; }}
+    QCheckBox::indicator:checked {{ background: {PRIMARY_COLOR}; border: 1px solid {PRIMARY_COLOR}; }}
+    QRadioButton::indicator {{
+        width: 18px; height: 18px; border-radius: 9px;
+        border: 1px solid {BORDER_COLOR}; background: {input_surface_bg()};
+    }}
+    QRadioButton::indicator:checked {{ background: {PRIMARY_COLOR}; border: 5px solid {CARD_BG}; }}
+
+    QMenu {{
+        background: {overlay_surface_bg()}; border: 1px solid {BORDER_COLOR};
+        border-radius: {RADIUS_MD}px; padding: 6px;
+    }}
+    QMenu::item {{ background: transparent; color: {TEXT_PRIMARY}; border-radius: {RADIUS_SM}px; padding: 7px 18px; }}
+    QMenu::item:selected {{ background: {NAV_SELECTED}; color: {PRIMARY_COLOR}; }}
+    QMenu::separator {{ height: 1px; background: {BORDER_COLOR}; margin: 6px 8px; }}
+
+    QToolTip {{
+        background: {overlay_surface_bg()}; color: {TEXT_PRIMARY};
+        border: 1px solid {BORDER_COLOR}; border-radius: {RADIUS_SM}px; padding: 5px 8px;
+    }}
+
+    QScrollBar:vertical {{ width: 10px; background: transparent; margin: 4px 2px; }}
+    QScrollBar::handle:vertical {{ background: {SCROLL_HANDLE}; border-radius: 5px; min-height: 30px; }}
+    QScrollBar::handle:vertical:hover {{ background: {PRIMARY_COLOR}; }}
+    QScrollBar:horizontal {{ height: 10px; background: transparent; margin: 2px 4px; }}
+    QScrollBar::handle:horizontal {{ background: {SCROLL_HANDLE}; border-radius: 5px; min-width: 30px; }}
+    QScrollBar::handle:horizontal:hover {{ background: {PRIMARY_COLOR}; }}
+    QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
+    QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
+
+    QProgressBar {{
+        border: none; background: rgba(0,0,0,0.08); border-radius: {RADIUS_SM}px;
+        text-align: center; min-height: 16px;
+    }}
+    QProgressBar::chunk {{ background: {PRIMARY_COLOR}; border-radius: {RADIUS_SM}px; }}
+
+    QListWidget, QTableWidget {{ background: transparent; border: none; }}
+    QListWidget::item, QTableWidget::item {{ padding: 6px; border-radius: {RADIUS_SM}px; }}
+    QListWidget::item:selected, QTableWidget::item:selected {{ background: {NAV_SELECTED}; color: {PRIMARY_COLOR}; }}
+    QHeaderView::section {{ background: transparent; color: {TEXT_SECONDARY}; border: none; padding: 6px; }}
+
+    QDialog, QMessageBox {{
+        background: {overlay_surface_bg()}; border: 1px solid {BORDER_COLOR}; border-radius: {RADIUS_PANEL}px;
+    }}
+    """
+
+
+MODRINTH_API = "https://api.modrinth.com/v2"
+MOJANG_VERSION_MANIFEST = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+BMCLAPI_MANIFEST = "https://bmclapi2.bangbang93.com/mc/game/version_manifest_v2.json"
+MC_MANIFEST_SOURCES = [BMCLAPI_MANIFEST, MOJANG_VERSION_MANIFEST]
+
+# ============ 网络会话与智能选源 ============
+# 复用 TCP/TLS 连接，避免每个文件重新握手（明显减少首包等待）
+HTTP_SESSION = requests.Session()
+HTTP_SESSION.headers.update({"User-Agent": "PCLDownloader/1.0"})
+# 放大连接池以匹配资源下载并发数；连接级错误自动重试 1 次，降低偶发抖动导致的失败
+try:
+    from requests.adapters import HTTPAdapter
+    _adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32, max_retries=2)
+    HTTP_SESSION.mount("http://", _adapter)
+    HTTP_SESSION.mount("https://", _adapter)
+except Exception:
+    pass
+
+# 各源实测状态：{"ok": bool|None, "ms": int|None}，None 表示尚未探测
+SOURCE_PROBE = {
+    "mirror": {"ok": None, "ms": None},   # BMCLAPI 国内镜像
+    "official": {"ok": None, "ms": None}, # Mojang 官方源
+}
+
+# 探测用的最小请求（版本清单），两源各打一次
+SOURCE_ENDPOINTS = {
+    "mirror": BMCLAPI_MANIFEST,
+    "official": MOJANG_VERSION_MANIFEST,
+}
+
+
+def probe_sources():
+    """并发探测国内镜像 / 官方源的连通性与延迟，结果写入 SOURCE_PROBE。
+    在后台线程调用，不阻塞界面；探测失败的源会被排在候选末尾。"""
+    import threading
+
+    def one(key, url):
+        t0 = time.time()
+        try:
+            # 镜像节点抖动大，给更短的读取超时，快速失败而不是长时间挂起
+            to = (5, 8) if key == "mirror" else (6, 10)
+            r = HTTP_SESSION.get(url, timeout=to)
+            r.raise_for_status()
+            SOURCE_PROBE[key] = {"ok": True, "ms": int((time.time() - t0) * 1000)}
+        except Exception:
+            SOURCE_PROBE[key] = {"ok": False, "ms": None}
+
+    threads = [threading.Thread(target=one, args=(k, u), daemon=True)
+               for k, u in SOURCE_ENDPOINTS.items()]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=12)
+
+
+def preferred_source():
+    """返回当前应优先使用的源：'mirror' / 'official'。
+    auto 模式按实测延迟择优；手动模式直接服从设置；都不可达时回退镜像。"""
+    mode = CONFIG.get("source_mode", "auto")
+    if mode == "mirror":
+        return "mirror"
+    if mode == "official":
+        return "official"
+    m, o = SOURCE_PROBE["mirror"], SOURCE_PROBE["official"]
+    if m["ok"] and o["ok"]:
+        return "mirror" if (m["ms"] or 10 ** 9) <= (o["ms"] or 10 ** 9) else "official"
+    if o["ok"]:
+        return "official"
+    if m["ok"]:
+        return "mirror"
+    return "mirror"
+
+
+def ordered_urls(mirror, official):
+    """按「自动测速 / 手动指定」决定镜像与官方地址的尝试顺序，过滤空地址并去重。"""
+    mode = CONFIG.get("source_mode", "auto")
+    if mode == "mirror":
+        order = ["mirror", "official"]
+    elif mode == "official":
+        order = ["official", "mirror"]
+    else:
+        first = preferred_source()
+        order = [first, "official" if first == "mirror" else "mirror"]
+    pair = {"mirror": mirror, "official": official}
+    out, seen = [], set()
+    for key in order:
+        u = pair.get(key)
+        if u and u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+def fetch_first_ok(urls, timeout=(6, 12), headers=None):
+    """并发请求多个候选 URL，返回首个成功的 response；全部失败返回 None。
+    用于清单 / 版本 json 等首屏关键请求，避免串行先撞上慢源而卡在第一步。"""
+    import threading
+    urls = [u for u in urls if u]
+    if not urls:
+        return None
+    box = {}
+    lock = threading.Lock()
+
+    def worker(u):
+        try:
+            r = HTTP_SESSION.get(u, headers=headers, timeout=timeout)
+            r.raise_for_status()
+            with lock:
+                if "resp" not in box:
+                    box["resp"] = r
+        except Exception:
+            pass
+
+    threads = [threading.Thread(target=worker, args=(u,), daemon=True) for u in urls]
+    for t in threads:
+        t.start()
+    deadline = time.time() + timeout[1] + 2
+    while time.time() < deadline:
+        if "resp" in box:
+            break
+        if not any(t.is_alive() for t in threads):
+            break
+        time.sleep(0.05)
+    return box.get("resp")
+
+# ============ 高速下载内核（实测测速 + 多连接分片 + 慢源自动切换） ============
+# 说明：单个 TCP 连接很容易被 CDN / 运营商限速（常见只有几十到几百 KB/s），
+# 只靠“连接延迟”选源也选不出真实带宽。这里按「实测吞吐」选源，
+# 并对大文件做多连接分片并行下载，把单线程被限速的瓶颈摊平。
+SEG_MIN_SIZE = 2 << 20          # ≥2MB 的文件才做分片（小文件多连接反而更慢）
+SEG_DEFAULT = 8                 # 默认分片数（等于并行连接数）
+SLOW_ABORT_BPS = 300 << 10      # 有其他候选源时，低于 300KB/s 判为慢源并切换
+SPEED_CACHE = {}                # host -> (ts, bytes_per_sec)
+SPEED_TTL = 900                 # 测速结果缓存 15 分钟
+
+
+def _host_of(url):
+    """取 URL 的主机名（用于按源缓存测速结果）"""
+    try:
+        return (url.split("://", 1)[1].split("/", 1)[0].lower() or "")
+    except Exception:
+        return ""
+
+
+def _cached_speed(url):
+    rec = SPEED_CACHE.get(_host_of(url))
+    if not rec:
+        return None
+    ttl = SPEED_TTL if rec[1] > 0 else 120   # 失败/超时源 2 分钟后允许重试
+    if time.time() - rec[0] < ttl:
+        return rec[1]
+    return None
+
+
+def _store_speed(url, bps):
+    try:
+        SPEED_CACHE[_host_of(url)] = (time.time(), float(bps))
+    except Exception:
+        pass
+
+
+def probe_throughput(url, headers=None, sample=256 << 10, budget=3.0):
+    """实测单个 URL 的吞吐（字节/秒）：只读前 sample 字节，超时即停止。
+    与延迟探测不同，这里测的是真实带宽，能识别“延迟低但被限速”的源。"""
+    h = dict(headers or {})
+    h["Range"] = f"bytes=0-{sample - 1}"
+    t0 = time.time()
+    got = 0
+    try:
+        with HTTP_SESSION.get(url, stream=True, headers=h, timeout=(5, 6)) as r:
+            if r.status_code not in (200, 206):
+                return None
+            for chunk in r.iter_content(65536):
+                got += len(chunk)
+                if got >= sample or time.time() - t0 > budget:
+                    break
+    except Exception:
+        return None
+    dt = max(time.time() - t0, 0.001)
+    if got < 8192:
+        return None
+    bps = got / dt
+    _store_speed(url, bps)
+    return bps
+
+
+def rank_urls_by_speed(urls, headers=None, probe=True):
+    """按实测吞吐给候选源排序；已知缓存的不重复探测，全部失败则保持原顺序。"""
+    import threading
+    urls = [u for u in urls if u]
+    if len(urls) <= 1:
+        return urls
+    speeds = {}
+    to_probe = []
+    for u in urls:
+        c = _cached_speed(u)
+        if c is not None:
+            speeds[u] = c
+        elif probe:
+            to_probe.append(u)
+    if to_probe:
+        lock = threading.Lock()
+
+        def one(u):
+            bps = probe_throughput(u, headers=headers)
+            with lock:
+                if bps:
+                    speeds[u] = bps
+
+        threads = [threading.Thread(target=one, args=(u,), daemon=True) for u in to_probe]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=6)
+    if not speeds:
+        return urls
+    return sorted(urls, key=lambda u: -speeds.get(u, 0.0))
+
+
+def _remote_size(url, headers=None, timeout=60):
+    """探测远端文件大小与是否支持 Range。返回 (size, supports_range)。"""
+    h = dict(headers or {})
+    to = (8, min(int(timeout or 30), 15))
+    try:
+        r = HTTP_SESSION.head(url, headers=h, timeout=to, allow_redirects=True)
+        cl = r.headers.get("Content-Length")
+        if r.status_code == 200 and cl and cl.isdigit():
+            return int(cl), True
+    except Exception:
+        pass
+    h["Range"] = "bytes=0-1"
+    try:
+        with HTTP_SESSION.get(url, stream=True, headers=h, timeout=to) as r:
+            if r.status_code == 206:
+                cr = r.headers.get("Content-Range") or ""
+                if "/" in cr:
+                    tot = cr.rsplit("/", 1)[1].strip()
+                    if tot.isdigit():
+                        return int(tot), True
+            elif r.status_code == 200:
+                cl = r.headers.get("Content-Length")
+                if cl and cl.isdigit():
+                    return int(cl), False
+    except Exception:
+        pass
+    return 0, False
+
+
+class _Cancelled(Exception):
+    pass
+
+
+def _stream_download(url, dest, headers=None, timeout=60, on_progress=None,
+                     cancel_check=None, low_speed_abort=0):
+    """单连接下载（带 .part 断点续传 + 截断校验 + 慢源主动放弃）。
+    low_speed_abort>0 时，若开头 3 秒实测吞吐低于该值则抛 _Cancelled 以便切换源。"""
+    tmp = dest.with_name(dest.name + ".part")
+    existing = tmp.stat().st_size if tmp.exists() else 0
+    h = dict(headers or {})
+    if existing > 0:
+        h["Range"] = f"bytes={existing}-"
+    t0 = time.time()
+    got = 0
+    read_to = min(int(timeout or 30), 20)   # 单块读超时，卡死源快速失败
+    with HTTP_SESSION.get(url, stream=True, headers=h, timeout=(8, read_to)) as r:
+        r.raise_for_status()
+        append = r.status_code == 206 and existing > 0
+        if not append:
+            existing = 0
+        clen = r.headers.get("Content-Length")
+        expected = int(clen) if clen and clen.isdigit() else None
+        with open(tmp, "ab" if append else "wb") as f:
+            for chunk in r.iter_content(131072):
+                if not chunk:
+                    continue
+                if cancel_check and cancel_check():
+                    raise _Cancelled()
+                _rate_throttle(len(chunk))
+                f.write(chunk)
+                got += len(chunk)
+                if on_progress:
+                    try:
+                        on_progress(existing + got, (expected + existing) if expected else None)
+                    except Exception:
+                        pass
+                # 慢源早退：前几秒吞吐过低直接放弃，交给下一个候选源
+                if low_speed_abort and expected and got < expected * 0.9:
+                    el = time.time() - t0
+                    if el >= 3.0 and got / el < low_speed_abort:
+                        raise _Cancelled("slow")
+                    if el >= 6.0 and got / el < low_speed_abort * 0.6:
+                        raise _Cancelled("slow")
+        if expected is not None and got < expected * 0.98:
+            raise IOError(f"truncated {got}/{expected}")
+        if on_progress:
+            try:
+                on_progress(existing + got, existing + (expected or got))
+            except Exception:
+                pass
+    if low_speed_abort:
+        el = max(time.time() - t0, 0.001)
+        if got / el >= low_speed_abort:
+            _store_speed(url, got / el)
+    if tmp.exists() and tmp.stat().st_size > 0:
+        os.replace(tmp, dest)
+        return True
+    return False
+
+
+def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=None,
+                      cancel_check=None, segments=None, low_speed_abort=0):
+    """多连接分片并行下载：把文件切成 N 段，N 个线程各写自己的 .part。"""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    segments = int(segments or cfg_int("dl_segments", SEG_DEFAULT, 1, 16))
+    segments = max(1, min(segments, max(1, size // (256 << 10))))
+    part_dir = dest.with_name(dest.name + ".parts")
+    part_dir.mkdir(parents=True, exist_ok=True)
+
+    bounds = []
+    step = size // segments
+    for i in range(segments):
+        start = i * step
+        end = size - 1 if i == segments - 1 else (i + 1) * step - 1
+        bounds.append((i, start, end))
+
+    lock = threading.Lock()
+    state = {"bytes": 0, "done": 0, "failed": 0}
+    t0 = time.time()
+
+    def _report(force=False):
+        if not on_progress:
+            return
+        if not force:
+            now = time.time()
+            if now - state.get("_last", 0) < 0.25:
+                return
+            state["_last"] = now
+        try:
+            on_progress(state["bytes"], size)
+        except Exception:
+            pass
+
+    def worker(bound):
+        idx, start, end = bound
+        want = end - start + 1
+        pf = part_dir / f"{idx}.part"
+        have = pf.stat().st_size if pf.exists() else 0
+        if have >= want:
+            with lock:
+                state["bytes"] += want
+                state["done"] += 1
+            return True
+        with lock:
+            state["bytes"] += have
+        hs = dict(headers or {})
+        hs["Range"] = f"bytes={start + have}-{end}"
+        with HTTP_SESSION.get(url, stream=True, headers=hs, timeout=(8, timeout)) as r:
+            if r.status_code not in (206, 200):
+                raise IOError(f"range {r.status_code}")
+            with open(pf, "ab") as f:
+                for chunk in r.iter_content(131072):
+                    if not chunk:
+                        continue
+                    if cancel_check and cancel_check():
+                        raise _Cancelled()
+                    _rate_throttle(len(chunk))
+                    f.write(chunk)
+                    with lock:
+                        state["bytes"] += len(chunk)
+                    _report()
+        if pf.stat().st_size < want:
+            raise IOError(f"segment {idx} short")
+        with lock:
+            state["done"] += 1
+        return True
+
+    ok = True
+    try:
+        with ThreadPoolExecutor(max_workers=segments) as ex:
+            for res in ex.map(worker, bounds):
+                if not res:
+                    ok = False
+    except _Cancelled:
+        raise
+    except Exception:
+        ok = False
+    _report(force=True)
+
+    if not ok:
+        # 分片失败：保留 .parts 供下一次续传
+        try:
+            done = sum(1 for b in bounds if (part_dir / f"{b[0]}.part").exists())
+            if done:
+                raise IOError("segment failed")
+        except Exception:
+            pass
+        return False
+
+    # 合并分片
+    tmp = dest.with_name(dest.name + ".part")
+    try:
+        with open(tmp, "wb") as out:
+            for i, _s, _e in bounds:
+                pf = part_dir / f"{i}.part"
+                with open(pf, "rb") as src:
+                    while True:
+                        buf = src.read(1 << 20)
+                        if not buf:
+                            break
+                        out.write(buf)
+        if tmp.stat().st_size != size:
+            raise IOError("merge size mismatch")
+        os.replace(tmp, dest)
+    finally:
+        try:
+            for f in part_dir.glob("*.part"):
+                f.unlink()
+            part_dir.rmdir()
+        except Exception:
+            pass
+    el = max(time.time() - t0, 0.001)
+    if low_speed_abort and state["bytes"] / el >= low_speed_abort:
+        _store_speed(url, state["bytes"] / el)
+    return True
+
+
+def fast_download(urls, dest, headers=None, timeout=60, on_progress=None,
+                  cancel_check=None, segments=None, size_hint=None):
+    """高速下载入口：实测测速选源 + 大文件多连接分片 + 慢源自动切换。
+    size_hint 已知大小时可省掉一次 HEAD 探测（小文件直接单流，避免额外开销）。
+    目标文件已存在且非空则直接跳过（幂等）。"""
+    urls = [u for u in urls if u]
+    if not urls:
+        return False
+    dest = Path(dest)
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    if dest.exists() and dest.stat().st_size > 0:
+        return True
+
+    cands = rank_urls_by_speed(urls, headers=headers, probe=(len(urls) > 1))
+    last_err = None
+    retries = cfg_int("retries", 2, 1, 3)
+    for attempt in range(retries):
+        for i, url in enumerate(cands):
+            if cancel_check and cancel_check():
+                return False
+            has_alt = i < len(cands) - 1
+            abort_bps = SLOW_ABORT_BPS if has_alt else 0
+            try:
+                if size_hint and int(size_hint) < SEG_MIN_SIZE:
+                    size, can_range = 0, False
+                else:
+                    size, can_range = _remote_size(url, headers=headers, timeout=20)
+                if size >= SEG_MIN_SIZE and can_range:
+                    if _segment_download(url, dest, size, headers=headers, timeout=timeout,
+                                         on_progress=on_progress, cancel_check=cancel_check,
+                                         segments=segments, low_speed_abort=abort_bps):
+                        return True
+                    last_err = IOError("segment download failed")
+                    _store_speed(url, 0.0)
+                    continue
+                if _stream_download(url, dest, headers=headers, timeout=timeout,
+                                    on_progress=on_progress, cancel_check=cancel_check,
+                                    low_speed_abort=abort_bps):
+                    return True
+            except _Cancelled:
+                last_err = IOError("cancelled or slow source")
+                if cancel_check and cancel_check():
+                    return False
+                _store_speed(url, 0.0)
+                continue
+            except Exception as e:
+                last_err = e
+                _store_speed(url, 0.0)   # 该源短时间内排到最后，避免反复撞死源
+                continue
+        if cancel_check and cancel_check():
+            return False
+        if attempt < retries - 1:
+            time.sleep(0.6 * (attempt + 1))
+    if last_err is not None:
+        try:
+            tmp = dest.with_name(dest.name + ".part")
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+    return False
+
+
+# 内置兜底版本（动态源失败时使用，已含最新 26.3）
+FALLBACK_MC_VERSIONS = [
+    "26.3", "26.2",
+    "1.21.5", "1.21.4", "1.21.3", "1.21.2", "1.21.1", "1.21",
+    "1.20.6", "1.20.4", "1.20.1",
+    "1.19.4", "1.19.2",
+    "1.18.2", "1.17.1", "1.16.5", "1.12.2",
+]
+
+# 资源类型映射
+RESOURCE_TYPES = {
+    "MOD": "mod",
+    "光影": "shader",
+    "材质包": "resourcepack",
+    "整合包": "modpack",
+}
+
+# 对应下载目录
+RESOURCE_DIRS = {
+    "MOD": "mods",
+    "光影": "shaderpacks",
+    "材质包": "resourcepacks",
+    "整合包": "modpacks",
+}
+
+# 依赖类型中文
+DEP_TYPE_NAMES = {
+    "required": "必需前置",
+    "optional": "可选前置",
+    "incompatible": "不兼容",
+    "embedded": "内置",
+}
+
+# Modrinth 分类标签中文展示（未命中的标签保留原文）
+CATEGORY_NAMES = {
+    "optimization": "性能优化", "performance": "性能", "adventure": "冒险",
+    "magic": "魔法", "technology": "科技", "farming": "农场", "decoration": "装饰",
+    "storage": "储物", "library": "前置库", "utility": "工具", "worldgen": "世界生成",
+    "food": "食物", "map": "地图", "armor": "盔甲", "weapon": "武器", "tool": "工具",
+    "mob": "怪物", "player": "玩家", "energy": "能源", "transport": "交通",
+    "social": "社交", "cosmetic": "装饰外观", "furniture": "家具", "building": "建筑",
+    "redstone": "红石", "tweak": "微调", "parkour": "跑酷", "pvp": "PVP",
+    "survival": "生存", "skyblock": "空岛", "quest": "任务", "dungeon": "地牢",
+    "structure": "结构", "exploration": "探索", "mining": "挖矿", "agriculture": "农业",
+    "automation": "自动化", "generator": "生成器", "hud": "界面", "minimap": "小地图",
+    "ui": "界面", "music": "音乐", "sound": "音效", "misc": "其他", "shader": "光影",
+    "resourcepack": "材质包", "modpack": "整合包", "plugin": "插件", "datapack": "数据包",
+}
+
+# 加载器中文展示名
+LOADER_NAMES = {
+    "fabric": "Fabric", "forge": "Forge", "neoforge": "NeoForge",
+    "quilt": "Quilt", "vanilla": "原版",
+}
+
+# 中文搜索词 -> Modrinth 常用英文同义词；Modrinth 结果标题/描述以英文为主，先做本地映射再查询
+SEARCH_ALIASES = [
+    ("优化", "performance optimization"),
+    ("性能", "performance optimization"),
+    ("帧率", "fps performance"),
+    ("卡顿", "lag optimization"),
+    ("背包", "inventory storage"),
+    ("储物", "storage"),
+    ("仓库", "storage"),
+    ("箱子", "chest storage"),
+    ("小地图", "minimap"),
+    ("地图", "map"),
+    ("传送", "teleport"),
+    ("回家", "home teleport"),
+    ("传送门", "portal"),
+    ("武器", "weapon"),
+    ("剑", "sword"),
+    ("弓", "bow"),
+    ("枪", "gun firearms"),
+    ("盔甲", "armor"),
+    ("护甲", "armor"),
+    ("铠甲", "armor"),
+    ("工具", "tool"),
+    ("怪物", "mob"),
+    ("生物", "creature mob"),
+    ("动物", "animal"),
+    ("村民", "villager"),
+    ("村庄", "village"),
+    ("宠物", "pet"),
+    ("坐骑", "mount"),
+    ("狗", "dog pet"),
+    ("猫", "cat pet"),
+    ("马", "horse"),
+    ("农场", "farming"),
+    ("种植", "crop farming"),
+    ("作物", "crop"),
+    ("食物", "food"),
+    ("建筑", "building"),
+    ("方块", "block"),
+    ("装饰", "decoration"),
+    ("家具", "furniture"),
+    ("科技", "technology"),
+    ("工业", "industrial"),
+    ("机器", "machine"),
+    ("电力", "energy power"),
+    ("管道", "pipe"),
+    ("魔法", "magic"),
+    ("符文", "rune"),
+    ("法术", "spell"),
+    ("冒险", "adventure"),
+    ("地牢", "dungeon"),
+    ("探索", "exploration"),
+    ("挖矿", "mining"),
+    ("矿石", "ore"),
+    ("洞穴", "cave"),
+    ("海洋", "ocean"),
+    ("鱼", "fish"),
+    ("地狱", "nether"),
+    ("下界", "nether"),
+    ("末地", "the end"),
+    ("龙", "dragon"),
+    ("生物群系", "biome"),
+    ("世界", "world"),
+    ("附魔", "enchant"),
+    ("合成", "crafting"),
+    ("配方", "recipe"),
+    ("商店", "shop"),
+    ("交易", "trade"),
+    ("经济", "economy"),
+    ("联机", "multiplayer"),
+    ("服务器", "server"),
+    ("界面", "gui"),
+    ("血条", "hud health"),
+    ("血量", "health"),
+    ("显示", "display hud"),
+    ("动画", "animation"),
+    ("粒子", "particle"),
+    ("声音", "sound"),
+    ("音乐", "music"),
+    ("睡觉", "sleep"),
+    ("床", "bed"),
+    ("死亡", "death"),
+    ("旗帜", "banner"),
+    ("地毯", "carpet"),
+    ("光影", "shader"),
+    ("材质", "texture resourcepack"),
+    ("贴图", "texture"),
+    ("纹理", "texture"),
+    ("坐标", "coordinates hud"), ("路径点", "waypoint"), ("雷达", "radar"),
+    ("出生点", "spawn"), ("死亡不掉落", "keep inventory"), ("血量上限", "max health"),
+    ("饥饿", "hunger"), ("飞行", "flight"), ("创造", "creative"), ("生存", "survival"),
+    ("多人", "multiplayer"), ("动作", "animation"), ("音效", "sound effect"),
+    ("容器", "container"), ("整理", "sorting"), ("分类", "sorting categories"),
+    ("箱子", "chest"), ("仓库", "storage"), ("传送门", "portal"), ("弓", "bow"),
+    ("枪", "gun"), ("镐", "pickaxe"), ("斧", "axe"), ("铲", "shovel"), ("锄", "hoe"),
+    ("盔甲架", "armor stand"), ("鞘翅", "elytra"), ("烟花", "firework rocket"),
+    ("经验瓶", "experience bottle"), ("水桶", "water bucket"), ("熔岩桶", "lava bucket"),
+    ("牛奶", "milk bucket"), ("工作台", "crafting table"), ("熔炉", "furnace"),
+    ("末影珍珠", "ender pearl"), ("末影之眼", "ender eye"), ("烈焰棒", "blaze rod"),
+    ("下界之星", "nether star"), ("书", "book"), ("指南针", "compass"), ("时钟", "clock"),
+    ("皮甲", "leather armor"), ("铁甲", "iron armor"), ("钻石甲", "diamond armor"),
+    ("下界合金甲", "netherite armor"), ("头盔", "helmet"), ("胸甲", "chestplate"),
+    ("护腿", "leggings"), ("靴子", "boots"), ("火把", "torch"), ("玻璃", "glass"),
+    ("石头", "stone"), ("圆石", "cobblestone"), ("木板", "planks"), ("原木", "log"),
+    ("台阶", "slab"), ("楼梯", "stairs"), ("门", "door"), ("栅栏", "fence"),
+    ("梯子", "ladder"), ("活板门", "trapdoor"), ("唱片机", "jukebox"),
+    ("音符盒", "note block"), ("阳光传感器", "daylight sensor"), ("铁门", "iron door"),
+    ("铁栏杆", "iron bars"), ("高炉", "blast furnace"), ("烟熏炉", "smoker"),
+    ("砂轮", "grindstone"), ("切石机", "stonecutter"), ("制图台", "cartography table"),
+    ("织布机", "loom"), ("附魔台", "enchanting table"), ("酿造台", "brewing stand"),
+    ("书架", "bookshelf"), ("黑曜石", "obsidian"), ("萤石", "glowstone"),
+    ("玻璃板", "glass pane"), ("陷阱箱", "trapped chest"), ("末影箱", "ender chest"),
+    ("物品分类", "item sorting"), ("背包整理", "inventory sorting"),
+    ("箱子整理", "chest sorting"), ("仓库管理", "storage sorting"),
+    ("整合包", "modpack"),
+    ("模组", "mod"),
+    ("插件", "addon"),
+]
+
+
+def normalize_search_query(query: str) -> str:
+    """把中文关键词映射成 Modrinth 可识别的英文词；英文原词保持不变。"""
+    if not query:
+        return ""
+    text = query.strip()
+    if not re.search(r"[\u4e00-\u9fff]", text):
+        return text
+    english_tokens = re.findall(r"[A-Za-z0-9_]+", text)
+    mapped = []
+    for zh, en in SEARCH_ALIASES:
+        if zh in text:
+            mapped.extend(en.split())
+    if not mapped:
+        return text
+    return " ".join(dict.fromkeys(english_tokens + mapped))
+
+
+def md_to_plain(text):
+    """把 markdown 简介转成可读纯文本"""
+    import re
+    if not text:
+        return ""
+    t = text
+    # 先清理内嵌 HTML（<img> 图片、<center>、<p>、<h1 id=...> 等），否则会原样显示源码
+    t = re.sub(r'<img[^>]*>', '', t, flags=re.I)
+    t = re.sub(r'<br\s*/?>', '\n', t, flags=re.I)
+    t = re.sub(r'</(p|div|h\d|li|tr)>', '\n', t, flags=re.I)
+    t = re.sub(r'<!--.*?-->', '', t, flags=re.S)
+    t = re.sub(r'<[^>]+>', '', t)
+    # 去掉图片/链接
+    t = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', t)
+    t = re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', t)
+    # 去掉标题标记
+    t = re.sub(r'^\s{0,3}#{1,6}\s*', '', t, flags=re.M)
+    # 去掉行内代码、加粗、斜体
+    t = re.sub(r'`([^`]*)`', r'\1', t)
+    t = re.sub(r'\*\*([^*]+)\*\*', r'\1', t)
+    t = re.sub(r'\*([^*]+)\*', r'\1', t)
+    t = re.sub(r'__(.+?)__', r'\1', t)
+    t = re.sub(r'_([^_\n]+)_', r'\1', t)
+    # 去掉分隔线 --- / ***
+    t = re.sub(r'^\s*[-*_]{3,}\s*$', '', t, flags=re.M)
+    # 去掉列表标记
+    t = re.sub(r'^\s*[-*+]\s+', '• ', t, flags=re.M)
+    t = re.sub(r'^\s*\d+\.\s+', '', t, flags=re.M)
+    # 表格分隔行
+    t = re.sub(r'^\s*\|[\s\-:|]+\|\s*$', '', t, flags=re.M)
+    t = re.sub(r'\|', '  ', t)
+    # 引用
+    t = re.sub(r'^\s*>\s?', '', t, flags=re.M)
+    # 多个空行合并
+    t = re.sub(r'\n{3,}', '\n\n', t)
+    return t.strip()
+
+
+# ============ 下载线程 ============
+class DownloadThread(QThread):
+    progress = Signal(int, str)  # percent, speed_text
+    finished = Signal(str, bool, str)  # save_path, success, message
+
+    def __init__(self, url, save_path):
+        super().__init__()
+        self.url = url
+        self.save_path = save_path
+
+    def run(self):
+        headers = {"User-Agent": "PCLDownloader/1.0"}
+        dest = self.save_path
+        if os.path.exists(dest) and os.path.getsize(dest) > 0:
+            self.finished.emit(dest, True, "已存在，跳过")
+            return
+
+        def _progress(got, total):
+            if total and total > 0:
+                pct = int(got * 100 / total)
+                self.progress.emit(pct, f"{(got / 1024 / 1024):.1f}/{(total / 1024 / 1024):.1f}MB")
+            else:
+                self.progress.emit(-1, f"{got // 1024 // 1024}MB")
+
+        ok = fast_download(
+            [self.url], dest, headers=headers, timeout=60,
+            on_progress=_progress,
+            cancel_check=lambda: self.isInterruptionRequested())
+        if ok:
+            self.finished.emit(dest, True, "下载完成")
+        else:
+            self.finished.emit(dest, False, "下载失败（网络受限，可重试）")
+
+
+class DownloadResolveThread(QThread):
+    """后台解析 Modrinth 最新可下载文件，避免 HTTP 请求阻塞 GUI 线程。"""
+    resolved = Signal(str, str)  # download_url, filename
+    failed = Signal(str)
+
+    def __init__(self, project_id, mc_ver, loader, page):
+        super().__init__()
+        self.project_id = project_id
+        self.mc_ver = mc_ver
+        self.loader = loader
+        self.page = page
+
+    def run(self):
+        try:
+            headers = {"User-Agent": "PCLDownloader/1.0"}
+            url = f"{MODRINTH_API}/project/{self.project_id}/version"
+            params = {}
+            if self.mc_ver:
+                params["game_versions"] = json.dumps([self.mc_ver])
+            if self.loader and self.page == "MOD":
+                params["loaders"] = json.dumps([self.loader])
+            r = HTTP_SESSION.get(url, params=params, headers=headers, timeout=(8, 30))
+            r.raise_for_status()
+            versions = r.json()
+            if not versions:
+                self.failed.emit("没有匹配当前MC版本/加载器的下载版本")
+                return
+            files = versions[0].get("files", [])
+            if not files:
+                self.failed.emit("该版本没有可下载文件")
+                return
+            primary = next((f for f in files if f.get("primary")), files[0])
+            download_url = primary.get("url")
+            filename = primary.get("filename", f"{self.project_id}.jar")
+            if not download_url:
+                self.failed.emit("下载链接为空")
+                return
+            self.resolved.emit(download_url, filename)
+        except Exception as e:
+            self.failed.emit(f"获取下载信息失败: {e}")
+
+
+# ============ 搜索线程 ============
+# ============ 启动预加载缓存 ============
+PRELOAD = {
+    "mc_versions": [],   # 完整 MC 版本列表（游戏版本页 + MC版本筛选共用）
+    "hits": {},          # {"MOD": [hit,...], "光影": [...], ...} 各分类首页热门
+    "ready": {},         # 预加载任务完成标记
+}
+DETAIL_CACHE = {}        # project_id -> (project, versions) 详情页缓存
+SEARCH_CACHE = {}        # (page, query, mcv, loader) -> (timestamp, hits) 搜索结果缓存
+SEARCH_CACHE_TTL = 600   # 搜索结果缓存有效期（秒）
+ICON_CACHE_DIR = CONFIG_DIR / "icons"
+
+
+def _app_icon():
+    """返回程序窗口/标题栏使用的 QIcon；兼容源码目录、onefile 解包目录和 exe 同级目录。"""
+    candidates = []
+    if getattr(sys, "frozen", False):
+        base = getattr(sys, "_MEIPASS", None)
+        if base:
+            candidates.extend([Path(base) / "SUCL.ico", Path(base) / "SUCL.png"])
+        exe_dir = Path(sys.executable).parent
+        candidates.extend([exe_dir / "SUCL.ico", exe_dir / "SUCL.png"])
+    source_dir = Path(__file__).parent
+    candidates.extend([source_dir / "SUCL.ico", source_dir / "SUCL.png"])
+    for path in candidates:
+        try:
+            if path.exists():
+                icon = QIcon(str(path))
+                if not icon.isNull():
+                    return icon, path
+        except Exception:
+            continue
+    return QIcon(), None
+
+# ============ 存档管理（NBT 读写，跨版本兼容） ============
+GAME_MODES = [("生存", 0), ("创造", 1), ("冒险", 2), ("旁观", 3)]
+DIFFICULTIES = [("和平", 0), ("简单", 1), ("普通", 2), ("困难", 3)]
+DIFFICULTY_NAMES = {0: "peaceful", 1: "easy", 2: "normal", 3: "hard"}
+DIFFICULTY_IDS = {v: k for k, v in DIFFICULTY_NAMES.items()}
+
+# 常用物品 ID 建议（供输入框补全；均可手动输入任意命名空间 ID）
+COMMON_ITEMS = [
+    # 工具与武器
+    "minecraft:wooden_sword", "minecraft:stone_sword", "minecraft:iron_sword",
+    "minecraft:diamond_sword", "minecraft:netherite_sword", "minecraft:bow",
+    "minecraft:crossbow", "minecraft:arrow", "minecraft:shield", "minecraft:trident",
+    "minecraft:wooden_pickaxe", "minecraft:stone_pickaxe", "minecraft:iron_pickaxe",
+    "minecraft:diamond_pickaxe", "minecraft:netherite_pickaxe", "minecraft:iron_axe",
+    "minecraft:diamond_axe", "minecraft:iron_shovel", "minecraft:diamond_shovel",
+    "minecraft:iron_hoe", "minecraft:shears", "minecraft:flint_and_steel",
+    # 装备
+    "minecraft:leather_helmet", "minecraft:iron_helmet", "minecraft:diamond_helmet",
+    "minecraft:netherite_helmet", "minecraft:leather_chestplate", "minecraft:iron_chestplate",
+    "minecraft:diamond_chestplate", "minecraft:netherite_chestplate", "minecraft:leather_leggings",
+    "minecraft:iron_leggings", "minecraft:diamond_leggings", "minecraft:netherite_leggings",
+    "minecraft:leather_boots", "minecraft:iron_boots", "minecraft:diamond_boots",
+    "minecraft:netherite_boots", "minecraft:elytra", "minecraft:turtle_helmet",
+    # 食物
+    "minecraft:apple", "minecraft:golden_apple", "minecraft:enchanted_golden_apple",
+    "minecraft:bread", "minecraft:cooked_beef", "minecraft:cooked_porkchop",
+    "minecraft:cooked_chicken", "minecraft:cooked_mutton", "minecraft:carrot",
+    "minecraft:potato", "minecraft:baked_potato", "minecraft:melon_slice",
+    "minecraft:pumpkin_pie", "minecraft:cookie", "minecraft:honey_bottle",
+    "minecraft:mushroom_stew", "minecraft:beetroot_soup", "minecraft:rabbit_stew",
+    # 方块
+    "minecraft:oak_log", "minecraft:spruce_log", "minecraft:birch_log",
+    "minecraft:oak_planks", "minecraft:spruce_planks", "minecraft:stone",
+    "minecraft:cobblestone", "minecraft:smooth_stone", "minecraft:oak_slab",
+    "minecraft:oak_stairs", "minecraft:glass", "minecraft:glass_pane",
+    "minecraft:torch", "minecraft:chest", "minecraft:trapped_chest", "minecraft:furnace",
+    "minecraft:blast_furnace", "minecraft:smoker", "minecraft:crafting_table",
+    "minecraft:anvil", "minecraft:enchanting_table", "minecraft:brewing_stand",
+    "minecraft:bookshelf", "minecraft:bed", "minecraft:oak_door", "minecraft:iron_bars",
+    "minecraft:tnt", "minecraft:obsidian", "minecraft:crying_obsidian", "minecraft:glowstone",
+    "minecraft:stonecutter", "minecraft:cartography_table", "minecraft:loom",
+    # 材料与杂项
+    "minecraft:diamond", "minecraft:iron_ingot", "minecraft:gold_ingot", "minecraft:emerald",
+    "minecraft:coal", "minecraft:stick", "minecraft:string", "minecraft:leather",
+    "minecraft:iron_nugget", "minecraft:gold_nugget", "minecraft:amethyst_shard",
+    "minecraft:quartz", "minecraft:redstone", "minecraft:lapis_lazuli", "minecraft:slime_ball",
+    "minecraft:gunpowder", "minecraft:bone", "minecraft:bone_meal", "minecraft:egg",
+    "minecraft:ender_pearl", "minecraft:ender_eye", "minecraft:blaze_rod", "minecraft:nether_star",
+    "minecraft:book", "minecraft:enchanted_book", "minecraft:experience_bottle",
+    "minecraft:bucket", "minecraft:water_bucket", "minecraft:lava_bucket", "minecraft:milk_bucket",
+    "minecraft:oak_sapling", "minecraft:wheat_seeds", "minecraft:melon_seeds",
+    "minecraft:torchflower_seeds", "minecraft:sugar_cane", "minecraft:cocoa_beans",
+]
+
+# 常用物品中文名（未命中时按工具/装备规则拼接，仍不命中则回退英文 ID）
+ITEM_NAME_CN = {
+    "minecraft:bow": "弓", "minecraft:crossbow": "弩", "minecraft:arrow": "箭",
+    "minecraft:shield": "盾牌", "minecraft:trident": "三叉戟", "minecraft:shears": "剪刀",
+    "minecraft:flint_and_steel": "打火石", "minecraft:elytra": "鞘翅",
+    "minecraft:turtle_helmet": "海龟壳", "minecraft:apple": "苹果",
+    "minecraft:golden_apple": "金苹果", "minecraft:enchanted_golden_apple": "附魔金苹果",
+    "minecraft:bread": "面包", "minecraft:cooked_beef": "熟牛排",
+    "minecraft:cooked_porkchop": "熟猪排", "minecraft:cooked_chicken": "熟鸡肉",
+    "minecraft:cooked_mutton": "熟羊肉", "minecraft:carrot": "胡萝卜",
+    "minecraft:potato": "马铃薯", "minecraft:baked_potato": "烤马铃薯",
+    "minecraft:melon_slice": "西瓜片", "minecraft:pumpkin_pie": "南瓜派",
+    "minecraft:cookie": "曲奇", "minecraft:honey_bottle": "蜂蜜瓶",
+    "minecraft:mushroom_stew": "蘑菇煲", "minecraft:beetroot_soup": "甜菜汤",
+    "minecraft:rabbit_stew": "兔肉煲", "minecraft:oak_log": "橡木原木",
+    "minecraft:spruce_log": "云杉原木", "minecraft:birch_log": "白桦原木",
+    "minecraft:oak_planks": "橡木木板", "minecraft:spruce_planks": "云杉木板",
+    "minecraft:stone": "石头", "minecraft:cobblestone": "圆石",
+    "minecraft:smooth_stone": "平滑石头", "minecraft:oak_slab": "橡木台阶",
+    "minecraft:oak_stairs": "橡木楼梯", "minecraft:glass": "玻璃",
+    "minecraft:glass_pane": "玻璃板", "minecraft:torch": "火把",
+    "minecraft:chest": "箱子", "minecraft:trapped_chest": "陷阱箱",
+    "minecraft:furnace": "熔炉", "minecraft:blast_furnace": "高炉",
+    "minecraft:smoker": "烟熏炉", "minecraft:crafting_table": "工作台",
+    "minecraft:anvil": "铁砧", "minecraft:enchanting_table": "附魔台",
+    "minecraft:brewing_stand": "酿造台", "minecraft:bookshelf": "书架",
+    "minecraft:bed": "床", "minecraft:oak_door": "橡木门", "minecraft:iron_bars": "铁栏杆",
+    "minecraft:tnt": "TNT", "minecraft:obsidian": "黑曜石",
+    "minecraft:crying_obsidian": "哭泣的黑曜石", "minecraft:glowstone": "荧石",
+    "minecraft:stonecutter": "切石机", "minecraft:cartography_table": "制图台",
+    "minecraft:loom": "织布机", "minecraft:diamond": "钻石",
+    "minecraft:iron_ingot": "铁锭", "minecraft:gold_ingot": "金锭", "minecraft:emerald": "绿宝石",
+    "minecraft:coal": "煤炭", "minecraft:stick": "木棍", "minecraft:string": "线",
+    "minecraft:leather": "皮革", "minecraft:iron_nugget": "铁粒", "minecraft:gold_nugget": "金粒",
+    "minecraft:amethyst_shard": "紫水晶碎片", "minecraft:quartz": "石英",
+    "minecraft:redstone": "红石粉", "minecraft:lapis_lazuli": "青金石",
+    "minecraft:slime_ball": "粘液球", "minecraft:gunpowder": "火药", "minecraft:bone": "骨头",
+    "minecraft:bone_meal": "骨粉", "minecraft:egg": "鸡蛋", "minecraft:ender_pearl": "末影珍珠",
+    "minecraft:ender_eye": "末影之眼", "minecraft:blaze_rod": "烈焰棒",
+    "minecraft:nether_star": "下界之星", "minecraft:book": "书",
+    "minecraft:enchanted_book": "附魔书", "minecraft:experience_bottle": "经验瓶",
+    "minecraft:bucket": "桶", "minecraft:water_bucket": "水桶", "minecraft:lava_bucket": "熔岩桶",
+    "minecraft:milk_bucket": "牛奶桶", "minecraft:oak_sapling": "橡木树苗",
+    "minecraft:wheat_seeds": "小麦种子", "minecraft:melon_seeds": "西瓜种子",
+    "minecraft:torchflower_seeds": "火把花种子", "minecraft:sugar_cane": "甘蔗",
+    "minecraft:cocoa_beans": "可可豆",
+}
+ARMOR_MAT = {"leather": "皮革", "iron": "铁", "diamond": "钻石", "netherite": "下界合金"}
+ARMOR_PART = {"helmet": "头盔", "chestplate": "胸甲", "leggings": "护腿", "boots": "靴子"}
+TOOL_MAT = {"wooden": "木", "stone": "石", "iron": "铁", "diamond": "钻石", "netherite": "下界合金"}
+TOOL_KIND = {"sword": "剑", "pickaxe": "镐", "axe": "斧", "shovel": "铲", "hoe": "锄"}
+
+
+def _saves_candidates(minecraft_dir):
+    """返回可扫描的存档目录：根 saves、版本隔离目录下的 saves，以及直接选中的 saves 目录。"""
+    root = Path(minecraft_dir)
+    candidates = [root / "saves"]
+    versions = root / "versions"
+    if versions.is_dir():
+        try:
+            for ver in versions.iterdir():
+                if ver.is_dir():
+                    candidates.append(ver / "saves")
+        except Exception:
+            pass
+    try:
+        direct_world = (root / "level.dat").exists()
+        child_world = any((d / "level.dat").exists() for d in root.iterdir() if d.is_dir())
+        if direct_world or child_world:
+            candidates.insert(0, root)
+    except Exception:
+        pass
+    return candidates
+
+
+def _saves_dir(minecraft_dir):
+    """返回第一个已存在的候选存档目录；全部不存在时回退到根 saves。"""
+    for candidate in _saves_candidates(minecraft_dir):
+        if candidate.is_dir():
+            return candidate
+    return Path(minecraft_dir) / "saves"
+
+
+def _saves_label(minecraft_dir):
+    dirs = [str(c) for c in _saves_candidates(minecraft_dir) if c.is_dir()]
+    if dirs:
+        return "存档目录：" + "；".join(dirs)
+    return f"存档目录：{Path(minecraft_dir) / 'saves'}"
+
+
+def _as_int(value, default=0):
+    try:
+        return int(value)
+    except Exception:
+        return default
+
+
+def _as_float(value, default=0.0):
+    try:
+        return float(value)
+    except Exception:
+        return default
+
+
+def _plain_text_value(value):
+    """从 JSON 文本组件 / NBT 复合中提取纯文本，兼容高低版本物品名称与 Lore。"""
+    if value is None:
+        return ""
+    try:
+        if isinstance(value, (list, List)):
+            return " ".join(_plain_text_value(v) for v in value)
+        if isinstance(value, (Compound, dict)):
+            parts = []
+            if "text" in value:
+                parts.append(str(value["text"]))
+            if "extra" in value:
+                parts.append(_plain_text_value(value["extra"]))
+            return "".join(parts)
+        text = str(value)
+        try:
+            return _plain_text_value(json.loads(text))
+        except Exception:
+            return text
+    except Exception:
+        return str(value or "")
+
+
+def list_worlds(minecraft_dir):
+    """扫描根 saves、versions/<版本>/saves 以及直接选中的 saves 目录。"""
+    out = []
+    seen = set()
+    for root in _saves_candidates(minecraft_dir):
+        if not root.is_dir():
+            continue
+        try:
+            entries = list(root.iterdir())
+        except Exception:
+            continue
+        if (root / "level.dat").exists():
+            try:
+                resolved = str(root.resolve())
+            except Exception:
+                resolved = str(root)
+            if resolved not in seen:
+                seen.add(resolved)
+                out.append({"name": root.name, "path": str(root)})
+        for d in entries:
+            if not d.is_dir() or not (d / "level.dat").exists():
+                continue
+            try:
+                resolved = str(d.resolve())
+            except Exception:
+                resolved = str(d)
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            version = ""
+            if root.parent.parent.name == "versions":
+                version = root.parent.name
+            label = f"{version} / {d.name}" if version else d.name
+            out.append({"name": label, "path": str(d)})
+    out.sort(key=lambda w: w["name"].lower())
+    return out
+
+
+def _load_nbt(path):
+    return nbtlib.load(str(path))
+
+
+def _backup_file(path):
+    """写回前备份原文件；同一文件最多保留最近 5 份备份，避免存档目录被备份占满。"""
+    path = Path(path)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    bak = path.with_name(path.name + f".bak_{stamp}")
+    shutil.copy2(path, bak)
+    try:
+        backups = sorted(path.parent.glob(path.name + ".bak_*"),
+                         key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in backups[5:]:
+            old.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return str(bak)
+
+
+def _safe_save(nbt, path):
+    """先写临时文件并重新解析校验，再替换原文件；校验失败保留原文件。"""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp_save")
+    nbt.save(str(tmp))
+    nbtlib.load(str(tmp))  # 校验临时文件可被解析
+    shutil.move(str(tmp), str(path))
+
+
+def _level_data(nbt):
+    """level.dat 根下可能直接是 Data，也可能包一层 Data 复合，统一返回数据复合。"""
+    if "Data" in nbt:
+        return nbt["Data"]
+    return nbt
+
+
+def read_world(world_path):
+    """解析 level.dat 可读字段；兼容新旧目录布局与现代嵌套 NBT。"""
+    p = Path(world_path) / "level.dat"
+    nbt = _load_nbt(p)
+    data = _level_data(nbt)
+
+    def g(key, default=None):
+        try:
+            return data[key] if key in data else default
+        except Exception:
+            return default
+
+    seed_val = g("RandomSeed", g("Seed", None))
+    if seed_val is None:
+        wgs = g("WorldGenSettings")
+        if wgs is not None and "seed" in wgs:
+            seed_val = wgs.get("seed")
+    if seed_val is None:
+        wf = Path(world_path) / "data" / "minecraft" / "world_gen_settings.dat"
+        if wf.exists():
+            try:
+                wn = _load_nbt(wf)
+                wd = wn.get("data", wn.get("Data", wn))
+                if wd is not None and "seed" in wd:
+                    seed_val = wd.get("seed")
+            except Exception:
+                pass
+
+    cheats_val = g("AllowCommands", g("allowCommands", 0))
+    diff_raw = g("Difficulty", g("difficulty", None))
+    ds = g("difficulty_settings")
+    if diff_raw is None and isinstance(ds, Compound):
+        diff_raw = ds.get("difficulty")
+    if isinstance(diff_raw, str):
+        difficulty = DIFFICULTY_IDS.get(diff_raw.lower(), 2)
+    else:
+        difficulty = _as_int(diff_raw, 2)
+
+    hc_val = g("hardcore", g("Hardcore", None))
+    if hc_val is None and isinstance(ds, Compound):
+        hc_val = ds.get("hardcore")
+
+    spawn_comp = g("spawn")
+    spawn = [_as_int(g("SpawnX", 0)), _as_int(g("SpawnY", 64)), _as_int(g("SpawnZ", 0))]
+    if isinstance(spawn_comp, Compound) and "pos" in spawn_comp:
+        try:
+            pos = list(spawn_comp["pos"])
+            spawn = [_as_int(pos[i], spawn[i]) for i in range(3)]
+        except Exception:
+            pass
+
+    return {
+        "name": str(g("LevelName", Path(world_path).name)),
+        "seed": _as_int(seed_val, 0),
+        "game_type": _as_int(g("GameType", g("playerGameType", 0)), 0),
+        "difficulty": difficulty,
+        "hardcore": _as_int(hc_val, 0) != 0,
+        "cheats": _as_int(cheats_val, 0) != 0,
+        "spawn": spawn,
+        "time": _as_int(g("Time", 0)),
+        "day_time": _as_int(g("DayTime", g("Time", 0)), 0),
+    }
+
+
+def _read_item_list(item_list, default_slot=None):
+    """把 NBT 物品列表解析为普通 dict 列表，槽位排序。"""
+    items = []
+    if item_list is None:
+        return items
+    try:
+        iterator = list(item_list)
+    except Exception:
+        return items
+    for idx, it in enumerate(iterator):
+        try:
+            if "Slot" in it:
+                slot = _as_int(it.get("Slot", idx))
+            elif "slot" in it:
+                slot = _as_int(it.get("slot", idx))
+            elif default_slot is not None:
+                slot = default_slot
+            else:
+                slot = idx
+            iid = str(it.get("id", ""))
+            count = _as_int(it.get("Count", it.get("count", 1)))
+            comp = it.get("components") if "components" in it else None
+            damage = 0
+            if "Damage" in it:
+                damage = _as_int(it["Damage"], 0)
+            elif comp is not None and "minecraft:damage" in comp:
+                damage = _as_int(comp["minecraft:damage"], 0)
+            display_parts = []
+            if comp is not None:
+                if "minecraft:custom_name" in comp:
+                    display_parts.append(_plain_text_value(comp["minecraft:custom_name"]))
+                if "minecraft:lore" in comp:
+                    display_parts.append(" / ".join(_plain_text_value(v) for v in comp["minecraft:lore"]))
+            old_tag = it.get("tag")
+            if isinstance(old_tag, Compound):
+                display = old_tag.get("display")
+                if isinstance(display, Compound):
+                    if "Name" in display:
+                        display_parts.append(_plain_text_value(display["Name"]))
+                    if "Lore" in display:
+                        display_parts.append(" / ".join(_plain_text_value(v) for v in display["Lore"]))
+            items.append({"slot": slot, "id": iid, "count": max(1, count),
+                          "damage": damage, "enchant": _read_enchants(it),
+                          "display": "；".join(p for p in display_parts if p), "raw": it})
+        except Exception:
+            continue
+    items.sort(key=lambda x: x["slot"])
+    return items
+
+
+def _read_enchants(it):
+    """读取附魔为可读文本 'id=等级; id=等级'，兼容新旧版本与附魔书存储附魔。"""
+    pairs = []
+    try:
+        tag = it.get("tag") if "tag" in it else None
+        if tag is not None:
+            for old_key in ("Enchantments", "StoredEnchantments"):
+                if old_key in tag:
+                    for e in list(tag[old_key]):
+                        pairs.append((str(e.get("id", "")),
+                                      _as_int(e.get("lvl", e.get("level", 1)))))
+        comp = it.get("components") if "components" in it else None
+        if comp is not None:
+            for new_key in ("minecraft:enchantments", "minecraft:stored_enchantments"):
+                if new_key in comp:
+                    ench = comp[new_key]
+                    levels = ench.get("levels") if "levels" in ench else None
+                    if levels is not None:
+                        for k, v in dict(levels).items():
+                            pairs.append((str(k), _as_int(v)))
+                    elif isinstance(ench, Compound):
+                        for k, v in dict(ench).items():
+                            pairs.append((str(k), _as_int(v)))
+                    else:
+                        for e in list(ench):
+                            pairs.append((str(e.get("id", "")),
+                                          _as_int(e.get("lvl", e.get("level", 1)))))
+    except Exception:
+        pass
+    pairs = [(i, l) for i, l in pairs if i]
+    return "; ".join(f"{i}={l}" for i, l in pairs)
+
+
+def _parse_enchant_text(text):
+    """解析 'id=lvl; id=lvl' 文本为 [(id, lvl), ...]，非法项跳过。"""
+    pairs = []
+    for part in str(text or "").split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" in part:
+            eid, _, lvl = part.partition("=")
+            eid, lvl = eid.strip(), _as_int(lvl, 1)
+        else:
+            eid, lvl = part.strip(), 1
+        if eid:
+            pairs.append((eid, max(1, lvl)))
+    return pairs
+
+
+def _enchant_list(pairs):
+    lst = List[Compound]()
+    for eid, lvl in pairs:
+        lst.append(Compound({"id": String(eid), "lvl": Short(lvl)}))
+    return lst
+
+
+def _apply_new_enchants(comps, key, pairs):
+    ench = comps.setdefault(key, Compound())
+    use_levels = "levels" in ench
+    if use_levels:
+        levels = Compound()
+        ench["levels"] = levels
+        for eid, lvl in pairs:
+            levels[String(eid)] = Short(lvl)
+    else:
+        for k in list(ench.keys()):
+            del ench[k]
+        for eid, lvl in pairs:
+            ench[String(eid)] = Int(lvl)
+
+
+def _apply_enchants(comp, text):
+    """把附魔文本写回物品复合，沿用原有新旧 NBT 形态，并兼容附魔书存储附魔。"""
+    pairs = _parse_enchant_text(text)
+    tag = comp.get("tag") if "tag" in comp else None
+    comps = comp.get("components") if "components" in comp else None
+    old_normal = tag is not None and "Enchantments" in tag
+    old_stored = tag is not None and "StoredEnchantments" in tag
+    new_normal = comps is not None and "minecraft:enchantments" in comps
+    new_stored = comps is not None and "minecraft:stored_enchantments" in comps
+    use_stored = old_stored or new_stored
+
+    if not pairs:
+        try:
+            if tag is not None:
+                for old_key in ("Enchantments", "StoredEnchantments"):
+                    if old_key in tag:
+                        del tag[old_key]
+            if comps is not None:
+                for new_key in ("minecraft:enchantments", "minecraft:stored_enchantments"):
+                    if new_key in comps:
+                        ench = comps[new_key]
+                        if "levels" in ench:
+                            ench["levels"] = Compound()
+                        else:
+                            for old_key in list(ench.keys()):
+                                del ench[old_key]
+        except Exception:
+            pass
+        return
+
+    if use_stored:
+        if new_stored or comps is not None:
+            if comps is None:
+                comps = Compound(); comp["components"] = comps
+            _apply_new_enchants(comps, "minecraft:stored_enchantments", pairs)
+        else:
+            if tag is None:
+                tag = Compound(); comp["tag"] = tag
+            tag["StoredEnchantments"] = _enchant_list(pairs)
+    elif new_normal or comps is not None:
+        if comps is None:
+            comps = Compound(); comp["components"] = comps
+        _apply_new_enchants(comps, "minecraft:enchantments", pairs)
+    else:
+        if tag is None:
+            tag = Compound(); comp["tag"] = tag
+        tag["Enchantments"] = _enchant_list(pairs)
+
+
+def list_playerdata(world_path):
+    """返回玩家档案文件；兼容 playerdata 与现代 players/data 目录。"""
+    wp = Path(world_path)
+    out = []
+    seen = set()
+    for rel in ("playerdata", "players/data"):
+        pd = wp / rel
+        if not pd.is_dir():
+            continue
+        try:
+            for f in sorted(pd.glob("*.dat")):
+                resolved = str(f.resolve())
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                out.append({"name": f.stem, "path": str(f)})
+        except Exception:
+            pass
+    return out
+
+
+EQUIP_SLOT_LABELS = {
+    "head": "头盔", "chest": "胸甲", "legs": "护腿", "feet": "靴子", "offhand": "副手"
+}
+EQUIP_LABEL_TO_KEY = {v: k for k, v in EQUIP_SLOT_LABELS.items()}
+
+
+def _read_equipment(root):
+    """解析现代玩家独立的 equipment 装备/副手复合。"""
+    equip = []
+    raw_eq = root.get("equipment") if "equipment" in root else None
+    if not isinstance(raw_eq, Compound):
+        return equip
+    for key, label in EQUIP_SLOT_LABELS.items():
+        raw = raw_eq.get(key) if key in raw_eq else None
+        if isinstance(raw, Compound):
+            equip.extend(_read_item_list([raw], default_slot=f"装备:{label}"))
+    return equip
+
+
+def read_player(world_path, player_path=None):
+    """读取玩家档案：优先 playerdata 文件，否则取 level.dat 内 Player。
+    返回 dict；无玩家数据返回 None。"""
+    nbt = None
+    root = None
+    level_path = None
+    if player_path:
+        nbt = _load_nbt(player_path)
+        root = nbt
+    else:
+        level_path = str(Path(world_path) / "level.dat")
+        nbt = _load_nbt(level_path)
+        data = _level_data(nbt)
+        root = data.get("Player") if "Player" in data else None
+    if root is None and isinstance(nbt, Compound) and "Data" in nbt:
+        root = nbt["Data"]
+    if root is None:
+        return None
+
+    def gi(key, default=0):
+        return _as_int(root.get(key, default)) if key in root else default
+
+    abilities = root.get("abilities") if "abilities" in root else Compound()
+    inv = _read_item_list(root.get("Inventory", root.get("inventory")))
+    ender = _read_item_list(root.get("EnderItems", root.get("enderItems", root.get("ender_items"))))
+    equip = _read_equipment(root)
+    return {
+        "inventory": inv,
+        "ender": ender,
+        "equipment": equip,
+        "health": gi("Health", 20),
+        "food": gi("foodLevel", 20),
+        "xp": gi("XpLevel", 0),
+        "xp_progress": _as_float(root.get("XpP", 0.0)) if "XpP" in root else 0.0,
+        "flying": _as_int(abilities.get("flying", 0)) != 0 if "flying" in abilities else False,
+        "instabuild": _as_int(abilities.get("instabuild", 0)) != 0 if "instabuild" in abilities else False,
+        "game_type": gi("playerGameType", gi("GameType", 0)),
+        "_nbt": nbt,
+        "_root": root,
+        "_player_path": player_path,
+        "_level_path": level_path,
+    }
+
+
+def _build_item_compound(slot, iid, count, damage, raw=None, enchant=None):
+    """构造/复用物品复合；保留原有未知 tag 字段与新旧版本字段形态。"""
+    if raw is not None:
+        comp = Compound(raw)
+    else:
+        comp = Compound()
+    if iid and ":" not in iid:
+        iid = "minecraft:" + iid
+
+    count = max(1, min(64, count))
+    # 槽位：旧版 Slot(Byte)，1.20.5+ 常见 slot(Int)；装备/副手使用独立槽位名，不写数值槽位
+    if isinstance(slot, str):
+        if "slot" in comp:
+            del comp["slot"]
+        elif "Slot" in comp:
+            del comp["Slot"]
+    elif "slot" in comp:
+        comp["slot"] = Int(slot)
+    else:
+        comp["Slot"] = Byte(slot)
+    comp["id"] = String(iid)
+    # 数量：旧版 Count(Byte)，新版 count(Int)；按原字段形态写回
+    if "count" in comp:
+        comp["count"] = Int(count)
+    elif "Count" in comp:
+        comp["Count"] = Byte(count)
+    else:
+        comp["Count"] = Byte(count)
+
+    # 耐久只写旧版 Damage；新版耐久位于 components，避免给现代物品追加旧字段
+    is_modern = "count" in comp or "components" in comp
+    if is_modern:
+        if "Damage" in comp:
+            del comp["Damage"]
+        comps = comp.get("components") if "components" in comp else None
+        existing_damage = None
+        if comps is not None and "minecraft:damage" in comps:
+            existing_damage = _as_int(comps["minecraft:damage"], 0)
+        if damage > 0 or existing_damage is not None:
+            if comps is None:
+                comps = Compound()
+                comp["components"] = comps
+            comps["minecraft:damage"] = Int(damage if damage > 0 else (existing_damage or 0))
+    else:
+        if damage or "Damage" in comp:
+            comp["Damage"] = Short(max(0, damage))
+    if enchant is not None:
+        _apply_enchants(comp, enchant)
+    return comp
+
+
+def write_world_settings(world_path, settings):
+    """写回世界级设置；写前自动备份。settings 含可改字段。"""
+    p = Path(world_path) / "level.dat"
+    _backup_file(p)
+    nbt = _load_nbt(p)
+    data = _level_data(nbt)
+
+    if "name" in settings and settings["name"]:
+        data["LevelName"] = String(str(settings["name"]))
+    seed_int = None
+    if settings.get("seed") is not None:
+        seed_int = int(settings["seed"])
+        data["RandomSeed"] = Long(seed_int)
+        if "Seed" in data:
+            data["Seed"] = Long(seed_int)
+        wgs = data.get("WorldGenSettings") if "WorldGenSettings" in data else None
+        if isinstance(wgs, Compound):
+            wgs["seed"] = Long(seed_int)
+    if "game_type" in settings:
+        mode_val = Byte(int(settings["game_type"]))
+        data["GameType"] = mode_val
+        if "playerGameType" in data:
+            data["playerGameType"] = mode_val
+    if "difficulty" in settings:
+        diff_val = int(settings["difficulty"])
+        data["Difficulty"] = Byte(diff_val)
+        ds = data.get("difficulty_settings") if "difficulty_settings" in data else None
+        if ds is None:
+            ds = Compound()
+            data["difficulty_settings"] = ds
+        ds["difficulty"] = String(DIFFICULTY_NAMES.get(diff_val, "normal"))
+    if "hardcore" in settings:
+        hc_val = Byte(1 if settings["hardcore"] else 0)
+        data["Hardcore"] = hc_val
+        if "hardcore" in data:
+            data["hardcore"] = hc_val
+        ds = data.get("difficulty_settings") if "difficulty_settings" in data else None
+        if ds is None:
+            ds = Compound()
+            data["difficulty_settings"] = ds
+        ds["hardcore"] = hc_val
+    if "cheats" in settings:
+        cheat_val = Byte(1 if settings["cheats"] else 0)
+        data["AllowCommands"] = cheat_val
+        if "allowCommands" in data:
+            data["allowCommands"] = cheat_val
+    if "spawn" in settings:
+        sx, sy, sz = settings["spawn"]
+        data["SpawnX"] = Int(int(sx))
+        data["SpawnY"] = Int(int(sy))
+        data["SpawnZ"] = Int(int(sz))
+        spawn_comp = data.get("spawn") if "spawn" in data else None
+        if isinstance(spawn_comp, Compound) and "pos" in spawn_comp:
+            try:
+                pos = spawn_comp["pos"]
+                if len(pos) >= 3:
+                    pos[0] = Int(int(sx))
+                    pos[1] = Int(int(sy))
+                    pos[2] = Int(int(sz))
+            except Exception:
+                pass
+    if "day_time" in settings:
+        data["DayTime"] = Long(int(settings["day_time"]))
+    _safe_save(nbt, p)
+
+    if seed_int is not None:
+        wf = Path(world_path) / "data" / "minecraft" / "world_gen_settings.dat"
+        if wf.exists():
+            try:
+                _backup_file(wf)
+                wn = _load_nbt(wf)
+                wd = wn.get("data", wn.get("Data", wn))
+                if wd is not None:
+                    wd["seed"] = Long(seed_int)
+                    _safe_save(wn, wf)
+            except Exception:
+                pass
+
+
+def write_player(player, items_inventory, items_ender, attrs, items_equipment=None):
+    """写回玩家物品栏/末影箱/装备/属性；写前备份。player 为 read_player 返回的 dict。"""
+    nbt = player["_nbt"]
+    root = player["_root"]
+    if player["_player_path"]:
+        target = Path(player["_player_path"])
+    else:
+        target = Path(player["_level_path"])
+    _backup_file(target)
+
+    def pack(items):
+        lst = List[Compound]()
+        for it in items:
+            lst.append(_build_item_compound(it["slot"], it["id"], it["count"],
+                                            it["damage"], it.get("raw"), it.get("enchant")))
+        return lst
+
+    root["Inventory"] = pack(items_inventory)
+    root["EnderItems"] = pack(items_ender)
+    if items_equipment is not None:
+        eq = Compound()
+        for it in items_equipment:
+            slot_text = str(it.get("slot", ""))
+            key = EQUIP_LABEL_TO_KEY.get(slot_text.replace("装备:", "", 1))
+            if key:
+                eq[key] = _build_item_compound(slot_text, it["id"], it["count"],
+                                               it["damage"], it.get("raw"), it.get("enchant"))
+        root["equipment"] = eq
+
+    if "health" in attrs:
+        root["Health"] = Short(max(0, min(20, int(attrs["health"]))))
+    if "food" in attrs:
+        root["foodLevel"] = Int(max(0, min(20, int(attrs["food"]))))
+    if "xp" in attrs:
+        root["XpLevel"] = Int(max(0, int(attrs["xp"])))
+    if "xp_progress" in attrs:
+        root["XpP"] = Float(max(0.0, min(1.0, float(attrs["xp_progress"]))))
+    if "game_type" in attrs:
+        mode_val = Byte(int(attrs["game_type"]))
+        root["playerGameType"] = mode_val
+        if "GameType" in root:
+            root["GameType"] = mode_val
+    if "flying" in attrs or "instabuild" in attrs:
+        abilities = root.get("abilities") if "abilities" in root else Compound()
+        if "flying" in attrs:
+            abilities["flying"] = Byte(1 if attrs["flying"] else 0)
+        if "instabuild" in attrs:
+            abilities["instabuild"] = Byte(1 if attrs["instabuild"] else 0)
+        root["abilities"] = abilities
+
+    _safe_save(nbt, target)
+
+
+def _parse_region_filename(name):
+    """解析 r.<rx>.<rz>.mca，失败返回 (None, None)。"""
+    try:
+        parts = name.lower().removesuffix(".mca").split(".")
+        if len(parts) == 3 and parts[0] == "r":
+            return int(parts[1]), int(parts[2])
+    except Exception:
+        pass
+    return None, None
+
+
+def _read_mca_occupancy(path):
+    """读取 MCA 头部 32x32 区块占用表，返回 cells 与已生成区块数。"""
+    cells = [[False] * 32 for _ in range(32)]
+    present = 0
+    try:
+        with open(path, "rb") as f:
+            data = f.read(4096)
+        if len(data) < 4096:
+            return cells, 0
+        for i in range(1024):
+            off = int.from_bytes(data[i * 4:i * 4 + 2], "big")
+            sectors = data[i * 4 + 2]
+            x, z = i % 32, i // 32
+            ok = off > 0 and sectors > 0
+            cells[z][x] = ok
+            if ok:
+                present += 1
+    except Exception:
+        return cells, 0
+    return cells, present
+
+
+def list_regions(world_path):
+    """扫描所有维度的 region 目录与 .mca 区块文件，兼容新旧目录布局。"""
+    wp = Path(world_path)
+    regions = []
+    dim_label = {"DIM-1": "下界", "DIM1": "末地", "region_nether": "下界",
+                 "region_the_end": "末地", "region": "主世界",
+                 "the_nether": "下界", "the_end": "末地", "overworld": "主世界"}
+    region_dirs = []
+    try:
+        for sub in wp.rglob("region"):
+            if sub.is_dir():
+                region_dirs.append(sub)
+    except Exception:
+        pass
+    for rd in sorted(set(region_dirs)):
+        parent = rd.parent
+        if parent == wp:
+            label = "主世界"
+        else:
+            label = dim_label.get(parent.name, parent.name)
+        files = []
+        for f in sorted(rd.glob("*.mca")):
+            rx, rz = _parse_region_filename(f.name)
+            cells, present = _read_mca_occupancy(f)
+            files.append({"name": f.name, "rx": rx, "rz": rz,
+                          "present": present, "cells": cells})
+        if files:
+            regions.append({"label": label, "dir": str(rd), "files": files})
+    return regions
+
+
+def import_region_file(world_path, region_dir, src_file):
+    """把外部 .mca 复制进目标 region 目录；同名先备份。"""
+    src = Path(src_file)
+    dest_dir = Path(region_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / src.name
+    if dest.exists():
+        _backup_file(dest)
+    shutil.copy2(src, dest)
+    return str(dest)
+
+
+def export_region_file(region_dir, file_name, out_dir):
+    """导出指定 .mca 到外部目录。"""
+    src = Path(region_dir) / file_name
+    out = Path(out_dir) / file_name
+    shutil.copy2(src, out)
+    return str(out)
+
+
+def _looks_like_image(data):
+    """粗略校验响应确实是图片，避免把 HTML 错误页写进图标缓存"""
+    if not data or len(data) < 12:
+        return False
+    head = bytes(data[:12])
+    return (head.startswith(b"\x89PNG") or head.startswith(b"\xff\xd8")
+            or head.startswith(b"GIF8") or head.startswith(b"RIFF"))
+
+
+def fetch_mc_versions():
+    """拉取 MC 版本列表：镜像 / 官方并发竞速取首个成功；全挂时返回内置兜底版本。"""
+    data = None
+    sources = ordered_urls(BMCLAPI_MANIFEST, MOJANG_VERSION_MANIFEST)
+    r = fetch_first_ok(sources, timeout=(6, 12))
+    if r is not None:
+        try:
+            data = r.json()
+        except Exception:
+            data = None
+    if not data or not data.get("versions"):
+        return [{"id": v, "type": "release", "url": "", "releaseTime": ""}
+                for v in FALLBACK_MC_VERSIONS]
+    return [{"id": v.get("id"), "type": v.get("type"),
+             "url": v.get("url"), "releaseTime": v.get("releaseTime", "")}
+            for v in data.get("versions", [])]
+
+
+def fetch_search_hits(query, res_type, mc_version="", loader="", limit=20):
+    """Modrinth 搜索（query 为空即热门列表；中文关键词会映射为英文同义词）"""
+    query = normalize_search_query(query)
+    facets = [[f"project_type:{res_type}"]]
+    if mc_version:
+        facets.append([f"versions:{mc_version}"])
+    if loader and res_type == "mod":
+        facets.append([f"categories:{loader}"])
+    params = {"query": query, "facets": json.dumps(facets),
+              "limit": limit, "index": "relevance"}
+    r = HTTP_SESSION.get(f"{MODRINTH_API}/search", params=params, timeout=(6, 30))
+    r.raise_for_status()
+    return r.json().get("hits", [])
+
+
+class SearchThread(QThread):
+    results = Signal(list)
+    error = Signal(str)
+
+    def __init__(self, query, res_type, mc_version="", loader=""):
+        super().__init__()
+        self.query = query
+        self.res_type = res_type
+        self.mc_version = mc_version
+        self.loader = loader
+
+    def run(self):
+        try:
+            self.results.emit(fetch_search_hits(self.query, self.res_type,
+                                                self.mc_version, self.loader))
+        except Exception as e:
+            self.error.emit(str(e))
+
+
+# ============ MC 版本列表线程 ============
+class MCVersionListThread(QThread):
+    list_loaded = Signal(list)  # [{id, type, url, releaseTime}]
+    error = Signal(str)
+
+    def run(self):
+        try:
+            versions = fetch_mc_versions()
+            if not versions:
+                self.error.emit("无法获取 MC 版本列表（网络受限）")
+                return
+            self.list_loaded.emit(versions)
+        except Exception as e:
+            self.error.emit(str(e))
+
+
+# ============ MC 版本下载线程 ============
+class MCVersionDownloadThread(QThread):
+    progress = Signal(int, str)
+    finished = Signal(bool, str)
+
+    def __init__(self, version_info, minecraft_dir, loader_type="vanilla"):
+        super().__init__()
+        self.version_info = version_info
+        self.minecraft_dir = minecraft_dir
+        self.loader_type = loader_type  # vanilla / fabric / forge / neoforge / quilt
+        self.headers = {"User-Agent": "PCLDownloader/1.0"}
+        self._last_t = time.time()
+        self._last_bytes = 0
+        self._speed = ""
+        self._speed_bps = 0.0
+
+    @staticmethod
+    def _fmt_size(n):
+        if n >= 1024 * 1024:
+            return f"{n / 1024 / 1024:.1f}MB"
+        return f"{n / 1024:.0f}KB"
+
+    @staticmethod
+    def _fmt_rate(bps):
+        if bps >= 1024 * 1024:
+            return f"{bps / 1024 / 1024:.1f} MB/s"
+        return f"{bps / 1024:.0f} KB/s"
+
+    @staticmethod
+    def _short_err(err, limit=110):
+        """把异常压缩成一句人类可读的短错误，避免弹窗里塞满堆栈"""
+        import re as _re
+        if err is None:
+            return "未知错误"
+        if isinstance(err, Exception):
+            resp = getattr(err, "response", None)
+            if resp is not None and resp.status_code >= 400:
+                url = getattr(resp, "url", "") or ""
+                url = _re.sub(r"https?://[^/]+", "", url)
+                return f"HTTP {resp.status_code}{(' ' + url) if url else ''}"
+            if err.__class__.__name__ in ("Timeout", "ReadTimeout", "ConnectTimeout"):
+                return "连接超时"
+            if err.__class__.__name__.startswith("Connection"):
+                return "网络连接失败"
+            text = str(err) or err.__class__.__name__
+        else:
+            text = str(err)
+        text = _re.sub(r"\s+", " ", text).strip()
+        return text[:limit] + ("…" if len(text) > limit else "")
+
+    def _speed_text(self, nbytes):
+        """平滑速度显示（0.5s 采样 + 指数平滑），避免数字乱跳"""
+        now = time.time()
+        dt = now - self._last_t
+        if dt >= 0.5:
+            inst = max(0.0, float(nbytes - self._last_bytes)) / dt
+            self._speed_bps = inst if self._speed_bps <= 0 else (self._speed_bps * 0.6 + inst * 0.4)
+            self._last_t = now
+            self._last_bytes = nbytes
+            self._speed = self._fmt_rate(self._speed_bps)
+        return self._speed
+
+    def _find_java(self):
+        """查找可用的 Java（跨平台：JAVA_HOME → PATH → 常见安装目录）"""
+        import shutil
+        # 1. JAVA_HOME
+        jh = os.environ.get("JAVA_HOME", "")
+        if jh:
+            cand = Path(jh) / "bin" / JAVA_EXE
+            if cand.exists():
+                return str(cand)
+        # 2. PATH 中的 java
+        j = shutil.which(JAVA_EXE) or shutil.which("java")
+        if j:
+            return j
+        # 3. 常见安装位置（含 macOS 的 Contents/Home 布局）
+        for base in _java_search_roots():
+            if not base.exists():
+                continue
+            for jdk in base.iterdir():
+                cand = jdk / "bin" / JAVA_EXE
+                if cand.exists():
+                    return str(cand)
+                cand2 = jdk / "Contents" / "Home" / "bin" / JAVA_EXE
+                if cand2.exists():
+                    return str(cand2)
+        return None
+
+    def _run_java(self, java, args):
+        import subprocess
+        cmd = [java] + args
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        return proc.returncode == 0, (proc.stdout or "") + (proc.stderr or "")
+
+    @staticmethod
+    def _fabric_loader_versions(loaders):
+        """从 Fabric Meta 响应中解析 Loader 版本号列表（兼容新旧两种结构）
+
+        新结构: [{"loader": {"version": "0.20.1", "stable": true}, ...}, ...]（2026 版接口）
+        旧结构: [{"version": "0.16.10", "stable": true}, ...]
+        返回按「稳定版优先」排序的版本号列表。
+        """
+        picked = []
+        if not isinstance(loaders, list):
+            return picked
+        for ent in loaders:
+            if not isinstance(ent, dict):
+                continue
+            inner = ent.get("loader")
+            if isinstance(inner, dict):
+                ver = inner.get("version")
+                stable = bool(inner.get("stable", False))
+            else:
+                ver = ent.get("version")
+                stable = bool(ent.get("stable", False))
+            if isinstance(ver, str) and ver:
+                picked.append((0 if stable else 1, ver))
+        seen, ordered = set(), []
+        for _, ver in sorted(picked, key=lambda x: x[0]):
+            if ver not in seen:
+                seen.add(ver)
+                ordered.append(ver)
+        return ordered
+
+    # ---- 加载器内嵌（把 Fabric / Quilt 合并进实例自身的版本 json） ----
+    @staticmethod
+    def _merge_args(base, extra):
+        """把加载器的 arguments 合并进原版 arguments（dict 按 game/jvm 列表拼接）"""
+        if isinstance(base, dict) and isinstance(extra, dict):
+            out = dict(base)
+            for k, v in extra.items():
+                if isinstance(v, list):
+                    out[k] = list(base.get(k) or []) + list(v)
+                elif k not in out:
+                    out[k] = v
+            return out
+        if isinstance(base, list) and isinstance(extra, list):
+            return list(base) + list(extra)
+        return extra if extra else base
+
+    @staticmethod
+    def _lib_key(lib):
+        """库的统一去重键：优先 artifact 路径，其次 maven 坐标"""
+        if not isinstance(lib, dict):
+            return ""
+        art = ((lib.get("downloads") or {}).get("artifact") or {})
+        return str(art.get("path") or lib.get("name") or "")
+
+    def _loader_libs_for_embed(self, libs, repo, lib_root):
+        """把 maven 坐标形式的加载器库补成 downloads.artifact 形式
+
+        Fabric/Quilt 的 profile 只给 name+url，部分启动器（含 PCL2 的校验流程）更认
+        downloads.artifact。这里补 path/url/size/sha1，并用本地已下好的文件校对尺寸。
+        """
+        import hashlib
+        out = []
+        for lib in libs or []:
+            if not isinstance(lib, dict):
+                continue
+            lib = dict(lib)
+            name = str(lib.get("name") or "").strip()
+            parts = name.split(":")
+            if len(parts) < 3 or not all(parts[:3]):
+                out.append(lib)
+                continue
+            group, artifact, version = parts[0], parts[1], parts[2]
+            cls = parts[3] if len(parts) > 3 else ""
+            fn = f"{artifact}-{version}{('-' + cls) if cls else ''}.jar"
+            rel = f"{group.replace('.', '/')}/{artifact}/{version}/{fn}"
+            base = str(lib.get("url") or repo).rstrip("/") + "/"
+            art = {"path": rel, "url": base + rel}
+            local = Path(lib_root) / rel
+            size = 0
+            try:
+                if local.exists():
+                    size = local.stat().st_size
+            except Exception:
+                size = 0
+            if size > 0:
+                art["size"] = size
+                if lib.get("sha1"):
+                    try:
+                        h = hashlib.sha1()
+                        with open(local, "rb") as f:
+                            for chunk in iter(lambda: f.read(1 << 20), b""):
+                                h.update(chunk)
+                        if h.hexdigest() == lib["sha1"]:
+                            art["sha1"] = lib["sha1"]
+                    except Exception:
+                        pass
+            elif lib.get("size"):
+                art["size"] = lib["size"]
+            lib["downloads"] = {"artifact": art}
+            out.append(lib)
+        return out
+
+    def _embed_loader_profile(self, profile, vid, vanilla_json, kind, repo):
+        """把加载器 profile 合并进 versions/{vid}/{vid}.json
+
+        合并后的实例：id 就是版本名、没有 inheritsFrom、mainClass 指向加载器，
+        启动器（PCL2 / HMCL / 官方核心）会直接把它识别成 Fabric / Quilt 版本。
+        返回 (json 路径, 错误信息)。
+        """
+        import copy
+        vdir = Path(self.minecraft_dir) / "versions" / vid
+        vdir.mkdir(parents=True, exist_ok=True)
+        target = vdir / f"{vid}.json"
+
+        base = copy.deepcopy(vanilla_json or {})
+        if not (base.get("mainClass") or "").startswith("net.minecraft.client.main"):
+            base = {}
+            for cand in (vdir / f"{vid}.vanilla.json", target):
+                try:
+                    if not cand.exists():
+                        continue
+                    loaded = json.loads(cand.read_text(encoding="utf-8"))
+                    if (loaded.get("mainClass") or "").startswith("net.minecraft.client.main"):
+                        base = loaded
+                        break
+                except Exception:
+                    continue
+        if not base:
+            return None, "缺少纯原版版本清单，无法内嵌（请重新下载该版本）"
+
+        # 备份纯原版清单：以后重复执行始终基于它合并，不会叠加
+        try:
+            backup = vdir / f"{vid}.vanilla.json"
+            backup.write_text(json.dumps(base, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+        merged = copy.deepcopy(base)
+        merged["id"] = vid
+        merged.pop("inheritsFrom", None)
+        merged.pop("jar", None)
+        merged["mainClass"] = profile.get("mainClass") or merged.get("mainClass")
+        merged["arguments"] = self._merge_args(base.get("arguments"), profile.get("arguments"))
+
+        lib_root = Path(self.minecraft_dir) / "libraries"
+        libs = list(base.get("libraries") or [])
+        have = {self._lib_key(l) for l in libs if self._lib_key(l)}
+        added = 0
+        for l in self._loader_libs_for_embed(profile.get("libraries") or [], repo, lib_root):
+            k = self._lib_key(l)
+            if k and k in have:
+                continue
+            if k:
+                have.add(k)
+            libs.append(l)
+            added += 1
+        if added == 0:
+            # 加载器库一个都没并进来，说明 profile 残缺，宁可报错也不要产出半成品
+            return None, "加载器 profile 里没有可用的 libraries（接口返回不完整，请重试）"
+        merged["libraries"] = libs
+
+        # 原子写入，避免启动器读到半截 json
+        try:
+            tmp = target.with_name(f"{vid}.json.tmp")
+            tmp.write_text(json.dumps(merged, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, target)
+        except Exception as e:
+            return None, f"写入版本 json 失败：{e}"
+        return target, ""
+
+    def _retire_generated_loader_dirs(self, vid, prefixes):
+        """把以前生成的独立加载器目录挪到备份区，避免启动器里出现重复版本"""
+        import shutil
+        moved = []
+        vs = Path(self.minecraft_dir) / "versions"
+        if not vs.exists():
+            return moved
+        try:
+            size_ref = (vs / vid / f"{vid}.jar").stat().st_size
+        except Exception:
+            size_ref = -1
+        for d in list(vs.iterdir()):
+            try:
+                if not d.is_dir():
+                    continue
+                nm = d.name
+                if not any(nm.startswith(p) and nm.endswith("-" + vid) for p in prefixes):
+                    continue
+                jf = d / f"{nm}.json"
+                jar = d / f"{nm}.jar"
+                data = json.loads(jf.read_text(encoding="utf-8"))
+                if data.get("id") != nm or data.get("inheritsFrom") != vid:
+                    continue
+                # 只有 jar 与原版客户端同尺寸（本程序复制的那份）才挪走，避免误动用户自己的版本
+                if size_ref > 0:
+                    if not jar.exists() or jar.stat().st_size != size_ref:
+                        continue
+                bak = Path(self.minecraft_dir) / ".pcl_embedded_backup"
+                bak.mkdir(parents=True, exist_ok=True)
+                dst = bak / nm
+                if dst.exists():
+                    shutil.rmtree(dst, ignore_errors=True)
+                shutil.move(str(d), str(dst))
+                moved.append(nm)
+            except Exception:
+                continue
+        return moved
+
+    def _find_loader_children(self, vid):
+        """查找继承自本版本、且自身又带加载器的版本
+
+        把加载器内嵌进 vid 后，这类子版本的父版本会变成 Fabric，
+        可能导致双层加载器，需要提示用户。
+        """
+        found = []
+        vs = Path(self.minecraft_dir) / "versions"
+        if not vs.exists():
+            return found
+        for d in vs.iterdir():
+            try:
+                if not d.is_dir() or d.name == vid:
+                    continue
+                jf = d / f"{d.name}.json"
+                if not jf.exists():
+                    continue
+                data = json.loads(jf.read_text(encoding="utf-8"))
+                if data.get("inheritsFrom") != vid:
+                    continue
+                mc = str(data.get("mainClass") or "").lower()
+                if "fabric" in mc or "quilt" in mc or "forge" in mc:
+                    found.append(d.name)
+            except Exception:
+                continue
+        return found
+
+    def _verify_embedded_instance(self, vid):
+        """自检：确认实例 json 能被启动器当成加载器版本解析、依赖文件齐全
+        返回 (fatal, warns)"""
+        fatal, warns = [], []
+        vdir = Path(self.minecraft_dir) / "versions" / vid
+        jf = vdir / f"{vid}.json"
+        if not jf.exists():
+            return ["版本 json 不存在"], warns
+        try:
+            data = json.loads(jf.read_text(encoding="utf-8"))
+        except Exception as e:
+            return [f"版本 json 解析失败：{e}"], warns
+        if data.get("id") != vid:
+            fatal.append(f"id 与目录名不一致（{data.get('id')}）")
+        if data.get("inheritsFrom"):
+            fatal.append("仍带 inheritsFrom，启动器会去父版本取文件")
+        mc = str(data.get("mainClass") or "")
+        if "fabric" not in mc.lower() and "quilt" not in mc.lower():
+            fatal.append(f"mainClass 未指向加载器（{mc}）")
+        if not (vdir / f"{vid}.jar").exists():
+            fatal.append("客户端 jar 缺失")
+        if not data.get("libraries"):
+            fatal.append("libraries 为空")
+        if not data.get("assetIndex"):
+            warns.append("缺少 assetIndex")
+        lib_root = Path(self.minecraft_dir) / "libraries"
+        missing = []
+        for lib in data.get("libraries") or []:
+            if not self._rules_allow(lib.get("rules")):
+                continue
+            rel = self._lib_key(lib)
+            if not rel:
+                continue
+            if not (lib_root / rel).exists():
+                missing.append(rel)
+        if missing:
+            warns.append(f"{len(missing)} 个依赖库文件缺失（如 {missing[0]}）")
+        return fatal, warns
+
+    def _install_fabric(self, headers, vid, jar_path, vanilla_json=None):
+        self.progress.emit(70, "获取 Fabric Loader 信息...")
+        loaders, last_err = [], ""
+        for attempt in range(2):
+            try:
+                fr = HTTP_SESSION.get(
+                    f"https://meta.fabricmc.net/v2/versions/loader/{vid}",
+                    headers=headers, timeout=(8, 30)
+                )
+                fr.raise_for_status()
+                loaders = fr.json()
+                last_err = ""
+                break
+            except Exception as e:
+                last_err = e
+                time.sleep(1.0 + attempt)
+        if not loaders:
+            msg = f"{vid} 暂不支持 Fabric"
+            if last_err:
+                msg += f"（{self._short_err(last_err)}）"
+            return False, msg
+        versions = self._fabric_loader_versions(loaders)
+        if not versions:
+            return False, f"{vid} 的 Fabric Loader 列表解析失败（接口结构可能已变更）"
+        fabric_json, loader_ver, prof_err = None, versions[0], ""
+        # 逐个 Loader 版本尝试拉取 profile，避免某个版本不可用时直接失败
+        for cand in versions[:3]:
+            self.progress.emit(76, f"安装 Fabric {cand}...")
+            try:
+                pr = HTTP_SESSION.get(
+                    f"https://meta.fabricmc.net/v2/versions/loader/{vid}/{cand}/profile/json",
+                    headers=headers, timeout=(8, 30)
+                )
+                pr.raise_for_status()
+                pj = pr.json()
+                if not (pj.get("libraries") or []):
+                    raise IOError("profile 缺少 libraries")
+                fabric_json = pj
+                loader_ver = cand
+                break
+            except Exception as e:
+                prof_err = e
+                time.sleep(0.6)
+        if fabric_json is None:
+            return False, (f"{vid} 的 Fabric 安装配置获取失败：{self._short_err(prof_err)}"
+                           f"（可用 Loader：{', '.join(versions[:3])}）")
+        repo = "https://maven.fabricmc.net/"
+        self.progress.emit(88, f"下载 Fabric {loader_ver} 依赖库...")
+        miss = self._download_maven_libs(fabric_json.get("libraries") or [], repo, label="Fabric 库")
+        self.progress.emit(94, "合并 Fabric 到实例...")
+        target, err = self._embed_loader_profile(fabric_json, vid, vanilla_json, "fabric", repo)
+        if not target:
+            return False, f"Fabric 已下载但内嵌失败：{err}"
+        moved = self._retire_generated_loader_dirs(vid, ("fabric-loader-", "quilt-loader-"))
+        fatal, warns = self._verify_embedded_instance(vid)
+        if fatal:
+            return False, "内嵌后自检未通过：" + "；".join(fatal)
+        kids = self._find_loader_children(vid)
+        if kids:
+            warns.append(f"版本 {', '.join(kids)} 继承自 {vid} 且自带加载器，"
+                         f"会与内嵌版本叠加，建议直接用 {vid} 启动")
+        note = ""
+        if miss:
+            note += f"（{miss} 个库未下完，启动器会自动补全）"
+        if warns:
+            note += f"（自检提示：{'；'.join(warns)}）"
+        if moved:
+            note += f"（旧的分开版本 {', '.join(moved)} 已移到 .pcl_embedded_backup）"
+        return True, f"{vid} 已内嵌 Fabric {loader_ver}，启动器会显示为 Fabric 版本{note}"
+
+    def _install_quilt(self, headers, vid, jar_path, vanilla_json=None):
+        self.progress.emit(70, "获取 Quilt Loader 信息...")
+        loaders, last_err = [], ""
+        for attempt in range(2):
+            try:
+                qr = HTTP_SESSION.get(
+                    f"https://meta.quiltmc.org/v3/versions/loader/{vid}",
+                    headers=headers, timeout=(8, 30)
+                )
+                qr.raise_for_status()
+                loaders = qr.json()
+                last_err = ""
+                break
+            except Exception as e:
+                last_err = e
+                time.sleep(1.0 + attempt)
+        if not loaders:
+            msg = f"{vid} 暂不支持 Quilt"
+            if last_err:
+                msg += f"（{self._short_err(last_err)}）"
+            return False, msg
+        versions = self._fabric_loader_versions(loaders)
+        if not versions:
+            return False, f"{vid} 的 Quilt Loader 列表解析失败（接口结构可能已变更）"
+        quilt_json, loader_ver, prof_err = None, versions[0], ""
+        for cand in versions[:3]:
+            self.progress.emit(76, f"安装 Quilt {cand}...")
+            try:
+                pr = HTTP_SESSION.get(
+                    f"https://meta.quiltmc.org/v3/versions/loader/{vid}/{cand}/profile/json",
+                    headers=headers, timeout=(8, 30)
+                )
+                pr.raise_for_status()
+                qj = pr.json()
+                if not (qj.get("libraries") or []):
+                    raise IOError("profile 缺少 libraries")
+                quilt_json = qj
+                loader_ver = cand
+                break
+            except Exception as e:
+                prof_err = e
+                time.sleep(0.6)
+        if quilt_json is None:
+            return False, (f"{vid} 的 Quilt 安装配置获取失败：{self._short_err(prof_err)}"
+                           f"（可用 Loader：{', '.join(versions[:3])}）")
+        repo = "https://maven.quiltmc.org/repository/release/"
+        self.progress.emit(88, f"下载 Quilt {loader_ver} 依赖库...")
+        miss = self._download_maven_libs(quilt_json.get("libraries") or [], repo, label="Quilt 库")
+        self.progress.emit(94, "合并 Quilt 到实例...")
+        target, err = self._embed_loader_profile(quilt_json, vid, vanilla_json, "quilt", repo)
+        if not target:
+            return False, f"Quilt 已下载但内嵌失败：{err}"
+        moved = self._retire_generated_loader_dirs(vid, ("fabric-loader-", "quilt-loader-"))
+        fatal, warns = self._verify_embedded_instance(vid)
+        if fatal:
+            return False, "内嵌后自检未通过：" + "；".join(fatal)
+        kids = self._find_loader_children(vid)
+        if kids:
+            warns.append(f"版本 {', '.join(kids)} 继承自 {vid} 且自带加载器，"
+                         f"会与内嵌版本叠加，建议直接用 {vid} 启动")
+        note = ""
+        if miss:
+            note += f"（{miss} 个库未下完，启动器会自动补全）"
+        if warns:
+            note += f"（自检提示：{'；'.join(warns)}）"
+        if moved:
+            note += f"（旧的分开版本 {', '.join(moved)} 已移到 .pcl_embedded_backup）"
+        return True, f"{vid} 已内嵌 Quilt {loader_ver}，启动器会显示为 Quilt 版本{note}"
+
+    def _java_major(self, java):
+        """探测 Java 大版本号（失败返回 0）"""
+        import subprocess, re
+        try:
+            p = subprocess.run([java, "-version"], capture_output=True, text=True, timeout=20)
+            out = (p.stderr or "") + (p.stdout or "")
+            m = re.search(r'version\s+"(?:1\.)?(\d+)', out)
+            if m:
+                return int(m.group(1))
+        except Exception:
+            pass
+        return 0
+
+    def _install_forge_like(self, headers, vid, kind):
+        """Forge / NeoForge：官方 installer + Java"""
+        import shutil
+        java = self._find_java()
+        if not java:
+            return False, f"未找到 Java，无法安装 {kind}（请先安装 Java 17+ 并配置 JAVA_HOME 或加入 PATH）"
+        major = self._java_major(java)
+        if major and major < 17:
+            return False, f"安装 {kind} 需要 Java 17+，当前检测到 Java {major}，请升级 Java 后重试"
+        self.progress.emit(68, f"获取 {kind} 版本信息...")
+        if kind == "forge":
+            meta_official = "https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml"
+        else:
+            meta_official = "https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml"
+        meta_mirror = self._maven_mirror(meta_official)
+        meta_text = None
+        for mu in self._ordered_urls(meta_mirror, meta_official):
+            try:
+                mr = HTTP_SESSION.get(mu, headers=headers, timeout=(8, 30))
+                mr.raise_for_status()
+                meta_text = mr.text
+                break
+            except Exception:
+                continue
+        if not meta_text:
+            return False, f"获取 {kind} 版本失败（网络受限）"
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(meta_text)
+        # 找最新正式版（不以 - 开头、不含 beta/alpha）
+        versions = []
+        for v in root.findall(".//version"):
+            vs = (v.text or "").strip()
+            if vs and not vs.startswith("-") and "beta" not in vs.lower() and "alpha" not in vs.lower():
+                versions.append(vs)
+        if not versions:
+            return False, f"获取 {kind} 版本失败"
+
+        # 按目标 MC 版本筛选匹配的加载器版本
+        if kind == "forge":
+            # Forge 版本形如 "1.20.1-47.2.0"
+            cands = [v for v in versions if v.startswith(vid + "-")]
+        else:
+            # NeoForge 版本形如 "20.4.237"（对应 MC 1.20.4）
+            short = vid[2:] if vid.startswith("1.") else vid
+            cands = [v for v in versions if v.startswith(short + ".")]
+        if not cands:
+            return False, f"{kind} 没有匹配 Minecraft {vid} 的版本（该版本可能不支持 {kind}）"
+        loader_ver = cands[-1]
+        self.progress.emit(72, f"下载 {kind} 安装器 {loader_ver}...")
+
+        if kind == "forge":
+            installer_official = (f"https://maven.minecraftforge.net/net/minecraftforge/forge/"
+                                  f"{vid}-{loader_ver}/{vid}-{loader_ver}-installer.jar")
+            ver_dir = Path(self.minecraft_dir) / "versions" / f"{vid}-forge-{loader_ver}"
+        else:
+            installer_official = (f"https://maven.neoforged.net/releases/net/neoforged/neoforge/"
+                                  f"{loader_ver}/neoforge-{loader_ver}-installer.jar")
+            ver_dir = Path(self.minecraft_dir) / "versions" / f"{vid}-neoforge-{loader_ver}"
+
+        installer_path = Path(self.minecraft_dir) / ".cache" / f"{kind}-{vid}-{loader_ver}-installer.jar"
+        installer_path.parent.mkdir(parents=True, exist_ok=True)
+        installer_mirror = self._maven_mirror(installer_official)
+        if not self._download_file(
+                self._ordered_urls(installer_mirror, installer_official),
+                installer_path, timeout=180):
+            return False, f"下载 {kind} 安装器失败（网络受限）"
+
+        self.progress.emit(80, f"运行 {kind} 安装器（首次需下载依赖，请耐心等待）...")
+        ok, out = self._run_java(java, ["-jar", str(installer_path), "--installClient", self.minecraft_dir])
+        if not ok:
+            return False, f"{kind} 安装失败: {out[-300:] if out else '未知错误'}"
+        return True, f"{vid} + {kind} {loader_ver}"
+
+    # ================= 下载工具 =================
+    def _p(self, pct, text):
+        try:
+            self.progress.emit(int(max(0, min(100, pct))), text)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _ordered_urls(mirror, official):
+        """按「自动测速 / 镜像优先 / 官方优先」返回候选 URL 顺序"""
+        return ordered_urls(mirror, official)
+
+    def _download_file(self, urls, dest, timeout=60, on_progress=None, size_hint=None):
+        """高速下载：交给 fast_download（实测选源 + 分片并行 + 慢源切换）。
+        目标已存在且非空则跳过；on_progress(downloaded_bytes, total_bytes)。"""
+        return fast_download(
+            urls, dest, headers=self.headers, timeout=timeout,
+            on_progress=on_progress, size_hint=size_hint,
+            cancel_check=lambda: self.isInterruptionRequested())
+
+    @staticmethod
+    def _sha1_ok(path, expected):
+        """校验文件 SHA1 是否与资源索引一致（损坏/截断时返回 False）"""
+        import hashlib
+        try:
+            h = hashlib.sha1()
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(131072), b""):
+                    h.update(chunk)
+            return h.hexdigest() == expected
+        except Exception:
+            return False
+
+    def _verified_download(self, urls, dest, sha1=None, timeout=60, on_progress=None,
+                           size_hint=None):
+        """下载并在开启校验时比对 SHA1；损坏则删除重下一次，仍不符判失败。"""
+        ok = self._download_file(urls, dest, timeout=timeout, on_progress=on_progress,
+                                 size_hint=size_hint)
+        if ok and CONFIG.get("verify_assets", True) and sha1:
+            if not self._sha1_ok(dest, sha1):
+                try:
+                    dest.unlink()
+                except Exception:
+                    pass
+                ok = self._download_file(urls, dest, timeout=timeout, on_progress=on_progress,
+                                         size_hint=size_hint)
+                if ok and not self._sha1_ok(dest, sha1):
+                    ok = False
+                    try:
+                        dest.unlink()
+                    except Exception:
+                        pass
+        return ok
+
+    @staticmethod
+    def _rules_allow(rules):
+        """判断该 library 是否适用于当前平台与架构（有 rules 时默认不允许）"""
+        if not rules:
+            return True
+        allowed = False
+        for r in rules:
+            action = r.get("action", "allow")
+            osr = r.get("os") or {}
+            name = osr.get("name")
+            if name and name != MC_OS_NAME:
+                continue
+            if not _arch_rule_match(osr.get("arch")):
+                continue
+            if action == "allow":
+                allowed = True
+            elif action == "disallow":
+                allowed = False
+        return allowed
+
+    @staticmethod
+    def _is_natives_current(path):
+        """是否为本机当前平台的 natives jar（按 slug 匹配，排除不匹配的架构包）"""
+        if not path:
+            return False
+        p = path.lower()
+        if not p.endswith(".jar") or NATIVES_SLUG not in p:
+            return False
+        if not IS_ARM and "-arm64" in p:
+            return False
+        if IS_ARM and "-x86" in p:
+            return False
+        return True
+
+    @staticmethod
+    def _maven_mirror(url):
+        """把官方库地址映射到 BMCLAPI 国内镜像"""
+        try:
+            if "libraries.minecraft.net/" in url:
+                return "https://bmclapi2.bangbang93.com/maven/" + url.split("libraries.minecraft.net/", 1)[1]
+            if "maven.fabricmc.net/" in url:
+                return "https://bmclapi2.bangbang93.com/maven/" + url.split("maven.fabricmc.net/", 1)[1]
+            if "maven.quiltmc.org/" in url:
+                rel = url.split("maven.quiltmc.org/", 1)[1]
+                for pref in ("repository/release/", "repository/"):
+                    if rel.startswith(pref):
+                        rel = rel[len(pref):]
+                        break
+                return "https://bmclapi2.bangbang93.com/maven/" + rel
+            if "/maven/" in url:
+                return "https://bmclapi2.bangbang93.com" + url[url.index("/maven/"):]
+        except Exception:
+            pass
+        return url
+
+    def _extract_jar_to_natives(self, jar, natives_dir):
+        """从 jar 中解压出本机动态库到 natives 目录"""
+        import zipfile
+        try:
+            with zipfile.ZipFile(jar) as z:
+                for name in z.namelist():
+                    if name.lower().endswith(NATIVE_EXT):
+                        try:
+                            out = Path(natives_dir) / Path(name.replace("\\", "/")).name
+                            out.parent.mkdir(parents=True, exist_ok=True)
+                            with z.open(name) as src, open(out, "wb") as dst:
+                                dst.write(src.read())
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
+    def _extract_native(self, info, natives_dir):
+        """下载 natives jar 并解压出本机动态库（.dll/.so/.dylib）到 natives 目录"""
+        if not info or not info.get("url") or not info.get("path"):
+            return
+        jar = Path(self.minecraft_dir) / "libraries" / info["path"]
+        if not self._download_file([self._maven_mirror(info["url"]), info["url"]], jar):
+            return
+        self._extract_jar_to_natives(jar, natives_dir)
+
+    def _download_libraries(self, vjson, vid):
+        """并发下载依赖库(libraries)，完成后解压 natives"""
+        import threading as _th
+        from concurrent.futures import ThreadPoolExecutor
+        libs = vjson.get("libraries") or []
+        natives_dir = Path(self.minecraft_dir) / "versions" / vid / f"{vid}-natives"
+        try:
+            natives_dir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+
+        jobs = []           # (artifact, dest)
+        native_tasks = []   # classifier 形式的 natives 信息
+        for lib in libs:
+            if self.isInterruptionRequested():
+                break
+            if not self._rules_allow(lib.get("rules")):
+                continue
+            dl = lib.get("downloads") or {}
+            art = dl.get("artifact") or {}
+            if art.get("url") and art.get("path"):
+                dest = Path(self.minecraft_dir) / "libraries" / art["path"]
+                jobs.append((art, dest))
+            natives = lib.get("natives") or {}
+            cls_key = natives.get(NATIVES_CLASSIFIER)
+            if cls_key:
+                arch_token = "aarch64" if IS_ARM else "64"
+                cls_key = cls_key.replace("${arch}", arch_token)
+                info = (dl.get("classifiers") or {}).get(cls_key)
+                if info and self._is_natives_current(info.get("path")):
+                    native_tasks.append(info)
+            else:
+                for k, v in (dl.get("classifiers") or {}).items():
+                    if NATIVES_SLUG in k and self._is_natives_current(v.get("path")):
+                        native_tasks.append(v)
+                        break
+
+        total = max(1, len(jobs))
+        state = {"done": 0, "failed": 0}
+        lock = _th.Lock()
+
+        def dl_job(item):
+            art, dest = item
+            ok = self._verified_download(
+                self._ordered_urls(self._maven_mirror(art["url"]), art["url"]),
+                dest, sha1=art.get("sha1"), size_hint=art.get("size"))
+            with lock:
+                if ok:
+                    state["done"] += 1
+                else:
+                    state["failed"] += 1
+                d = state["done"] + state["failed"]
+                if d % 5 == 0 or d == total:
+                    self._p(10 + (d / total) * 30, f"下载依赖库 {d}/{total}")
+            return ok, dest, art
+
+        workers = cfg_int("asset_threads", 24, 1, 32)
+        failed = 0
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for ok, dest, art in ex.map(dl_job, jobs):
+                if not ok:
+                    failed += 1
+                elif self._is_natives_current(art["path"]):
+                    # 1.19+ 把 natives 作为独立 artifact 提供，需解压出 dll
+                    self._extract_jar_to_natives(dest, natives_dir)
+
+        for info in native_tasks:
+            if self.isInterruptionRequested():
+                break
+            self._extract_native(info, natives_dir)
+        return failed
+
+    def _download_maven_libs(self, libs, default_repo, label="加载器库"):
+        """下载 maven 坐标形式（name + url）的库，供 Fabric / Quilt 安装器清单使用"""
+        import threading as _th
+        from concurrent.futures import ThreadPoolExecutor
+        jobs = []
+        for lib in libs or []:
+            if self.isInterruptionRequested():
+                break
+            if not self._rules_allow(lib.get("rules")):
+                continue
+            if (lib.get("downloads") or {}).get("artifact"):
+                continue  # 官方 downloads 格式的库由主流程负责
+            name = str(lib.get("name") or "").strip()
+            parts = name.split(":")
+            if len(parts) < 3 or not all(parts[:3]):
+                continue
+            group, artifact, version = parts[0], parts[1], parts[2]
+            classifier = parts[3] if len(parts) > 3 else ""
+            fn = f"{artifact}-{version}{('-' + classifier) if classifier else ''}.jar"
+            rel = f"{group.replace('.', '/')}/{artifact}/{version}/{fn}"
+            dest = Path(self.minecraft_dir) / "libraries" / rel
+            repo = str(lib.get("url") or default_repo).rstrip("/") + "/"
+            official = repo + rel
+            mirror = self._maven_mirror(official)
+            urls = [mirror, official] if mirror != official else [official]
+            jobs.append((urls, official, dest, lib.get("sha1"), lib.get("size")))
+
+        total = max(1, len(jobs))
+        state = {"done": 0, "failed": 0, "skip": 0}
+        lock = _th.Lock()
+
+        def _is_jar_file(p):
+            try:
+                with open(p, "rb") as f:
+                    return f.read(2) == b"PK"
+            except Exception:
+                return False
+
+        def one(job):
+            urls, official, dest, sha1, size_hint = job
+            if dest.exists() and dest.stat().st_size > 0 and _is_jar_file(dest):
+                if not sha1 or self._sha1_ok(dest, sha1):
+                    with lock:
+                        state["skip"] += 1
+                    return True
+            try:
+                if dest.exists():
+                    dest.unlink()
+            except Exception:
+                pass
+            ok = self._verified_download(urls, dest, sha1=sha1, timeout=90, size_hint=size_hint)
+            if ok and _is_jar_file(dest):
+                return True
+            # 镜像返回了坏文件（HTML 报错页等）时，回退官方源重下
+            try:
+                if dest.exists():
+                    dest.unlink()
+            except Exception:
+                pass
+            ok = self._verified_download([official], dest, sha1=sha1, timeout=90, size_hint=size_hint)
+            return bool(ok and _is_jar_file(dest))
+
+        workers = min(8, max(2, cfg_int("asset_threads", 24, 1, 32)))
+        failed = 0
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for i, ok in enumerate(ex.map(one, jobs), 1):
+                if not ok:
+                    failed += 1
+                with lock:
+                    state["done"] += 1
+                if i % 4 == 0 or i == total:
+                    self.progress.emit(92, f"下载{label} {i}/{total}")
+        return failed
+
+    def _download_assets(self, vjson):
+        """下载资源索引与全部 assets 对象（多线程）"""
+        ai = vjson.get("assetIndex") or {}
+        aid = ai.get("id")
+        if not aid:
+            return 0
+        assets_dir = Path(self.minecraft_dir) / "assets"
+        idx_dest = assets_dir / "indexes" / f"{aid}.json"
+        mirror_idx = f"https://bmclapi2.bangbang93.com/assets/{ai['hash'][:2]}/{ai['hash']}" if ai.get("hash") else None
+        idx_urls = self._ordered_urls(mirror_idx, ai.get("url"))
+        if not self._download_file(idx_urls, idx_dest, timeout=60):
+            return -1
+        try:
+            idx = json.loads(idx_dest.read_text(encoding="utf-8"))
+        except Exception:
+            return -1
+        objs = idx.get("objects") or {}
+        pending = []
+        for o in objs.values():
+            h = o.get("hash")
+            if not h:
+                continue
+            dest = assets_dir / "objects" / h[:2] / h
+            if dest.exists() and dest.stat().st_size > 0:
+                continue
+            pending.append((h, dest, o.get("size")))
+        if not pending:
+            return 0
+        total = len(pending)
+        state = {"done": 0, "failed": 0}
+        import threading as _th
+        from concurrent.futures import ThreadPoolExecutor
+        lock = _th.Lock()
+
+        def worker(item):
+            if self.isInterruptionRequested():
+                return
+            h, dest, asize = item
+            urls = self._ordered_urls(
+                f"https://bmclapi2.bangbang93.com/assets/{h[:2]}/{h}",
+                f"https://resources.download.minecraft.net/{h[:2]}/{h}")
+            ok = self._verified_download(urls, dest, sha1=h, timeout=60, size_hint=asize)
+            with lock:
+                if ok:
+                    state["done"] += 1
+                else:
+                    state["failed"] += 1
+                d = state["done"] + state["failed"]
+                if d % 25 == 0 or d == total:
+                    self._p(40 + d / total * 50, f"下载资源文件 {d}/{total}")
+
+        try:
+            workers = cfg_int("asset_threads", 24, 1, 32)
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                list(ex.map(worker, pending))
+        except Exception:
+            pass
+        # 1.6 及更早版本的虚拟资源目录
+        try:
+            if idx.get("virtual") or idx.get("map_to_resources"):
+                vdir = assets_dir / "virtual" / ("legacy" if idx.get("map_to_resources") else aid)
+                vdir.mkdir(parents=True, exist_ok=True)
+                import shutil
+                for name, o in objs.items():
+                    h = o.get("hash")
+                    if not h:
+                        continue
+                    src = assets_dir / "objects" / h[:2] / h
+                    dst = vdir / name
+                    if src.exists() and not dst.exists():
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src, dst)
+        except Exception:
+            pass
+        return state["failed"]
+
+    def _download_logging(self, vjson):
+        """下载 log4j 配置"""
+        lf = (((vjson.get("logging") or {}).get("client") or {}).get("file") or {})
+        if lf.get("url") and lf.get("id"):
+            dest = Path(self.minecraft_dir) / "assets" / "log_configs" / lf["id"]
+            self._download_file([lf["url"]], dest)
+
+    def run(self):
+        try:
+            vid = self.version_info["id"]
+            vurl = self.version_info["url"]
+
+            # 1. 版本 json（镜像 / 官方并发竞速，避免先撞慢源卡在第一步）
+            self._p(2, f"获取版本信息 {vid}...")
+            vjson = None
+            jr = fetch_first_ok(
+                self._ordered_urls(
+                    f"https://bmclapi2.bangbang93.com/version/{vid}/json", vurl),
+                timeout=(6, 15), headers=self.headers)
+            if jr is not None:
+                try:
+                    vjson = jr.json()
+                except Exception:
+                    vjson = None
+            if not vjson:
+                self.finished.emit(False, f"无法获取版本 {vid} 信息")
+                return
+
+            vanilla_dir = Path(self.minecraft_dir) / "versions" / vid
+            vanilla_dir.mkdir(parents=True, exist_ok=True)
+            vjson_path = vanilla_dir / f"{vid}.json"
+            # 若这个实例此前被内嵌过加载器，先把那份清单留个备份，再写入纯原版清单
+            try:
+                if vjson_path.exists():
+                    old = json.loads(vjson_path.read_text(encoding="utf-8"))
+                    if "fabric" in str(old.get("mainClass") or "").lower() or \
+                            "quilt" in str(old.get("mainClass") or "").lower():
+                        (vanilla_dir / f"{vid}.json.loader.bak").write_text(
+                            json.dumps(old, indent=2, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+            vjson_path.write_text(
+                json.dumps(vjson, indent=2, ensure_ascii=False), encoding="utf-8")
+            try:
+                (vanilla_dir / f"{vid}.vanilla.json").write_text(
+                    json.dumps(vjson, indent=2, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+
+            # 2. 客户端 jar
+            client_info = (vjson.get("downloads") or {}).get("client") or {}
+            client_url = client_info.get("url")
+            jar_path = vanilla_dir / f"{vid}.jar"
+            expected_jar_sha = client_info.get("sha1")
+            jar_ok = (jar_path.exists() and jar_path.stat().st_size > 100000
+                      and (not expected_jar_sha or self._sha1_ok(jar_path, expected_jar_sha)))
+            if jar_ok:
+                self._p(10, "客户端已存在，跳过")
+            else:
+                if not client_url:
+                    self.finished.emit(False, "版本信息缺少 client.jar 地址")
+                    return
+                self._p(5, f"下载 Minecraft {vid} 客户端...")
+
+                def _jar_progress(got, total):
+                    sp = self._speed_text(got)
+                    if total:
+                        self._p(5, f"下载客户端 {self._fmt_size(got)}/{self._fmt_size(total)} {sp}")
+                    else:
+                        self._p(5, f"下载客户端 {self._fmt_size(got)} {sp}")
+
+                ok = self._verified_download(
+                    self._ordered_urls(
+                        f"https://bmclapi2.bangbang93.com/version/{vid}/client", client_url),
+                    jar_path, sha1=expected_jar_sha, timeout=300,
+                    on_progress=_jar_progress, size_hint=client_info.get("size"))
+                if not ok:
+                    self.finished.emit(False, "下载客户端失败（网络受限）")
+                    return
+                self._p(10, "客户端下载完成")
+
+            # 3. 依赖库 + natives
+            self._p(10, "下载依赖库(libraries)...")
+            failed_libs = self._download_libraries(vjson, vid)
+
+            # 4. 资源文件
+            skipped_assets = not CONFIG.get("download_assets", True)
+            if skipped_assets:
+                failed_assets = 0
+                self._p(88, "已按设置跳过资源文件")
+            else:
+                self._p(40, "下载资源文件(assets)...")
+                failed_assets = self._download_assets(vjson)
+            self._download_logging(vjson)
+
+            if self.isInterruptionRequested():
+                self.finished.emit(False, "已取消")
+                return
+
+            # 5. 加载器
+            self._p(90, "检查加载器...")
+            lt = self.loader_type
+            msg = (f"原版 {vid} 已下载（含依赖库，资源文件已按设置跳过）" if skipped_assets
+                   else f"原版 {vid} 已完整下载（含依赖库与资源）")
+            if lt == "fabric":
+                ok, msg = self._install_fabric(self.headers, vid, jar_path, vjson)
+                if not ok:
+                    self.finished.emit(False, msg)
+                    return
+            elif lt == "quilt":
+                ok, msg = self._install_quilt(self.headers, vid, jar_path, vjson)
+                if not ok:
+                    self.finished.emit(False, msg)
+                    return
+            elif lt in ("forge", "neoforge"):
+                ok, msg = self._install_forge_like(self.headers, vid, lt)
+                if not ok:
+                    self.finished.emit(False, msg)
+                    return
+
+            self._p(100, "完成")
+            tail = ""
+            if skipped_assets:
+                tail = "\n\n提示：你在设置中关闭了「下载完整资源」，游戏启动前需用 PCL2 补全资源文件。"
+            elif failed_assets < 0:
+                tail = "\n\n警告：资源索引(assetIndex)获取失败，游戏可能缺少音效/语言文件，可重试下载。"
+            elif failed_libs or failed_assets:
+                tail = (f"\n\n提示：{failed_libs} 个库文件、{failed_assets} 个资源文件因网络问题未完成，"
+                        f"可再次点击\"下载\"重试（已下载的会自动跳过）。")
+            self.finished.emit(
+                True,
+                f"✓ {msg}\n文件已完整保存到 {Path(self.minecraft_dir) / 'versions' / vid}\n"
+                f"无需官方启动器，可直接用 PCL2 / HMCL 等第三方启动器开始游戏。{tail}")
+        except Exception as e:
+            self.finished.emit(False, f"下载失败: {self._short_err(e)}")
+
+
+# ============ 启动链路：命令构造 + 登录/启动线程 ============
+def _java_rules_allow(rules, features=None):
+    """库/参数规则在当前平台与启动特性下是否生效。
+
+    rules 可含 os 条件与 features 条件；features 为本次启动打开的特性集合
+    （如 has_custom_resolution），未列出的特性默认关闭。
+    """
+    if not rules:
+        return True
+    features = features or {}
+    allowed = False
+    for r in rules:
+        osr = r.get("os") or {}
+        name = osr.get("name")
+        if name and name != MC_OS_NAME:
+            continue
+        if not _arch_rule_match(osr.get("arch")):
+            continue
+        fr = r.get("features") or {}
+        feat_ok = True
+        for k, v in fr.items():
+            if bool(features.get(k, False)) != bool(v):
+                feat_ok = False
+                break
+        if not feat_ok:
+            continue
+        allowed = (r.get("action", "allow") == "allow")
+    return allowed
+
+
+def find_bundled_java():
+    """在启动器内置 runtime 目录下查找本机 Java 可执行文件；找到返回路径，否则 None。"""
+    try:
+        if RUNTIME_DIR.exists():
+            for exe in RUNTIME_DIR.rglob(JAVA_EXE):
+                if exe.exists():
+                    return str(exe)
+    except Exception:
+        pass
+    return None
+
+
+def find_java_executable():
+    """查找可用 Java：内置 runtime → JAVA_HOME → PATH → 常见安装目录（跨平台）"""
+    bundled = find_bundled_java()
+    if bundled:
+        return bundled
+    jh = os.environ.get("JAVA_HOME", "")
+    if jh:
+        cand = Path(jh) / "bin" / JAVA_EXE
+        if cand.exists():
+            return str(cand)
+    j = shutil.which(JAVA_EXE) or shutil.which("java")
+    if j:
+        return j
+    for base in _java_search_roots():
+        if not base.exists():
+            continue
+        for jdk in base.iterdir():
+            cand = jdk / "bin" / JAVA_EXE
+            if cand.exists():
+                return str(cand)
+            cand2 = jdk / "Contents" / "Home" / "bin" / JAVA_EXE
+            if cand2.exists():
+                return str(cand2)
+    return None
+
+
+def _expand_args(items, features=None):
+    out = []
+    for it in items or []:
+        if isinstance(it, str):
+            out.append(it)
+        elif isinstance(it, dict) and _java_rules_allow(it.get("rules"), features):
+            v = it.get("value")
+            out.extend(v if isinstance(v, list) else [v])
+    return out
+
+
+def _maven_artifact_path(coord):
+    """从 Maven 坐标 group:artifact:version[:classifier] 推导本地仓库相对路径。
+
+    Fabric 合并 json 里部分库只给坐标与 maven url，没有 downloads.artifact.path。
+    """
+    if not coord:
+        return ""
+    parts = str(coord).split(":")
+    if len(parts) < 3:
+        return ""
+    group, artifact, version = parts[0], parts[1], parts[2]
+    classifier = parts[3] if len(parts) > 3 else ""
+    jar = f"{artifact}-{version}" + (f"-{classifier}" if classifier else "") + ".jar"
+    return str(Path(group.replace(".", "/")) / artifact / version / jar)
+
+
+def build_launch_command(minecraft_dir, vid, account, memory_mb=None,
+                         width=None, height=None, extra_jvm=None):
+    """按实例清单 + 当前账号拼装 JVM/游戏命令。返回 (cmd, cwd, env, log_path)。
+
+    只做本地文件与参数拼装，不联网；缺文件/缺 Java 时抛 AuthError 给出可读原因。
+    """
+    base = Path(minecraft_dir)
+    vdir = base / "versions" / vid
+    jf = vdir / f"{vid}.json"
+    if not jf.exists():
+        raise AuthError(f"未找到版本 {vid} 的配置文件，请先在「游戏版本」下载")
+    jar = vdir / f"{vid}.jar"
+    if not jar.exists():
+        raise AuthError(f"未找到 {vid} 客户端文件，请重新下载该版本")
+    try:
+        vjson = json.loads(jf.read_text(encoding="utf-8"))
+    except Exception:
+        raise AuthError(f"版本 {vid} 配置文件损坏，请重新下载")
+
+    java = find_java_executable()
+    if not java:
+        raise AuthError("未找到可用的 Java 运行环境，请安装对应版本 JDK 后重试")
+
+    # Windows 优先用 javaw.exe（GUI 子系统，不分配控制台黑框）；Unix 无独立 javaw，沿用 java。
+    # 日志仍重定向到 launcher.log。
+    java_gui = str(Path(java).parent / JAVAW_EXE)
+    if JAVAW_EXE != JAVA_EXE and Path(java_gui).exists():
+        java = java_gui
+
+    name = str(account.get("name") or "Player")
+    uuid_str = str(account.get("uuid") or offline_uuid(name))
+    token = str(account.get("mc_token") or "0")
+    user_type = "msa" if account.get("type") == "microsoft" else "legacy"
+
+    # 本次启动打开的特性：固定分辨率由启动器传入；演示模式/quickPlay 均关闭
+    launch_features = {"has_custom_resolution": True}
+
+    # 类路径：客户端 jar + 已落地的依赖库
+    cp = [str(jar)]
+    libs_root = base / "libraries"
+    for lib in vjson.get("libraries") or []:
+        if not _java_rules_allow(lib.get("rules"), launch_features):
+            continue
+        art = (lib.get("downloads") or {}).get("artifact") or {}
+        rel = art.get("path") or _maven_artifact_path(lib.get("name"))
+        if rel:
+            f = libs_root / rel
+            if f.exists():
+                cp.append(str(f))
+
+    natives = vdir / f"{vid}-natives"
+    assets = base / "assets"
+    aid = (vjson.get("assetIndex") or {}).get("id") or ""
+
+    mem = resolve_memory_mb(memory_mb)
+    win_w = int(width or CONFIG.get("game_width") or 854)
+    win_h = int(height or CONFIG.get("game_height") or 480)
+    win_w = max(320, min(7680, win_w))
+    win_h = max(240, min(4320, win_h))
+    subs = {
+        "auth_player_name": name,
+        "auth_uuid": uuid_str,
+        "auth_access_token": token,
+        "auth_session": token,
+        "auth_xuid": "0",
+        "version_name": vid,
+        "game_directory": str(base),
+        "assets_root": str(assets),
+        "assets_index_name": aid,
+        "game_assets": str(assets / "virtual" / "legacy"),
+        "clientid": "0",
+        "user_type": user_type,
+        "version_type": vjson.get("type", "release"),
+        "launcher_name": "PCLDownloader",
+        "launcher_version": APP_VERSION,
+        "classpath": os.pathsep.join(cp),
+        "classpath_separator": os.pathsep,
+        "library_directory": str(libs_root),
+        "natives_directory": str(natives),
+        "resolution_width": str(win_w),
+        "resolution_height": str(win_h),
+    }
+
+    def sub(s):
+        for k, v in subs.items():
+            s = s.replace("${" + k + "}", str(v))
+        return s
+
+    arguments = vjson.get("arguments") or {}
+    jvm_raw = _expand_args(arguments.get("jvm"), launch_features)
+    game_raw = _expand_args(arguments.get("game"), launch_features)
+    # 1.13 之前的老版本：minecraftArguments 是一整行字符串
+    if not game_raw and vjson.get("minecraftArguments"):
+        game_raw = vjson["minecraftArguments"].split()
+
+    # 去掉模板里未被替换的 quickPlay 占位（空参数会让游戏同时要求两个入口）
+    qp_flags = {"--quickPlayPath", "--quickPlaySingleplayer", "--quickPlayMultiplayer",
+                 "--quickPlayRealms"}
+    clean_game, skip_next = [], False
+    for a in game_raw:
+        if skip_next:
+            skip_next = False
+            continue
+        if str(a) in qp_flags:
+            skip_next = True
+            continue
+        if str(a).startswith("--quickPlay"):
+            continue
+        out = sub(str(a))
+        # 仍残留 quickPlay 占位的值参数一并丢弃
+        if "${quickPlay" in out:
+            skip_next = True
+            continue
+        clean_game.append(out)
+    game_args = clean_game
+
+    # 去掉原版 jvm 参数里自带的 -cp，统一由我们注入
+    clean_jvm, skip_next = [], False
+    for a in jvm_raw:
+        if skip_next:
+            skip_next = False
+            continue
+        if a in ("-cp", "-classpath"):
+            skip_next = True
+            continue
+        clean_jvm.append(sub(str(a)))
+
+    # 低内存 / 低停顿 JVM 调优：G1GC + 控制空闲堆占用，避免游戏常驻多余内存
+    xms = max(256, min(1024, mem // 4))
+    jvm_low = [
+        f"-Xmx{mem}M",
+        f"-Xms{xms}M",
+        f"-Xmn{max(256, mem // 4)}M",
+        "-XX:+UseG1GC",
+        "-XX:+ParallelRefProcEnabled",
+        "-XX:MaxGCPauseMillis=200",
+        "-XX:+UnlockExperimentalVMOptions",
+        "-XX:+DisableExplicitGC",
+        "-XX:G1NewSizePercent=20",
+        "-XX:G1ReservePercent=20",
+        "-XX:MaxHeapFreeRatio=30",
+        "-XX:MinHeapFreeRatio=15",
+    ]
+    # 用户自定义附加 JVM 参数（安全兜底：去掉可能覆盖类路径/主类的危险项）
+    raw_extra = extra_jvm if extra_jvm is not None else str(CONFIG.get("jvm_extra") or "")
+    extra_jvm_args = []
+    try:
+        for tok in shlex.split(raw_extra, posix=True):
+            if tok in ("-cp", "-classpath", "-jar"):
+                continue
+            extra_jvm_args.append(tok)
+    except Exception:
+        for tok in str(raw_extra).split():
+            if tok not in ("-cp", "-classpath", "-jar"):
+                extra_jvm_args.append(tok)
+
+    cmd = [java] + jvm_low + extra_jvm_args + clean_jvm + ["-cp", subs["classpath"]]
+    cmd.append(vjson.get("mainClass") or "net.minecraft.client.main.Main")
+    cmd += game_args
+
+    env = os.environ.copy()
+    env["JAVA_HOME"] = str(Path(java).parent.parent)
+    log_path = vdir / "launcher.log"
+    return cmd, str(base), env, str(log_path)
+
+
+class JavaSetupThread(QThread):
+    """检测不到 Java 时，后台下载并解压内置 JDK 到 runtime 目录。"""
+    progress = Signal(str, int)
+    done = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._cancel = False
+
+    def request_cancel(self):
+        self._cancel = True
+
+    def run(self):
+        import zipfile
+        import tarfile
+        import stat
+        try:
+            RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+            # Windows 用 zip；Linux / macOS 用 tar.gz（Adoptium 官方分发包）
+            is_tar = not IS_WIN
+            archive = RUNTIME_DIR / ("jdk.tar.gz" if is_tar else "jdk.zip")
+
+            def _cb(done_bytes, total_bytes):
+                pct = int(done_bytes * 100 / total_bytes) if total_bytes else 0
+                self.progress.emit("正在下载 Java 运行环境…", max(0, min(100, pct)))
+
+            # 走统一高速下载入口：测速选源 + 多连接分片并行 + 慢源自动切换 + 断点续传
+            ok = fast_download(
+                JAVA_DOWNLOAD_URLS, archive,
+                timeout=120, on_progress=_cb,
+                cancel_check=lambda: self._cancel or self.isInterruptionRequested(),
+                segments=8, size_hint=0,
+            )
+            if not ok:
+                self.failed.emit("Java 自动下载失败：网络不可用或全部源速度过低，请检查网络后重试")
+                return
+
+            self.progress.emit("正在解压 Java 运行环境…", 100)
+            if is_tar:
+                with tarfile.open(archive, "r:gz") as t:
+                    t.extractall(RUNTIME_DIR)
+            else:
+                with zipfile.ZipFile(archive) as z:
+                    z.extractall(RUNTIME_DIR)
+
+            if not IS_WIN:
+                # Unix 下补可执行位，避免解压后 java 无法启动
+                for exe in RUNTIME_DIR.rglob(JAVA_EXE):
+                    try:
+                        exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                    except Exception:
+                        pass
+
+            java = find_bundled_java()
+            if java:
+                try:
+                    archive.unlink()
+                except Exception:
+                    pass
+                self.done.emit(java)
+                return
+            self.failed.emit("解压后未在 runtime 目录找到 Java 可执行文件")
+        except Exception as e:
+            self.failed.emit("Java 自动下载失败：" + str(e)[:160])
+
+
+def _parse_version(v):
+    """把 1.26.3 / v1.26.3-rc1 解析成可比较的三元组 (主, 次, 修订)。"""
+    s = str(v or "").strip().lstrip("vV")
+    nums = []
+    for part in re.split(r"[.\-+_]", s):
+        if part.isdigit():
+            nums.append(int(part))
+        elif nums:
+            break
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums[:3])
+
+
+class UpdateCheckThread(QThread):
+    """后台查询 GitHub 最新 Release，比对版本号。"""
+    available = Signal(dict)
+    up_to_date = Signal()
+    failed = Signal(str)
+
+    def __init__(self, repo, current_version, parent=None):
+        super().__init__(parent)
+        self.repo = (repo or "").strip()
+        self.current = current_version
+
+    def run(self):
+        if not self.repo:
+            self.failed.emit("未配置更新仓库（GitHub owner/name）")
+            return
+        try:
+            url = UPDATE_REPO_API.format(repo=self.repo)
+            r = HTTP_SESSION.get(url, timeout=(8, 15),
+                                 headers={"Accept": "application/vnd.github+json"})
+            r.raise_for_status()
+            data = r.json()
+            tag = str(data.get("tag_name") or "")
+            if not tag:
+                self.failed.emit("Release 信息为空")
+                return
+            dl, sha256 = _pick_release_asset(data.get("assets") or [])
+            vm = re.match(r"[vV]?(\d+(?:\.\d+){0,2})", tag.strip())
+            clean_ver = vm.group(1) if vm else tag.lstrip("vV")
+            info = {
+                "version": clean_ver,
+                "tag": tag,
+                "notes": data.get("body") or "",
+                "url": dl,
+                "sha256": sha256,
+                "prerelease": bool(data.get("prerelease")),
+            }
+            if _parse_version(tag) > _parse_version(self.current):
+                self.available.emit(info)
+            else:
+                self.up_to_date.emit()
+        except requests.exceptions.RequestException as e:
+            self.failed.emit(f"网络错误：{str(e)[:100]}")
+        except Exception as e:
+            self.failed.emit(f"检查更新失败：{str(e)[:120]}")
+
+
+class UpdateDownloadThread(QThread):
+    """后台下载新版 EXE 到 update 目录，完成后交给替换流程。"""
+    progress = Signal(str, int)
+    done = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, url, parent=None, expected_sha256=""):
+        super().__init__(parent)
+        self.url = url
+        self.expected_sha256 = (expected_sha256 or "").strip().lower()
+
+    def run(self):
+        try:
+            UPDATE_DIR.mkdir(parents=True, exist_ok=True)
+            dest = UPDATE_DIR / f"PCLDownloader_new{UPDATE_BIN_SUFFIX}"
+            # 删除上次残留，避免 fast_download 的幂等逻辑跳过无效旧文件
+            try:
+                if dest.exists():
+                    dest.unlink()
+            except Exception:
+                pass
+
+            def _cb(done_bytes, total_bytes):
+                pct = int(done_bytes * 100 / total_bytes) if total_bytes else 0
+                self.progress.emit("正在下载新版本…", max(0, min(100, pct)))
+
+            # GitHub 资产国内易被限速，优先走加速代理，再回退直连
+            if "/releases/download/" in self.url:
+                urls = ["https://ghfast.top/" + self.url,
+                        "https://gh-proxy.com/" + self.url,
+                        "https://ghproxy.net/" + self.url,
+                        self.url]
+            else:
+                urls = [self.url]
+            ok = fast_download(urls, dest, timeout=120,
+                               on_progress=_cb,
+                               cancel_check=lambda: self.isInterruptionRequested())
+            if not ok:
+                self.failed.emit("新版下载失败，请检查网络后重试")
+                return
+            if not dest.exists() or dest.stat().st_size < 1_000_000:
+                self.failed.emit("下载文件不完整，请重试")
+                return
+            # 文件类型校验：确认下到的确实是本平台可执行文件，而不是源码包/错误页面。
+            # 这一步能拦住「Release 里误选了 Source code.zip」这类情况。
+            if not _is_expected_binary(dest):
+                try:
+                    dest.unlink()
+                except Exception:
+                    pass
+                self.failed.emit(
+                    "下载的文件不是有效的程序包（可能是源码包或错误内容），已删除并停止更新")
+                return
+            # SHA256 完整性校验：防止下载被劫持/截断/加速代理返回错误内容
+            if self.expected_sha256:
+                self.progress.emit("正在校验文件完整性…", 100)
+                h = hashlib.sha256()
+                try:
+                    with open(dest, "rb") as f:
+                        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                            h.update(chunk)
+                except Exception as e:
+                    try:
+                        dest.unlink()
+                    except Exception:
+                        pass
+                    self.failed.emit("校验文件失败：" + str(e)[:120])
+                    return
+                actual = h.hexdigest()
+                if actual != self.expected_sha256:
+                    try:
+                        dest.unlink()
+                    except Exception:
+                        pass
+                    self.failed.emit(
+                        "文件校验失败，可能下载不完整或被篡改，已删除并停止更新"
+                        f"（期望 {self.expected_sha256[:12]}… 实际 {actual[:12]}…）")
+                    return
+            self.done.emit(str(dest))
+        except Exception as e:
+            self.failed.emit("更新下载失败：" + str(e)[:160])
+
+
+class MSLoginThread(QThread):
+    """微软设备码登录：后台轮询，界面只负责展示短码与进度"""
+    code_ready = Signal(dict)
+    done = Signal(dict)
+    failed = Signal(str)
+
+    def run(self):
+        try:
+            device = ms_start_device_code()
+            self.code_ready.emit(device)
+            tok = ms_poll_device_code(
+                device, should_stop=lambda: self.isInterruptionRequested())
+            acc = ms_exchange_to_account(tok["access_token"], tok.get("refresh_token"))
+            self.done.emit(acc)
+        except AuthError as e:
+            self.failed.emit(str(e))
+        except requests.exceptions.RequestException as e:
+            self.failed.emit(f"网络错误：{str(e)[:100]}")
+        except Exception as e:
+            self.failed.emit(f"登录失败：{str(e)[:100]}")
+
+
+class LaunchThread(QThread):
+    """拉起游戏进程：会话令牌校验/续期在后台做，启动结果回传 UI"""
+    started_ok = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, minecraft_dir, vid, account, memory_mb=None, parent=None):
+        super().__init__(parent)
+        self.minecraft_dir = minecraft_dir
+        self.vid = vid
+        self.account = account
+        self.memory_mb = memory_mb
+
+    def run(self):
+        try:
+            acc = dict(self.account or {})
+            # 微软账号：令牌临期先静默续期；续期失败不阻断，保留旧令牌尝试启动
+            if acc.get("type") == "microsoft" and acc.get("ms_refresh"):
+                try:
+                    refreshed = ms_refresh_account(acc["ms_refresh"])
+                    acc.update(refreshed)
+                    upsert_account(acc)
+                except AuthError:
+                    pass
+            cmd, cwd, env, log_path = build_launch_command(
+                self.minecraft_dir, self.vid, acc, self.memory_mb)
+            try:
+                with open(log_path, "ab") as lf:
+                    lf.write(f"\n===== 启动 {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n".encode("utf-8"))
+                    # 进程组隔离 + 日志重定向：Windows 用 creationflags 隐藏控制台；
+                    # Unix 用独立会话（start_new_session）脱离启动器进程组。
+                    popen_kwargs = dict(
+                        cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                        stdout=lf, stderr=subprocess.STDOUT)
+                    if IS_WIN:
+                        flags = (getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                                 | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+                        popen_kwargs["creationflags"] = flags
+                    else:
+                        popen_kwargs["start_new_session"] = True
+                    proc = subprocess.Popen(cmd, **popen_kwargs)
+                self.started_ok.emit(f"游戏已启动：{self.vid}（PID {proc.pid}）")
+            except OSError as e:
+                raise AuthError(f"进程启动失败：{str(e)[:100]}")
+        except AuthError as e:
+            self.failed.emit(str(e))
+        except Exception as e:
+            self.failed.emit(f"启动失败：{str(e)[:120]}")
+
+
+# ============ MC 风格物品槽与选择面板 ============
+def _item_short_name(iid):
+    iid = str(iid or "")
+    if iid in ITEM_NAME_CN:
+        return ITEM_NAME_CN[iid]
+    parts = iid.split(":")[-1].split("_")
+    if parts[-1] in ARMOR_PART and parts[0] in ARMOR_MAT:
+        return ARMOR_MAT[parts[0]] + ARMOR_PART[parts[-1]]
+    if parts[-1] in TOOL_KIND and parts[0] in TOOL_MAT:
+        return TOOL_MAT[parts[0]] + TOOL_KIND[parts[-1]]
+    return "_".join(parts).replace("_", " ")
+
+
+def _item_matches(iid, text):
+    text = str(text or "").strip().lower()
+    if not text:
+        return True
+    return text in iid.lower() or text in _item_short_name(iid).lower()
+
+
+def _item_color(iid):
+    iid = str(iid or "")
+    if any(k in iid for k in ("sword", "axe", "pickaxe", "shovel", "hoe", "shears", "flint", "trident", "bow", "crossbow", "arrow", "shield", "spear")):
+        return "#C7A26A"
+    if any(k in iid for k in ("helmet", "chestplate", "leggings", "boots", "elytra", "turtle")):
+        return "#7E91B8"
+    if any(k in iid for k in ("apple", "bread", "beef", "porkchop", "chicken", "mutton", "carrot", "potato", "melon", "pie", "cookie", "stew", "soup", "honey", "stew")):
+        return "#E08A5A"
+    if any(k in iid for k in ("log", "planks", "slab", "stairs", "door", "fence", "wood", "sapling", "cane", "cocoa", "seeds")):
+        return "#9C7A4E"
+    if any(k in iid for k in ("stone", "cobblestone", "smooth", "anvil", "stonecutter", "brick", "quartz", "obsidian", "glowstone", "glass", "bar", "iron_bars")):
+        return "#8E949D"
+    if any(k in iid for k in ("diamond", "emerald", "lapis", "amethyst", "coal", "gold", "iron", "redstone", "slime", "gunpowder", "bone", "string", "leather", "nugget", "stick", "pearl", "eye", "rod", "star", "book", "bottle", "bucket")):
+        return "#B7C2CC"
+    return "#6E7681"
+
+
+class ItemSlot(QWidget):
+    """单个 MC 风格物品槽：右键编辑属性，左键选中。"""
+
+    edited = Signal(object)
+    cleared = Signal(object)
+
+    def __init__(self, slot_label, source="inv", parent=None):
+        super().__init__(parent)
+        self.slot_label = slot_label
+        self.source = source
+        self.item = None
+        self.setFixedSize(44, 44)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._open_menu)
+        self.setCursor(QCursor(Qt.PointingHandCursor))
+
+    def set_item(self, item):
+        self.item = item
+        self.update()
+
+    def _open_menu(self, pos):
+        menu = QMenu(self)
+        act_edit = menu.addAction("编辑属性")
+        act_edit.setEnabled(self.item is not None)
+        act_clear = menu.addAction("清空槽位")
+        act_clear.setEnabled(self.item is not None)
+        act = menu.exec(self.mapToGlobal(pos))
+        if act == act_edit and self.item is not None:
+            self.edited.emit(self.item)
+        elif act == act_clear and self.item is not None:
+            self.cleared.emit(self.item)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), QColor("#2F3136"))
+        p.setPen(QPen(QColor("#17181B"), 1))
+        p.drawRect(self.rect().adjusted(1, 1, -2, -2))
+        p.setPen(QPen(QColor("#464950"), 1))
+        p.drawRect(self.rect().adjusted(3, 3, -4, -4))
+
+        if not self.item:
+            p.setPen(QColor("#55595F"))
+            p.setFont(QFont("Microsoft YaHei UI", 12))
+            p.drawText(self.rect(), Qt.AlignCenter, "+")
+            return
+
+        iid = str(self.item.get("id", ""))
+        color = QColor(_item_color(iid))
+        icon = QRect(13, 7, 18, 18)
+        p.fillRect(icon, color)
+        p.setPen(QPen(QColor(255, 255, 255, 35), 1))
+        p.drawRect(icon)
+
+        p.setPen(QColor("#E9ECF0"))
+        p.setFont(QFont("Microsoft YaHei UI", 8))
+        text = _item_short_name(iid)
+        p.drawText(QRect(4, 25, 36, 14), Qt.AlignCenter, text)
+
+        count = int(self.item.get("count", 1) or 1)
+        if count > 1:
+            p.setFont(QFont("Microsoft YaHei UI", 10, QFont.Bold))
+            p.setPen(QColor("#FFFFFF"))
+            p.drawText(QRect(24, 27, 17, 14), Qt.AlignRight, str(count))
+
+        if self.item.get("enchant"):
+            p.fillRect(QRect(3, 3, 6, 6), QColor("#C9A7FF"))
+
+        tip = f"{iid}\n数量：{count}"
+        if self.item.get("enchant"):
+            tip += f"\n附魔：{self.item['enchant']}"
+        if self.item.get("display"):
+            tip += f"\n名称：{self.item['display']}"
+        self.setToolTip(tip)
+
+
+class InventoryPanel(QWidget):
+    """还原 MC 背包布局：装备/副手 + 27 格物品栏 + 9 格快捷栏。"""
+
+    itemsChanged = Signal()
+    editRequested = Signal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.view = "inv"
+        self.inv = []
+        self.ender = []
+        self.equip = []
+        self.slots = {}
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(10)
+
+        self.equip_box = QHBoxLayout()
+        self.equip_box.setSpacing(8)
+        self.equip_row = QGridLayout()
+        self.equip_row.setSpacing(8)
+        self.equip_box.addLayout(self.equip_row)
+        self.equip_box.addStretch()
+        layout.addLayout(self.equip_box)
+
+        self.inv_box = QHBoxLayout()
+        self.inv_grid = QGridLayout()
+        self.inv_grid.setSpacing(8)
+        self.inv_box.addLayout(self.inv_grid)
+        self.inv_box.addStretch()
+        layout.addLayout(self.inv_box)
+
+        self.hotbar_box = QHBoxLayout()
+        self.hotbar_grid = QGridLayout()
+        self.hotbar_grid.setSpacing(8)
+        self.hotbar_box.addLayout(self.hotbar_grid)
+        self.hotbar_box.addStretch()
+        layout.addLayout(self.hotbar_box)
+
+        self._build_equip_slots()
+        self._build_inventory_slots()
+
+    def _build_equip_slots(self):
+        cols = 0
+        for key, label in EQUIP_SLOT_LABELS.items():
+            slot = ItemSlot(f"装备:{label}", source="equip")
+            slot.edited.connect(lambda item, k=key: self._edit_equip(k, item))
+            slot.cleared.connect(lambda item, k=key: self._clear_equip(k, item))
+            self.slots[f"equip:{key}"] = slot
+            self.equip_row.addWidget(slot, 0, cols)
+            name = QLabel(label)
+            name.setStyleSheet("color: #9AA0A6; font-size: 9px;")
+            name.setAlignment(Qt.AlignCenter)
+            self.equip_row.addWidget(name, 1, cols)
+            cols += 1
+
+    def _build_inventory_slots(self):
+        for n in range(36):
+            slot = ItemSlot(str(n), source="inv")
+            slot.edited.connect(lambda item, n=n: self._edit_inv(n, item))
+            slot.cleared.connect(lambda item, n=n: self._clear_inv(n, item))
+            self.slots[f"inv:{n}"] = slot
+            if n < 9:
+                self.hotbar_grid.addWidget(slot, 0, n)
+            else:
+                self.inv_grid.addWidget(slot, (n - 9) // 9, (n - 9) % 9)
+
+    def set_view(self, view):
+        self.view = view
+        self._refresh_visibility()
+
+    def load(self, inv, ender, equip):
+        self.inv = list(inv or [])
+        self.ender = list(ender or [])
+        self.equip = list(equip or [])
+        self._reload_slots()
+
+    def _refresh_visibility(self):
+        show_equip = self.view in ("inv", "equip")
+        show_inv = self.view in ("inv", "ender")
+        for key, slot in self.slots.items():
+            if key.startswith("equip:"):
+                slot.setVisible(show_equip)
+            else:
+                slot_num = int(key.split(":", 1)[1])
+                visible = show_inv and (self.view != "ender" or slot_num < 27)
+                slot.setVisible(visible)
+
+    def _reload_slots(self):
+        active = self.ender if self.view == "ender" else self.inv
+        by_slot = {it["slot"]: it for it in active if isinstance(it.get("slot"), int)}
+        for n in range(36):
+            self.slots[f"inv:{n}"].set_item(by_slot.get(n))
+        equip_by_label = {str(it["slot"]): it for it in self.equip}
+        for key, label in EQUIP_SLOT_LABELS.items():
+            self.slots[f"equip:{key}"].set_item(equip_by_label.get(f"装备:{label}"))
+        self._refresh_visibility()
+
+    def collect_current(self):
+        if self.view == "inv":
+            return self._collect_inv()
+        if self.view == "ender":
+            return self._collect_ender()
+        return list(self.equip)
+
+    def collect_inv(self):
+        return self._collect_inv()
+
+    def collect_ender(self):
+        return self._collect_ender()
+
+    def collect_equip(self):
+        return list(self.equip)
+
+    def _collect_inv(self):
+        out = []
+        for n in range(36):
+            item = self.slots[f"inv:{n}"].item
+            if item:
+                row = dict(item)
+                row["slot"] = n
+                out.append(row)
+        return out
+
+    def _collect_ender(self):
+        out = []
+        for n in range(27):
+            item = self.slots[f"inv:{n}"].item
+            if item:
+                row = dict(item)
+                row["slot"] = n
+                out.append(row)
+        return out
+
+    def _edit_inv(self, n, item):
+        self.editRequested.emit(item)
+
+    def _clear_inv(self, n, item):
+        self._reload_slots()
+        self.itemsChanged.emit()
+
+    def _edit_equip(self, key, item):
+        self.editRequested.emit(item)
+
+    def _clear_equip(self, key, item):
+        self.equip = [x for x in self.equip if str(x["slot"]) != f"装备:{EQUIP_SLOT_LABELS[key]}"]
+        self._reload_slots()
+        self.itemsChanged.emit()
+
+    def add_item(self, item):
+        if self.view == "equip":
+            for key, label in EQUIP_SLOT_LABELS.items():
+                if not any(str(x["slot"]) == f"装备:{label}" for x in self.equip):
+                    row = dict(item)
+                    row["slot"] = f"装备:{label}"
+                    self.equip.append(row)
+                    self._reload_slots()
+                    self.itemsChanged.emit()
+                    return True
+            return False
+        max_slot = 27 if self.view == "ender" else 36
+        for n in range(max_slot):
+            if not self.slots[f"inv:{n}"].item:
+                row = dict(item)
+                row["slot"] = n
+                if self.view == "ender":
+                    self.ender.append(row)
+                else:
+                    self.inv.append(row)
+                self._reload_slots()
+                self.itemsChanged.emit()
+                return True
+        return False
+
+    def clear_current(self):
+        if self.view == "inv":
+            self.inv = []
+        elif self.view == "ender":
+            self.ender = []
+        else:
+            self.equip = []
+        self._reload_slots()
+        self.itemsChanged.emit()
+
+
+class ItemPickerDialog(QDialog):
+    """创造式物品选择面板：搜索后点选物品。"""
+
+    def __init__(self, parent=None, current_id=""):
+        super().__init__(parent)
+        self.selected_id = current_id
+        self.setWindowTitle("选择物品")
+        self.resize(560, 480)
+        layout = QVBoxLayout(self)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索物品，例如 钻石、剑、苹果、diamond、sword、apple")
+        self.search.textChanged.connect(self._render)
+        layout.addWidget(self.search)
+
+        self.grid = QGridLayout()
+        self.grid.setSpacing(8)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        body.setLayout(self.grid)
+        scroll.setWidget(body)
+        layout.addWidget(scroll)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._render()
+
+    def _render(self):
+        while self.grid.count():
+            item = self.grid.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        text = self.search.text().strip()
+        ids = [x for x in COMMON_ITEMS if _item_matches(x, text)]
+        cols = 8
+        for i, iid in enumerate(ids):
+            btn = QPushButton(_item_short_name(iid))
+            btn.setFixedSize(60, 52)
+            btn.setCursor(QCursor(Qt.PointingHandCursor))
+            btn.setStyleSheet(f"""
+                QPushButton {{ background: {card_surface_bg()}; color: {TEXT_PRIMARY};
+                    border: 1px solid {BORDER_COLOR}; border-radius: 8px; font-size: 10px; }}
+                QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; color: {PRIMARY_COLOR}; }}
+            """)
+            btn.clicked.connect(lambda _=False, v=iid: self._choose(v))
+            self.grid.addWidget(btn, i // cols, i % cols)
+
+    def _choose(self, iid):
+        self.selected_id = iid
+        self.accept()
+
+
+class ItemEditDialog(QDialog):
+    """右键物品后打开的属性编辑面板。"""
+
+    def __init__(self, parent=None, item=None):
+        super().__init__(parent)
+        self.item = item or {}
+        self.setWindowTitle("编辑物品属性")
+        self.resize(420, 360)
+        layout = QVBoxLayout(self)
+
+        self.id_edit = QLineEdit(str(self.item.get("id", "")))
+        self.count_edit = QSpinBox()
+        self.count_edit.setRange(1, 64)
+        self.count_edit.setValue(int(self.item.get("count", 1) or 1))
+        self.damage_edit = QSpinBox()
+        self.damage_edit.setRange(0, 100000)
+        self.damage_edit.setValue(int(self.item.get("damage", 0) or 0))
+        self.enchant_edit = QLineEdit(str(self.item.get("enchant", "")))
+        self.name_edit = QLineEdit(str(self.item.get("display", "")))
+
+        for label, edit in [
+            ("物品 ID", self.id_edit), ("数量", self.count_edit),
+            ("耐久/损伤", self.damage_edit), ("附魔（id=等级; id=等级）", self.enchant_edit),
+            ("名称/Lore", self.name_edit),
+        ]:
+            layout.addWidget(QLabel(label))
+            layout.addWidget(edit)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def result_item(self):
+        raw = self.item.get("raw")
+        iid = self.id_edit.text().strip()
+        if iid and ":" not in iid:
+            iid = f"minecraft:{iid}"
+        return {
+            "slot": self.item.get("slot", 0),
+            "id": iid,
+            "count": self.count_edit.value(),
+            "damage": self.damage_edit.value(),
+            "enchant": self.enchant_edit.text().strip(),
+            "display": self.name_edit.text().strip(),
+            "raw": raw,
+        }
+
+
+# ============ 可视化区块地图 ============
+class RegionMapWidget(QWidget):
+    """参考 MCA Selector 的区块地图：32×32 区块粒度预览，左键/拖拽选择区块。"""
+
+    selectionChanged = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.dims = []
+        self.dim_index = -1
+        self.selected = set()
+        self.cell = 6
+        self.region = 32 * self.cell
+        self.pad = 18
+        self._drag = False
+        self._drag_action = True
+        self.setMinimumSize(1000, 520)
+        self.setMouseTracking(True)
+        self.setToolTip("左键点击或拖拽：选择 / 取消选择区块；悬停查看区块坐标")
+
+    def set_dims(self, dims):
+        self.dims = dims or []
+        self.dim_index = 0 if self.dims else -1
+        self.selected = set()
+        if self.dims:
+            for f in self.dims[0].get("files", []):
+                self._select_file_present(f)
+        self.update()
+        self.selectionChanged.emit()
+
+    def set_dim(self, idx):
+        if 0 <= idx < len(self.dims):
+            self.dim_index = idx
+            self.update()
+            self.selectionChanged.emit()
+
+    def current_files(self):
+        if self.dim_index < 0:
+            return []
+        return self.dims[self.dim_index].get("files", [])
+
+    def bounds(self):
+        files = self.current_files()
+        xs = [f["rx"] for f in files if f.get("rx") is not None]
+        zs = [f["rz"] for f in files if f.get("rz") is not None]
+        if not xs:
+            return 0, 0, 0, 0
+        return min(xs), max(xs), min(zs), max(zs)
+
+    def _select_file_present(self, f):
+        cells = f.get("cells") or []
+        for cz in range(32):
+            for cx in range(32):
+                if cz < len(cells) and cx < len(cells[cz]) and cells[cz][cx]:
+                    self.selected.add((f.get("rx"), f.get("rz"), cx, cz))
+
+    def chunk_at(self, pos):
+        minrx, _, minrz, _ = self.bounds()
+        for f in self.current_files():
+            if f.get("rx") is None:
+                continue
+            x = self.pad + (f["rx"] - minrx) * self.region
+            z = self.pad + (f["rz"] - minrz) * self.region
+            if x <= pos.x() < x + self.region and z <= pos.y() < z + self.region:
+                cx = min(31, max(0, (pos.x() - x) // self.cell))
+                cz = min(31, max(0, (pos.y() - z) // self.cell))
+                return f, int(cx), int(cz)
+        return None
+
+    @staticmethod
+    def chunk_key(f, cx, cz):
+        return (f.get("rx"), f.get("rz"), cx, cz)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), QColor("#15181D"))
+        files = self.current_files()
+        if not files:
+            p.setPen(QColor("#8A919B"))
+            p.drawText(self.rect(), Qt.AlignCenter, "暂无可视化区块数据")
+            return
+
+        minrx, _, minrz, _ = self.bounds()
+        for f in files:
+            if f.get("rx") is None:
+                continue
+            base_x = self.pad + (f["rx"] - minrx) * self.region
+            base_z = self.pad + (f["rz"] - minrz) * self.region
+            region_rect = QRect(base_x, base_z, self.region - 1, self.region - 1)
+            p.fillRect(region_rect, QColor("#262A31"))
+            cells = f.get("cells") or []
+            for cz in range(32):
+                for cx in range(32):
+                    present = cz < len(cells) and cx < len(cells[cz]) and cells[cz][cx]
+                    key = self.chunk_key(f, cx, cz)
+                    rect = QRect(base_x + cx * self.cell, base_z + cz * self.cell,
+                                 self.cell - 1, self.cell - 1)
+                    if key in self.selected:
+                        color = QColor(PRIMARY_COLOR)
+                    elif present:
+                        color = QColor("#2F9E62")
+                    else:
+                        color = QColor("#22262D")
+                    p.fillRect(rect, color)
+            p.setPen(QPen(QColor("#3A3F47"), 1))
+            p.drawRect(region_rect)
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            return
+        hit = self.chunk_at(event.position().toPoint())
+        if not hit:
+            return
+        f, cx, cz = hit
+        self._drag = True
+        self._drag_action = self.chunk_key(f, cx, cz) not in self.selected
+        self._toggle_chunk(f, cx, cz, self._drag_action)
+
+    def mouseMoveEvent(self, event):
+        hit = self.chunk_at(event.position().toPoint())
+        if self._drag and hit:
+            f, cx, cz = hit
+            self._toggle_chunk(f, cx, cz, self._drag_action)
+            return
+        if hit:
+            f, cx, cz = hit
+            cells = f.get("cells") or []
+            present = cz < len(cells) and cx < len(cells[cz]) and cells[cz][cx]
+            wx = f["rx"] * 32 + cx
+            wz = f["rz"] * 32 + cz
+            status = "已生成" if present else "空区块"
+            QToolTip.showText(event.globalPosition().toPoint(),
+                              f"{status} 区块 ({wx}, {wz})\n区域文件：{f['name']}", self)
+
+    def mouseReleaseEvent(self, event):
+        self._drag = False
+
+    def _toggle_chunk(self, f, cx, cz, select):
+        k = self.chunk_key(f, cx, cz)
+        if select:
+            self.selected.add(k)
+        else:
+            self.selected.discard(k)
+        self.update()
+        self.selectionChanged.emit()
+
+    def select_all(self):
+        for f in self.current_files():
+            self._select_file_present(f)
+        self.update()
+        self.selectionChanged.emit()
+
+    def clear_selection(self):
+        self.selected.clear()
+        self.update()
+        self.selectionChanged.emit()
+
+    def invert_selection(self):
+        all_keys = set()
+        for f in self.current_files():
+            for cz in range(32):
+                for cx in range(32):
+                    all_keys.add(self.chunk_key(f, cx, cz))
+        self.selected = all_keys - self.selected
+        self.update()
+        self.selectionChanged.emit()
+
+    def selected_chunks(self):
+        return list(self.selected)
+
+    def selected_files(self):
+        result = []
+        for f in self.current_files():
+            rx, rz = f.get("rx"), f.get("rz")
+            if any(k[0] == rx and k[1] == rz for k in self.selected):
+                result.append(f)
+        return result
+
+
+# ============ 自定义背景容器 ============
+class _BgWidget(QWidget):
+    """中心容器：底色 + 可选用户上传背景图（封面裁切、可调不透明度）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pix = QPixmap()
+        self._reload()
+
+    def _reload(self):
+        self._pix = QPixmap()
+        try:
+            if CONFIG.get("bg_enabled") and CONFIG.get("bg_image"):
+                p = QPixmap(str(CONFIG["bg_image"]))
+                if not p.isNull():
+                    self._pix = p
+        except Exception:
+            self._pix = QPixmap()
+        self.update()
+
+    def refresh(self):
+        self._reload()
+
+    def _luminance(self):
+        """采样背景图平均亮度（0–255），用于自适应遮罩：亮图压黑、暗图压白。"""
+        if self._pix.isNull():
+            return 128
+        try:
+            small = self._pix.scaled(16, 16, Qt.KeepAspectRatio, Qt.SmoothTransformation).toImage()
+            total, count = 0, 0
+            for y in range(small.height()):
+                for x in range(small.width()):
+                    c = small.pixelColor(x, y)
+                    total += (c.red() * 299 + c.green() * 587 + c.blue() * 114) // 1000
+                    count += 1
+            return total // count if count else 128
+        except Exception:
+            return 128
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        shell = QPainterPath()
+        shell.addRoundedRect(QRectF(self.rect()), WINDOW_RADIUS, WINDOW_RADIUS)
+        painter.save()
+        painter.setClipPath(shell)
+        if self._pix.isNull():
+            painter.fillRect(self.rect(), QColor(BG_COLOR))
+        else:
+            opacity = float(CONFIG.get("bg_opacity", 0.35) or 0.35)
+            opacity = max(0.1, min(1.0, opacity))
+            mode = str(CONFIG.get("bg_mode", "cover") or "cover")
+            w, h = self.width(), self.height()
+            painter.setOpacity(opacity)
+            if mode == "contain":
+                scaled = self._pix.scaled(self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                x = (w - scaled.width()) // 2
+                y = (h - scaled.height()) // 2
+                painter.drawPixmap(x, y, scaled)
+            elif mode == "stretch":
+                painter.drawPixmap(0, 0, w, h, self._pix)
+            else:  # cover 封面裁切（默认）
+                scaled = self._pix.scaled(self.size(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+                x = (w - scaled.width()) // 2
+                y = (h - scaled.height()) // 2
+                painter.drawPixmap(x, y, scaled)
+            painter.setOpacity(1.0)
+            # 自适应遮罩：亮背景叠黑、暗背景叠一层弱白，保证磨砂面板上文字可读
+            lum = self._luminance()
+            if lum > 150:
+                dark_a = int(255 * min(0.5, 0.18 + (lum - 150) / 255 * 0.22))
+                painter.fillRect(self.rect(), QColor(0, 0, 0, dark_a))
+            elif lum < 80:
+                painter.fillRect(self.rect(), QColor(255, 255, 255, int(255 * 0.08)))
+            # 用户手动压暗强度（0–0.6），叠在自适应层之上
+            scrim = float(CONFIG.get("bg_scrim", 0.25) or 0.0)
+            scrim = max(0.0, min(0.6, scrim))
+            if scrim > 0:
+                painter.fillRect(self.rect(), QColor(0, 0, 0, int(255 * scrim)))
+        painter.restore()
+
+        # 外壳一圈细描边，让圆角边界更清晰
+        edge = QColor(BORDER_COLOR)
+        edge.setAlpha(120)
+        pen = QPen(edge)
+        pen.setWidth(1)
+        painter.setPen(pen)
+        painter.drawPath(shell)
+        painter.end()
+
+
+# ============ 自然淡入过渡效果 ============
+class PageFadeEffect(QGraphicsEffect):
+    """轻量过渡：透明度渐变 + 轻微上移，不做弹性缩放，避免页面跳动。"""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._opacity = 1.0
+        self._dy = 0.0
+        self._scale = 1.0
+
+    def _get_opacity(self):
+        return self._opacity
+
+    def _set_opacity(self, v):
+        v = max(0.0, min(1.0, float(v)))
+        if v != self._opacity:
+            self._opacity = v
+            self.update()
+
+    def _get_dy(self):
+        return self._dy
+
+    def _set_dy(self, v):
+        v = float(v)
+        if v != self._dy:
+            self._dy = v
+            self.update()
+
+    def _get_scale(self):
+        return self._scale
+
+    def _set_scale(self, v):
+        v = max(0.8, min(1.0, float(v)))
+        if v != self._scale:
+            self._scale = v
+            self.update()
+
+    opacity = Property(float, _get_opacity, _set_opacity)
+    dy = Property(float, _get_dy, _set_dy)
+    scale = Property(float, _get_scale, _set_scale)
+
+    def draw(self, painter):
+        try:
+            src = self.sourcePixmap(Qt.DeviceCoordinates)
+            painter.save()
+            painter.setOpacity(self._opacity)
+            painter.translate(self.sourceBoundingRect().center())
+            painter.scale(self._scale, self._scale)
+            painter.translate(-self.sourceBoundingRect().center())
+            painter.translate(0, self._dy)
+            painter.drawPixmap(0, 0, src)
+            painter.restore()
+        except Exception:
+            pass
+
+
+# ============ 高级动效组件（均不使用 QGraphicsEffect，避免与页面过渡冲突） ============
+class _TechTitleBar(QFrame):
+    """磨砂玻璃标题栏：半透明分层底色 + 顶部高光 + 底部细分割线。
+
+    不做扫光动画，保证标题栏安静、耐看，与纯色/磨砂面板整体契合。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        w, h = self.width(), self.height()
+        dark = _is_dark_theme()
+        try:
+            grad = QLinearGradient(0, 0, 0, h)
+            if dark:
+                grad.setColorAt(0.0, QColor(40, 42, 47, 190))
+                grad.setColorAt(1.0, QColor(28, 30, 34, 168))
+            else:
+                grad.setColorAt(0.0, QColor(255, 255, 255, 198))
+                grad.setColorAt(1.0, QColor(243, 246, 249, 172))
+            painter.fillRect(self.rect(), grad)
+
+            # 顶部 1px 高光，模拟玻璃上缘反光
+            hl = QColor(255, 255, 255, 55 if dark else 120)
+            painter.setPen(QPen(hl, 1))
+            painter.drawLine(0, 0, w, 0)
+
+            # 底部细分割线，把标题栏与内容层轻轻分开
+            edge = QColor(BORDER_COLOR)
+            edge.setAlpha(110)
+            painter.setPen(QPen(edge, 1))
+            painter.drawLine(0, h - 1, w, h - 1)
+        except Exception:
+            pass
+        painter.end()
+
+
+class _ArcSpinner(QWidget):
+    """自绘旋转弧线加载指示器：节流极低，比 emoji 更专业，颜色跟主题色走。"""
+
+    def __init__(self, parent=None, size=22, width=2.5):
+        super().__init__(parent)
+        self._size = size
+        self._width = width
+        self._angle = 0
+        self.setFixedSize(size, size)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(28)
+
+    def _tick(self):
+        self._angle = (self._angle + 9) % 360
+        self.update()
+
+    def stop(self):
+        self._timer.stop()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        try:
+            inset = self._width / 2 + 1
+            rect = self.rect().adjusted(int(inset), int(inset), -int(inset), -int(inset))
+            # 底环：低透明度
+            base = QColor(PRIMARY_COLOR)
+            base.setAlpha(40)
+            painter.setPen(QPen(base, self._width))
+            painter.drawEllipse(rect)
+            # 前景弧：120° 带圆头，随角度旋转
+            pen = QPen(QColor(PRIMARY_COLOR), self._width)
+            pen.setCapStyle(Qt.RoundCap)
+            painter.setPen(pen)
+            painter.drawArc(rect, int(-self._angle * 16), int(120 * 16))
+        except Exception:
+            pass
+        painter.end()
+
+
+class RippleButton(QPushButton):
+    """点击波纹按钮：按下时从鼠标位置扩散一圈半透明波纹，带缓动渐隐。
+    用 paintEvent 直接绘制，不挂任何 QGraphicsEffect，安全可嵌套。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._ripples = []          # [(x, y, radius, alpha)]
+        self._ripple_timer = None
+        self.setAttribute(Qt.WA_Hover, True)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._start_ripple(event.position().x(), event.position().y())
+        super().mousePressEvent(event)
+
+    def _start_ripple(self, x, y):
+        # 半径取到能覆盖整个控件
+        max_r = max(self.width(), self.height()) * 1.2
+        self._ripples.append({"x": x, "y": y, "r": 0.0, "a": 90, "max": max_r})
+        if self._ripple_timer is None:
+            self._ripple_timer = QTimer(self)
+            self._ripple_timer.timeout.connect(self._tick_ripple)
+        if not self._ripple_timer.isActive():
+            self._ripple_timer.start(16)
+
+    def _tick_ripple(self):
+        alive = []
+        for rp in self._ripples:
+            rp["r"] += rp["max"] / 18.0     # 约 290ms 扩散完毕
+            rp["a"] -= 90 / 18.0            # 同步淡出
+            if rp["a"] > 0 and rp["r"] < rp["max"]:
+                alive.append(rp)
+        self._ripples = alive
+        if not self._ripples:
+            self._ripple_timer.stop()
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self._ripples:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        try:
+            path = QPainterPath()
+            path.addRoundedRect(0, 0, self.width(), self.height(), RADIUS_MD, RADIUS_MD)
+            painter.setClipPath(path)
+            for rp in self._ripples:
+                painter.setBrush(QColor(255, 255, 255, int(max(0, rp["a"]))))
+                painter.setPen(Qt.NoPen)
+                painter.drawEllipse(int(rp["x"] - rp["r"]), int(rp["y"] - rp["r"]),
+                                    int(rp["r"] * 2), int(rp["r"] * 2))
+        except Exception:
+            pass
+        painter.end()
+
+
+class SkeletonRow(QFrame):
+    """骨架屏占位行：灰条 + 呼吸式明暗渐变，用于资源列表加载中。
+    纯 paintEvent 实现，QTimer 驱动，开销极低。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(96)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._phase = 0.0
+        self._dir = 1
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(40)
+
+    def _tick(self):
+        self._phase += 0.06 * self._dir
+        if self._phase >= 1.0:
+            self._phase, self._dir = 1.0, -1
+        elif self._phase <= 0.0:
+            self._phase, self._dir = 0.0, 1
+        self.update()
+
+    def stop(self):
+        self._timer.stop()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        try:
+            dark = _is_dark_theme()
+            base = QColor(30, 38, 50) if dark else QColor(226, 229, 234)
+            # 呼吸：在基色上叠加 delta，形成明暗脉动
+            delta = int(18 * self._phase)
+            c = QColor(min(255, base.red() + delta),
+                       min(255, base.green() + delta),
+                       min(255, base.blue() + delta))
+            # 卡片底
+            painter.setBrush(QColor(CARD_BG))
+            painter.setPen(QPen(QColor(BORDER_COLOR), 1))
+            painter.drawRoundedRect(0, 0, self.width() - 1, self.height() - 1, 14, 14)
+
+            # 图标块
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(c)
+            painter.drawRoundedRect(16, 18, 60, 60, 10, 10)
+            # 标题条
+            painter.drawRoundedRect(92, 22, int(self.width() * 0.32), 14, 7, 7)
+            # 描述条
+            painter.setBrush(QColor(c.red(), c.green(), c.blue(), 150))
+            painter.drawRoundedRect(92, 48, int(self.width() * 0.55), 10, 5, 5)
+            painter.drawRoundedRect(92, 66, int(self.width() * 0.28), 10, 5, 5)
+        except Exception:
+            pass
+        painter.end()
+
+
+class StaggerAnimator:
+    """列表 stagger 入场：卡片按序延迟做短距离上移动画，形成“流式铺开”的观感。
+
+    只对位置做 QPropertyAnimation，不用 QGraphicsEffect，
+    因此不会与页面淡入特效嵌套冲突。最多前 24 个参与，避免长列表拖慢首帧。
+    """
+
+    @staticmethod
+    def run(parent, widgets, base_delay=60, duration=DUR_SPRING, offset=14):
+        # base_delay 相邻项延迟 40–80ms；duration/曲线走统一动画令牌
+        from PySide6.QtCore import QPropertyAnimation, QTimer, QPoint
+        anims = []
+        for i, w in enumerate((widgets or [])[:24]):
+            try:
+                end_pos = w.pos()
+            except Exception:
+                continue
+
+            def _start(widget=w, ep=end_pos):
+                try:
+                    anim = QPropertyAnimation(widget, b"pos", parent)
+                    anim.setDuration(duration)
+                    anim.setStartValue(QPoint(ep.x(), ep.y() + offset))
+                    anim.setEndValue(ep)
+                    anim.setEasingCurve(easing_curve(EASE_LIGHT))
+                    anim.start()
+                    anims.append(anim)
+                except Exception:
+                    pass
+
+            QTimer.singleShot(i * base_delay, _start)
+        return anims
+
+
+# ============ 图标加载线程 ============
+class IconLoader(QThread):
+    # 说明：只回传原始字节，QPixmap 必须在 GUI 线程创建（跨线程创建 QPixmap 会导致原生崩溃）
+    loaded = Signal(str, bytes)
+
+    def __init__(self, project_id, icon_url):
+        super().__init__()
+        self.project_id = project_id
+        self.icon_url = icon_url
+
+    def run(self):
+        try:
+            if not self.icon_url:
+                return
+            # 磁盘缓存：同一资源图标二次打开时零网络
+            cache_file = None
+            if self.project_id:
+                cache_file = ICON_CACHE_DIR / f"{self.project_id}.png"
+                try:
+                    if cache_file.exists():
+                        data = cache_file.read_bytes()
+                        if data:
+                            self.loaded.emit(self.project_id, data)
+                            return
+                except Exception:
+                    pass
+            headers = {"User-Agent": "PCLDownloader/1.0"}
+            r = HTTP_SESSION.get(self.icon_url, headers=headers, timeout=(8, 15))
+            if r.status_code == 200 and r.content:
+                if cache_file is not None and _looks_like_image(r.content):
+                    try:
+                        cache_file.parent.mkdir(parents=True, exist_ok=True)
+                        cache_file.write_bytes(r.content)
+                    except Exception:
+                        pass
+                self.loaded.emit(self.project_id, r.content)
+        except Exception:
+            pass
+
+
+# ============ 项目详情线程 ============
+class ProjectDetailThread(QThread):
+    loaded = Signal(dict, list)  # project, versions
+    error = Signal(str)
+
+    def __init__(self, project_id):
+        super().__init__()
+        self.project_id = project_id
+
+    def run(self):
+        try:
+            headers = {"User-Agent": "PCLDownloader/1.0"}
+            pr = HTTP_SESSION.get(f"{MODRINTH_API}/project/{self.project_id}", headers=headers, timeout=(8, 30))
+            pr.raise_for_status()
+            project = pr.json()
+            vr = HTTP_SESSION.get(f"{MODRINTH_API}/project/{self.project_id}/version", headers=headers, timeout=(8, 30))
+            vr.raise_for_status()
+            versions = vr.json()
+            self.loaded.emit(project, versions)
+        except Exception as e:
+            self.error.emit(str(e))
+
+
+# ============ 依赖项目信息线程 ============
+class DependencyInfoThread(QThread):
+    loaded = Signal(str, dict)  # dep_project_id, {title, icon_url, downloads, follows}
+
+    def __init__(self, dep_project_id):
+        super().__init__()
+        self.dep_project_id = dep_project_id
+
+    def run(self):
+        try:
+            headers = {"User-Agent": "PCLDownloader/1.0"}
+            r = HTTP_SESSION.get(f"{MODRINTH_API}/project/{self.dep_project_id}", headers=headers, timeout=(8, 20))
+            r.raise_for_status()
+            p = r.json()
+            self.loaded.emit(self.dep_project_id, {
+                "title": p.get("title", "未知"),
+                "icon_url": p.get("icon_url"),
+                "downloads": p.get("downloads", 0),
+            })
+        except Exception:
+            pass
+
+
+# ============ 资源卡片 ============
+class ResourceCard(QFrame):
+    download_clicked = Signal(dict)
+    card_clicked = Signal(dict)
+
+    def __init__(self, hit, parent=None):
+        super().__init__(parent)
+        self.hit = hit
+        self.setObjectName("resourceCard")
+        self.setCursor(QCursor(Qt.PointingHandCursor))
+        self.setStyleSheet(f"""
+            QFrame#resourceCard {{
+                background: {card_surface_bg()};
+                border-radius: {RADIUS_MD}px;
+                border: 1px solid {BORDER_COLOR};
+                border-left: 3px solid transparent;
+            }}
+            QFrame#resourceCard:hover {{
+                border: 1px solid {PRIMARY_COLOR};
+                border-left: 3px solid {PRIMARY_COLOR};
+                background: {NAV_SELECTED};
+            }}
+        """)
+        # 卡片不叠加额外图形特效，避免与页面过渡效果嵌套造成渲染问题
+        self.setFixedHeight(96)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(14)
+
+        # 图标
+        self.icon_label = QLabel()
+        self.icon_label.setFixedSize(60, 60)
+        self.icon_label.setStyleSheet(f"background: {card_surface_bg()}; border-radius: {RADIUS_MD}px;")
+        self.icon_label.setAlignment(Qt.AlignCenter)
+        self.icon_label.setText("?")
+        layout.addWidget(self.icon_label)
+
+        # 中间信息
+        info_layout = QVBoxLayout()
+        info_layout.setSpacing(4)
+
+        name_row = QHBoxLayout()
+        name_label = QLabel(hit.get("title", "未知"))
+        name_label.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 14px; font-weight: bold;")
+        name_row.addWidget(name_label)
+        name_row.addStretch()
+
+        author_label = QLabel(f"作者：{hit.get('author', '未知')}")
+        author_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px;")
+        name_row.addWidget(author_label)
+        info_layout.addLayout(name_row)
+
+        desc_text = hit.get("description", "")
+        if len(desc_text) > 80:
+            desc_text = desc_text[:80] + "..."
+        desc_label = QLabel(desc_text)
+        desc_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px;")
+        desc_label.setWordWrap(True)
+        info_layout.addWidget(desc_label)
+
+        stats_row = QHBoxLayout()
+        downloads = hit.get("downloads", 0)
+        if downloads >= 10000:
+            dl_text = f"{downloads//10000}万下载"
+        else:
+            dl_text = f"{downloads}下载"
+        dl_label = QLabel(dl_text)
+        dl_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px; font-family: {FONT_MONO};")
+        stats_row.addWidget(dl_label)
+
+        follows = hit.get("follows", 0)
+        fl_label = QLabel(f"  收藏 {follows}")
+        fl_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px; font-family: {FONT_MONO};")
+        stats_row.addWidget(fl_label)
+        stats_row.addStretch()
+        info_layout.addLayout(stats_row)
+
+        layout.addLayout(info_layout, 1)
+
+        # 下载按钮
+        self.dl_btn = RippleButton("详情")
+        self.dl_btn.setFixedSize(68, 30)
+        self.dl_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.dl_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR});
+                color: white;
+                border: none;
+                border-radius: 8px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                background: {PRIMARY_HOVER};
+            }}
+            QPushButton:pressed {{
+                background: {PRIMARY_DARK};
+            }}
+            QPushButton:disabled {{
+                background: {DISABLED_BTN};
+                color: {TEXT_SECONDARY};
+            }}
+        """)
+        self.dl_btn.clicked.connect(lambda: self.card_clicked.emit(self.hit))
+        layout.addWidget(self.dl_btn)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.card_clicked.emit(self.hit)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def set_icon(self, pixmap):
+        scaled = pixmap.scaled(60, 60, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self.icon_label.setPixmap(scaled)
+
+
+# ============ 主窗口 ============
+class PCLDownloader(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        # 目录优先级：用户设置 > 自动检测
+        saved_dir = (CONFIG.get("minecraft_dir") or "").strip()
+        if saved_dir and Path(saved_dir).exists():
+            self.minecraft_dir = self._normalize_mc_root(saved_dir)
+            if str(self.minecraft_dir) != saved_dir:
+                CONFIG["minecraft_dir"] = self.minecraft_dir
+                save_config()
+        else:
+            self.minecraft_dir = self._detect_minecraft_dir()
+        self.current_page = "启动"
+        self.search_thread = None
+        self.icon_threads = []
+        self._detail_icon_threads = []
+        self._dep_threads = []
+        self.download_thread = None
+        self.resolve_thread = None
+        self._preload_thread = None
+        self._preload_child_threads = []
+        self.mc_version_thread = None
+        self.mc_dl_thread = None
+        self._all_mc_versions = []
+        self._detail_versions = []
+        self._current_detail_version = None
+        self.download_progress_bar = None
+        self.download_status_label = None
+        self._retired_threads = []   # 已停用但需保留引用的线程（避免 GC 在线程收尾前销毁对象）
+        self._mc_loading = False     # 游戏版本页是否处于加载态
+        self._search_loading = False # 资源页是否处于加载态
+        self._search_key = None      # 最后一次搜索参数 (page, query, mcv, loader)
+        self._mc_render_list = []    # 分页渲染的版本列表
+        self._mc_shown = 0
+        self._closing = False        # 窗口是否正在关闭（后台回调据此不再触碰 UI）
+        self._search_seq = 0         # 搜索请求代次（丢弃过期回包）
+        self._detail_seq = 0         # 详情请求代次
+        self._mc_seq = 0             # MC 版本列表请求代次
+        self._inflight_key = None    # 已在飞行中的搜索参数（用于去重）
+        self._page_inflight = {}     # 页面 -> 该页在飞请求 {key, seq, thread}
+        self._fx_timer = None        # 切页动画兜底定时器
+        self._keep_http_session = False
+        self.ms_login_thread = None  # 微软登录后台线程
+        self.launch_thread = None     # 游戏启动线程
+        self.java_setup_thread = None  # 缺失 Java 自动下载线程
+        self._pending_launch_vid = ""
+        self.update_check_thread = None
+        self.update_download_thread = None
+        self._update_info = None
+        self._ms_dialog = None       # 登录弹窗引用，避免被 GC
+
+        self._init_ui()
+        # 显式渲染默认页（启动器主页），避免首屏残留上一类目的下载内容与导航高亮错配
+        self._switch_page(self.current_page)
+        self._load_versions()
+        self._start_preload()        # 启动即后台预加载：MC 版本清单 + 各分类热门
+
+    def _normalize_mc_root(self, p):
+        """把历史上误存的 versions 子目录等路径归一到 .minecraft 根目录。
+
+        启动/下载/存档统一按根目录布局解析：根下含 versions/ libraries/ assets/。
+        """
+        p = Path(p)
+        def _is_root(d):
+            return (d / "versions").is_dir() and (
+                (d / "libraries").is_dir() or (d / "assets").is_dir())
+        # 存成了根下的 versions 目录（优先判定，避免其内部自带的 libraries 干扰）
+        if p.name == "versions" and _is_root(p.parent):
+            return str(p.parent)
+        if _is_root(p):
+            return str(p)
+        # 存成了某个实例目录，向上找含 versions 的根
+        cur = p
+        for _ in range(4):
+            cur = cur.parent
+            if str(cur) == cur.anchor:
+                break
+            if _is_root(cur):
+                return str(cur)
+        return str(p)
+
+    def _detect_minecraft_dir(self):
+        """自动检测 .minecraft 目录：优先已存在的目录；都没有时选一个可写的默认目录。
+        没装官方启动器的干净环境下，也能保证下载落到可写路径。"""
+        exe_dir = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path(__file__).parent
+        # 各平台官方 Minecraft 数据目录
+        if IS_WIN:
+            official = Path.home() / "AppData" / "Roaming" / ".minecraft"
+        elif IS_MAC:
+            official = Path.home() / "Library" / "Application Support" / "minecraft"
+        else:
+            official = Path.home() / ".minecraft"
+        candidates = [
+            exe_dir / ".minecraft",
+            Path.cwd() / ".minecraft",
+            official,
+            Path.home() / ".minecraft",
+        ]
+        for c in candidates:
+            if c.exists() and (c / "versions").exists():
+                return str(c)
+        # 选一个可写目录：优先程序目录，不可写（如装在受保护目录）则退回官方目录 / 主目录
+        for c in (exe_dir / ".minecraft", official, Path.home() / ".minecraft"):
+            try:
+                c.mkdir(parents=True, exist_ok=True)
+                probe = c / ".write_test"
+                probe.write_text("ok", encoding="utf-8")
+                probe.unlink()
+                return str(c)
+            except Exception:
+                continue
+        return str(candidates[0])
+
+    def _init_ui(self):
+        self.setWindowTitle(APP_NAME)
+        app_icon, _ = _app_icon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.resize(1280, 800)
+        self.setMinimumSize(1020, 640)
+        self._normal_geometry = None
+        self._mask_path = None
+
+        # 中心部件（支持自定义背景图）
+        central = _BgWidget()
+        self.setCentralWidget(central)
+        self._bg_widget = central
+        # 未显式设置颜色的 QLabel 跟随主题文字色（深色主题下不会出现黑字看不清）
+        self.setStyleSheet(f"""
+            QLabel {{ color: {TEXT_PRIMARY}; }}
+            QPushButton {{ outline: none; }}
+            QComboBox {{ min-height: 30px; }}
+            QLineEdit {{ min-height: 30px; }}
+            QLineEdit {{
+                border: 1px solid {BORDER_COLOR}; border-radius: 8px;
+                background: {card_surface_bg()}; color: {TEXT_PRIMARY}; padding: 0 10px;
+            }}
+            QLineEdit:hover {{ border: 1px solid {PRIMARY_HOVER}; }}
+            QLineEdit:focus {{ border: 1px solid {PRIMARY_COLOR}; }}
+            QComboBox {{
+                border: 1px solid {BORDER_COLOR}; border-radius: {RADIUS_SM}px;
+                background: {card_surface_bg()}; color: {TEXT_PRIMARY}; padding-left: 10px;
+                min-height: 30px;
+            }}
+            QComboBox:hover {{ border: 1px solid {PRIMARY_HOVER}; }}
+            QComboBox:focus {{ border: 1px solid {PRIMARY_COLOR}; }}
+            QComboBox::drop-down {{ border: none; width: 24px; }}
+            QComboBox::down-arrow {{
+                image: none;
+                border-left: 4px solid transparent; border-right: 4px solid transparent;
+                border-top: 5px solid {PRIMARY_COLOR}; margin-right: 8px;
+            }}
+            QComboBox QAbstractItemView {{
+                background: {overlay_surface_bg()}; color: {TEXT_PRIMARY}; border: 1px solid {BORDER_COLOR};
+                border-radius: {RADIUS_SM}px; selection-background-color: {PRIMARY_COLOR}; selection-color: white;
+            }}
+            QCheckBox {{ spacing: 8px; spacing: 8px; }}
+            QCheckBox::indicator {{
+                width: 18px; height: 18px; border-radius: 5px;
+                border: 1px solid {BORDER_COLOR}; background: {card_surface_bg()};
+            }}
+            QCheckBox::indicator:hover {{ border: 1px solid {PRIMARY_COLOR}; }}
+            QCheckBox::indicator:checked {{
+                background: {PRIMARY_COLOR}; border: 1px solid {PRIMARY_COLOR};
+            }}
+            QToolTip {{ background: {card_surface_bg()}; color: {TEXT_PRIMARY}; border: 1px solid {BORDER_COLOR};
+                border-radius: 6px; padding: 5px 8px; }}
+        """)
+        main_layout = QVBoxLayout(central)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+
+        # 标题栏
+        title_bar = self._create_title_bar()
+        main_layout.addWidget(title_bar)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+
+        # 左侧导航
+        nav = self._create_nav()
+        self._nav = nav
+        body.addWidget(nav)
+
+        # 右侧内容
+        content = self._create_content()
+        body.addLayout(content, 1)
+
+        main_layout.addLayout(body, 1)
+
+        # 底部状态栏
+        status_bar = self._create_status_bar()
+        main_layout.addWidget(status_bar)
+
+        # 居中显示
+        self._sync_toolbar(self.current_page)
+        self._refresh_panel_style()
+        self._center_window()
+        QTimer.singleShot(0, self._apply_window_mask)
+
+    def _create_title_bar(self):
+        bar = _TechTitleBar()
+        bar.setFixedHeight(44)
+        bar.setObjectName("titleBar")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(14, 0, 6, 0)
+        layout.setSpacing(6)
+
+        # Logo：优先使用随程序打包的 SUCL 图标，缺失时回退为字符占位
+        logo = QLabel("◆")
+        logo.setStyleSheet(f"color: {PRIMARY_COLOR}; font-size: 15px;")
+        logo_icon, _ = _app_icon()
+        if not logo_icon.isNull():
+            logo_pm = logo_icon.pixmap(QSize(20, 20))
+            logo.setPixmap(logo_pm.scaled(20, 20, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        layout.addWidget(logo)
+
+        title = QLabel(APP_NAME)
+        title.setStyleSheet(
+            f"color: {TEXT_PRIMARY}; font-size: 13px; font-weight: 600; font-family: {FONT_UI};")
+        layout.addWidget(title)
+
+        # 版本号用等宽字体 + 主题色，像仪表盘上的读数
+        ver = QLabel(f"v{APP_VERSION}")
+        ver.setStyleSheet(
+            f"color: {PRIMARY_COLOR}; font-size: 11px; font-family: {FONT_MONO};"
+            f" padding: 1px 7px; border: 1px solid {PRIMARY_COLOR}; border-radius: {RADIUS_SM}px;")
+        layout.addWidget(ver)
+
+        layout.addStretch()
+
+        def _title_button(text, tooltip):
+            btn = QPushButton(text)
+            btn.setFixedSize(46, 44)
+            btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            btn.setAutoDefault(False)
+            btn.setFlat(True)
+            btn.setToolTip(tooltip)
+            btn.setCursor(QCursor(Qt.PointingHandCursor))
+            btn.setStyleSheet("QPushButton { border: none; background: transparent; }")
+            return btn
+
+        base_qss = (f"QPushButton {{ color: {TEXT_SECONDARY}; border: none; font-size: 13px;"
+                    f" background: transparent; border-radius: {RADIUS_MD}px; }}")
+        # 最小化
+        min_btn = _title_button("—", "最小化")
+        min_btn.setStyleSheet(base_qss +
+            f" QPushButton:hover {{ background: {NAV_HOVER}; color: {TEXT_PRIMARY}; }}"
+            f" QPushButton:pressed {{ background: {BORDER_COLOR}; }}")
+        min_btn.clicked.connect(self.showMinimized)
+        layout.addWidget(min_btn)
+
+        # 最大化 / 还原
+        self.max_btn = _title_button("□", "最大化 / 还原")
+        self.max_btn.setStyleSheet(base_qss +
+            f" QPushButton:hover {{ background: {NAV_HOVER}; color: {TEXT_PRIMARY}; }}"
+            f" QPushButton:pressed {{ background: {BORDER_COLOR}; }}")
+        self.max_btn.clicked.connect(self._toggle_maximize)
+        layout.addWidget(self.max_btn)
+
+        # 关闭
+        close_btn = _title_button("✕", "关闭")
+        close_btn.setStyleSheet(base_qss +
+            " QPushButton:hover { background: #E81123; }"
+            " QPushButton:pressed { background: #C50F1F; }")
+        close_btn.clicked.connect(self.close)
+        layout.addWidget(close_btn)
+
+        # 拖拽窗口；双击标题栏最大化/还原
+        self._drag_pos = None
+        def mouse_press(event):
+            if event.button() == Qt.LeftButton:
+                self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+        def mouse_move(event):
+            if self.isMaximized():
+                return
+            if self._drag_pos and event.buttons() & Qt.LeftButton:
+                self.move(event.globalPosition().toPoint() - self._drag_pos)
+        def mouse_release(event):
+            self._drag_pos = None
+        def mouse_doubleclick(event):
+            if event.button() == Qt.LeftButton:
+                self._toggle_maximize()
+        bar.mousePressEvent = mouse_press
+        bar.mouseMoveEvent = mouse_move
+        bar.mouseReleaseEvent = mouse_release
+        bar.mouseDoubleClickEvent = mouse_doubleclick
+
+        return bar
+
+    def _toggle_maximize(self):
+        if self.isMaximized():
+            if self._normal_geometry is not None:
+                self.setGeometry(self._normal_geometry)
+            self.showNormal()
+            self.max_btn.setText("□")
+        else:
+            self._normal_geometry = self.geometry()
+            self.showMaximized()
+            self.max_btn.setText("❐")
+        self._apply_window_mask()
+
+    def _round_rect_path(self, rect):
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(rect), WINDOW_RADIUS, WINDOW_RADIUS)
+        return path
+
+    def _apply_window_mask(self):
+        """把窗口裁剪成圆角；最大化时不裁剪，避免压住任务栏与屏幕边缘。"""
+        try:
+            if self.isMaximized():
+                self.setMask(QRegion())
+                return
+            path = self._round_rect_path(self.rect())
+            self.setMask(QRegion(path.toFillPolygon().toPolygon()))
+            self._mask_path = path
+        except Exception:
+            pass
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_window_mask()
+
+    def _refresh_panel_style(self):
+        """背景开关/主题变化后，重刷导航、工具栏、状态栏与内容层底色，让背景图透出。"""
+        nav_bg = nav_surface_bg()
+        tb_bg = soft_surface_bg()
+        ct_bg = container_bg()
+        try:
+            if getattr(self, "_nav", None) is not None:
+                self._nav.setStyleSheet(
+                    f"background: {nav_bg}; border-right: 1px solid {BORDER_COLOR};")
+            if getattr(self, "toolbar", None) is not None:
+                self.toolbar.setStyleSheet(
+                    f"background: {tb_bg}; border-bottom: 1px solid {BORDER_COLOR};")
+            if getattr(self, "_status_bar", None) is not None:
+                self._status_bar.setStyleSheet(
+                    f"background: {tb_bg}; border-top: 1px solid {BORDER_COLOR};")
+            if getattr(self, "scroll_area", None) is not None:
+                self.scroll_area.setStyleSheet(
+                    f"QScrollArea {{ border: none; background: {ct_bg}; }} "
+                    f"QScrollArea > QWidget > QWidget {{ background: transparent; }}")
+            if getattr(self, "_fx_host", None) is not None:
+                self._fx_host.setStyleSheet(f"background: {ct_bg};")
+            if getattr(self, "results_container", None) is not None:
+                self.results_container.setStyleSheet(f"background: {ct_bg};")
+            # 已存在的卡片按新背景/主题重刷底色
+            host = getattr(self, "results_container", None)
+            if host is not None:
+                on = _bg_on(); dark = _is_dark_theme()
+                for fr in host.findChildren(QFrame):
+                    if fr.objectName() == "resourceCard":
+                        fr.setStyleSheet(
+                            f"QFrame#resourceCard {{ background: {card_surface_bg()}; "
+                            f"border-radius: 14px; border: 1px solid {BORDER_COLOR}; }} "
+                            f"QFrame#resourceCard:hover {{ border: 1px solid {PRIMARY_HOVER}; "
+                            f"background: {NAV_SELECTED}; }}")
+                    elif fr.objectName() == "settingsCard":
+                        cb = card_surface_bg() if on else \
+                            "qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #FFFFFF,stop:1 #F6FAFF)"
+                        bd = BORDER_COLOR if dark else "#DCE9F5"
+                        fr.setStyleSheet(
+                            f"QFrame#settingsCard {{ background: {cb}; "
+                            f"border: 1px solid {bd}; border-radius: 14px; }}")
+        except Exception:
+            pass
+
+    def _create_nav(self):
+        nav = QFrame()
+        nav.setFixedWidth(196)
+        nav.setStyleSheet(f"background: {nav_surface_bg()}; border-right: 1px solid {BORDER_COLOR};")
+        layout = QVBoxLayout(nav)
+        layout.setContentsMargins(10, 14, 10, 14)
+        layout.setSpacing(4)
+
+        self.nav_buttons = {}
+        nav_items = [
+            ("启动", "启动器"),
+            ("游戏版本", "游戏版本"),
+            ("MOD", "MOD"),
+            ("光影", "光影"),
+            ("材质包", "材质包"),
+            ("整合包", "整合包"),
+            ("存档", "存档管理"),
+            ("截图", "截图管理"),
+            ("版本管理", "版本管理"),
+            ("账号", "账号"),
+            ("设置", "设置"),
+        ]
+
+        for key, text in nav_items:
+            btn = RippleButton(text)
+            btn.setFixedHeight(42)
+            btn.setCursor(QCursor(Qt.PointingHandCursor))
+            btn.setCheckable(True)
+            btn.setStyleSheet(f"""
+                QPushButton {{
+                    text-align: left;
+                    padding-left: 15px;
+                    border: none;
+                    border-left: 3px solid transparent;
+                    background: transparent;
+                    color: {TEXT_PRIMARY};
+                    font-size: 13px;
+                    font-family: {FONT_UI};
+                    border-radius: {RADIUS_MD}px;
+                    margin: 2px 0px;
+                }}
+                QPushButton:hover {{
+                    background: {NAV_HOVER};
+                    color: {TEXT_PRIMARY};
+                    border-left: 3px solid {PRIMARY_COLOR};
+                    padding-left: 17px;
+                }}
+                QPushButton:pressed {{
+                    background: {BORDER_COLOR};
+                    padding-left: 17px;
+                }}
+                QPushButton:checked {{
+                    background: {NAV_SELECTED};
+                    border-left: 3px solid {PRIMARY_COLOR};
+                    color: {PRIMARY_COLOR};
+                    font-weight: 600;
+                    padding-left: 17px;
+                }}
+                QPushButton:checked:hover {{
+                    background: {NAV_HOVER};
+                    color: {PRIMARY_COLOR};
+                    padding-left: 17px;
+                }}
+            """)
+            btn.clicked.connect(lambda checked, k=key: self._switch_page(k))
+            layout.addWidget(btn)
+            self.nav_buttons[key] = btn
+
+        layout.addStretch()
+
+        # 底部 PCL 兼容提示
+        tip = QLabel("兼容 PCL2 目录")
+        tip.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 10px; padding: 8px;")
+        tip.setAlignment(Qt.AlignCenter)
+        layout.addWidget(tip)
+
+        # 默认选中 启动器
+        self.nav_buttons["启动"].setChecked(True)
+        self.current_page = "启动"
+        return nav
+
+    def _create_content(self):
+        container = QVBoxLayout()
+        container.setContentsMargins(0, 0, 0, 0)
+        container.setSpacing(0)
+
+        # 顶部工具栏
+        toolbar = QFrame()
+        self.toolbar = toolbar
+        toolbar.setStyleSheet(f"background: {soft_surface_bg()}; border-bottom: 1px solid {BORDER_COLOR};")
+        toolbar.setFixedHeight(60)
+        tb_layout = QHBoxLayout(toolbar)
+        tb_layout.setContentsMargins(20, 14, 20, 14)
+        tb_layout.setSpacing(10)
+
+        combo_qss = f"""
+            QComboBox {{
+                border: 1px solid {BORDER_COLOR}; border-radius: 8px; padding: 2px 8px;
+                background: {card_surface_bg()}; color: {TEXT_PRIMARY}; font-size: 12px;
+            }}
+            QComboBox:hover {{ border: 1px solid {PRIMARY_COLOR}; }}
+            QComboBox:focus {{ border: 1px solid {PRIMARY_COLOR}; }}
+            QComboBox::drop-down {{ border: none; width: 22px; }}
+            QComboBox::down-arrow {{
+                image: none; border-left: 4px solid transparent; border-right: 4px solid transparent;
+                border-top: 5px solid {TEXT_SECONDARY}; margin-right: 7px;
+            }}
+            QComboBox QAbstractItemView {{
+                background: {overlay_surface_bg()}; color: {TEXT_PRIMARY};
+                selection-background-color: {PRIMARY_COLOR}; selection-color: white;
+                border: 1px solid {BORDER_COLOR}; border-radius: 6px; padding: 2px;
+            }}
+        """
+
+        # 版本选择（版本隔离）
+        self._version_label = QLabel("版本：")
+        tb_layout.addWidget(self._version_label)
+        self.version_combo = QComboBox()
+        self.version_combo.setFixedHeight(30)
+        self.version_combo.setFixedWidth(170)
+        self.version_combo.setStyleSheet(combo_qss)
+        tb_layout.addWidget(self.version_combo)
+
+        # MC 版本筛选（动态同步官方最新）
+        self._mcver_label = QLabel("MC 版本：")
+        tb_layout.addWidget(self._mcver_label)
+        self.mc_version_combo = QComboBox()
+        self.mc_version_combo.setFixedHeight(30)
+        self.mc_version_combo.setFixedWidth(130)
+        self.mc_version_combo.setStyleSheet(combo_qss)
+        self.mc_version_combo.addItem("全部", "")
+        # 先立即用内置兜底填充（打开即可用），后台再刷新为官方最新
+        for _v in FALLBACK_MC_VERSIONS:
+            self.mc_version_combo.addItem(_v, _v)
+        self._refresh_mc_version_filter()
+        tb_layout.addWidget(self.mc_version_combo)
+
+        # Mod加载器筛选（仅MOD页显示）
+        self._loader_label = QLabel("加载器：")
+        tb_layout.addWidget(self._loader_label)
+        self.loader_combo = QComboBox()
+        self.loader_combo.setFixedWidth(118)
+        self.loader_combo.setStyleSheet(combo_qss)
+        self.loader_combo.addItem("全部", "")
+        self.loader_combo.addItem("Fabric 轻量", "fabric")
+        self.loader_combo.addItem("Forge 传统", "forge")
+        self.loader_combo.addItem("NeoForge 新版", "neoforge")
+        self.loader_combo.addItem("Quilt 轻量", "quilt")
+        self.mc_version_combo.currentIndexChanged.connect(lambda *_: self._on_filter_changed())
+        self.loader_combo.currentIndexChanged.connect(lambda *_: self._on_filter_changed())
+        tb_layout.addWidget(self.loader_combo)
+
+        tb_layout.addSpacing(20)
+
+        # 搜索框
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("搜索中文或英文关键词，例如 优化、背包、地图、OptiFine、shader")
+        self.search_input.setFixedHeight(30)
+        self.search_input.setStyleSheet(f"""
+            QLineEdit {{
+                border: 1px solid {BORDER_COLOR};
+                border-radius: 8px;
+                padding: 0 12px;
+                font-size: 12px;
+                color: {TEXT_PRIMARY};
+                background: {card_surface_bg()};
+            }}
+            QLineEdit:hover {{ border: 1px solid {PRIMARY_HOVER}; }}
+            QLineEdit:focus {{
+                border: 1px solid {PRIMARY_COLOR};
+                background: {card_surface_bg()};
+            }}
+        """)
+        self.search_input.returnPressed.connect(self._do_search)
+        tb_layout.addWidget(self.search_input, 1)
+
+        # 搜索按钮
+        self.search_btn = QPushButton("搜索")
+        search_btn = self.search_btn
+        search_btn.setFixedSize(68, 30)
+        search_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        search_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR});
+                color: white;
+                border: none;
+                border-radius: 8px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
+            QPushButton:pressed {{ background: {PRIMARY_DARK}; }}
+        """)
+        search_btn.clicked.connect(self._do_search)
+        tb_layout.addWidget(search_btn)
+
+        # 本地文件安装：把本地 jar/zip 直接装入当前版本对应资源目录（仅资源页显示）
+        self.local_install_btn = QPushButton("本地安装")
+        self.local_install_btn.setFixedSize(88, 30)
+        self.local_install_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.local_install_btn.setStyleSheet(f"""
+            QPushButton {{ background: {card_surface_bg()}; color: {PRIMARY_COLOR};
+                border: 1px solid {BORDER_COLOR}; border-radius: 8px;
+                padding: 0 12px; font-size: 12px; }}
+            QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; }}
+        """)
+        self.local_install_btn.clicked.connect(self._install_local_file)
+        tb_layout.addWidget(self.local_install_btn)
+
+        container.addWidget(toolbar)
+
+        # 结果滚动区
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setStyleSheet(f"""
+            QScrollArea {{ border: none; background: {container_bg()}; }}
+            QScrollArea > QWidget > QWidget {{ background: transparent; }}
+            QScrollBar:vertical {{
+                width: 10px;
+                background: transparent;
+                margin: 4px 2px 4px 0;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {SCROLL_HANDLE};
+                border-radius: 5px;
+                min-height: 30px;
+            }}
+            QScrollBar::handle:vertical:hover {{ background: {PRIMARY_COLOR}; }}
+            QScrollBar:horizontal {{
+                height: 10px;
+                background: transparent;
+                margin: 0 4px 2px 0;
+            }}
+            QScrollBar::handle:horizontal {{
+                background: {SCROLL_HANDLE};
+                border-radius: 5px;
+                min-width: 30px;
+            }}
+            QScrollBar::handle:horizontal:hover {{ background: {PRIMARY_COLOR}; }}
+            QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
+            QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
+        """)
+
+        # 动画宿主层：承载页面淡入与轻微上移过渡
+        self._fx_host = QWidget()
+        self._fx_host.setStyleSheet(f"background: {container_bg()};")
+        fx_layout = QVBoxLayout(self._fx_host)
+        fx_layout.setContentsMargins(0, 0, 0, 0)
+        fx_layout.setSpacing(0)
+
+        self.results_container = QWidget()
+        self.results_container.setStyleSheet(f"background: {container_bg()};")
+        self.results_layout = QVBoxLayout(self.results_container)
+        self.results_layout.setContentsMargins(16, 16, 16, 16)
+        self.results_layout.setSpacing(12)
+        fx_layout.addWidget(self.results_container)
+
+        # 初始提示（空状态：图标 + 主文案 + 副文案，避免大面积空白）
+        self.empty_label = QLabel("输入关键词搜索资源\n\n支持中文词与英文词，数据来源：Modrinth")
+        self.empty_label.setAlignment(Qt.AlignCenter)
+        self.empty_label.setWordWrap(True)
+        self.empty_label.setStyleSheet(
+            f"color: {TEXT_SECONDARY}; font-size: 14px; padding: 60px 40px;"
+        )
+        self.results_layout.addWidget(self.empty_label)
+        self.results_layout.addStretch()
+
+        self.scroll_area.setWidget(self._fx_host)
+        # 滚到底部继续追加 MC 版本卡片（分页渲染）
+        try:
+            self.scroll_area.verticalScrollBar().valueChanged.connect(self._on_results_scroll)
+        except Exception:
+            pass
+        container.addWidget(self.scroll_area, 1)
+
+        return container
+
+    def _create_status_bar(self):
+        bar = QFrame()
+        self._status_bar = bar
+        bar.setFixedHeight(36)
+        bar.setStyleSheet(f"background: {soft_surface_bg()}; border-top: 1px solid {BORDER_COLOR};")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(16, 4, 16, 4)
+        layout.setSpacing(12)
+
+        # 目录显示
+        self.dir_label = QLabel(f"目录：{self.minecraft_dir}")
+        self.dir_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px;")
+        self.dir_label.setMaximumWidth(340)
+        layout.addWidget(self.dir_label)
+
+        layout.addStretch()
+
+        # 下载进度
+        self.download_status_label = QLabel("就绪")
+        self.download_status_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px;")
+        layout.addWidget(self.download_status_label)
+
+        self.download_progress_bar = QProgressBar()
+        self.download_progress_bar.setFixedSize(150, 16)
+        self.download_progress_bar.setStyleSheet(f"""
+            QProgressBar {{
+                border: none;
+                background: rgba(0,0,0,0.08);
+                border-radius: 8px;
+                text-align: center;
+                font-size: 9px;
+                min-height: 16px;
+            }}
+            QProgressBar::chunk {{
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {PRIMARY_COLOR}, stop:1 {PRIMARY_HOVER});
+                border-radius: 8px;
+            }}
+        """)
+        self.download_progress_bar.setValue(0)
+        self.download_progress_bar.setFormat("")
+        layout.addWidget(self.download_progress_bar)
+
+        # 打开官方启动器按钮
+        official_btn = QPushButton("打开官方启动器")
+        official_btn.setFixedHeight(26)
+        official_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        official_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR});
+                color: white;
+                border: none;
+                border-radius: 8px;
+                padding: 0 12px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
+        """)
+        official_btn.clicked.connect(self._open_official_launcher)
+        layout.addWidget(official_btn)
+
+        grip = QSizeGrip(bar)
+        grip.setFixedSize(16, 16)
+        grip.setStyleSheet("QSizeGrip { background: transparent; }")
+        layout.addWidget(grip)
+
+        return bar
+
+    def _center_window(self):
+        screen = QApplication.primaryScreen().geometry()
+        x = (screen.width() - self.width()) // 2
+        y = (screen.height() - self.height()) // 2
+        self.move(x, y)
+
+    def showEvent(self, event):
+        """首屏自动载入当前页内容：打开就能看到版本列表，而不是空白提示"""
+        super().showEvent(event)
+        if not getattr(self, "_first_shown", False):
+            self._first_shown = True
+            QTimer.singleShot(120, self._on_first_show)
+
+    def _on_first_show(self):
+        if getattr(self, "_closing", False):
+            return
+        try:
+            if self.current_page == "游戏版本":
+                self._show_mc_versions()
+            elif self.current_page != "设置":
+                self._do_search()
+        except Exception:
+            pass
+        # 启动后静默检查一次更新；未配置仓库则直接跳过
+        if str(CONFIG.get("update_repo", "")).strip():
+            QTimer.singleShot(1200, lambda: self._check_updates(auto=True))
+
+    def closeEvent(self, event):
+        """关闭时安全终止后台线程，避免退出崩溃"""
+        self._closing = True
+        # 停止过渡动画
+        if getattr(self, "_fx_anim", None) is not None:
+            try:
+                self._fx_anim.stop()
+            except Exception:
+                pass
+            self._fx_anim = None
+        if getattr(self, "_fx_timer", None) is not None:
+            try:
+                self._fx_timer.stop()
+            except Exception:
+                pass
+            self._fx_timer = None
+        for host in (getattr(self, "_fx_host", None), getattr(self, "results_container", None)):
+            try:
+                if host is not None:
+                    host.setGraphicsEffect(None)
+            except Exception:
+                pass
+        # 先等待预加载守护线程收尾，避免关闭 Session 时仍有后台请求在使用连接池
+        for t in getattr(self, "_preload_child_threads", []):
+            try:
+                t.join(1.0)
+            except Exception:
+                pass
+        if getattr(self, "_preload_thread", None) is not None:
+            try:
+                self._preload_thread.join(1.2)
+            except Exception:
+                pass
+        threads = []
+        for name in ["search_thread", "detail_thread", "download_thread",
+                     "resolve_thread", "mc_version_thread", "mc_dl_thread",
+                     "launch_thread", "java_setup_thread", "ms_login_thread",
+                     "update_check_thread", "update_download_thread"]:
+            t = getattr(self, name, None)
+            if t is not None and t.isRunning():
+                threads.append(t)
+        threads += [t for t in getattr(self, "icon_threads", []) if t.isRunning()]
+        threads += [t for t in getattr(self, "_detail_icon_threads", []) if t.isRunning()]
+        threads += [t for t in getattr(self, "_dep_threads", []) if t.isRunning()]
+        for inf in getattr(self, "_page_inflight", {}).values():
+            t = inf.get("thread") if isinstance(inf, dict) else None
+            if t is not None and t.isRunning():
+                threads.append(t)
+        # 已"退休"但底层还在跑的线程（切页/搜索被新请求顶掉的那些）也必须收尾
+        threads += [t for t in getattr(self, "_retired_threads", []) if t.isRunning()]
+        uniq = []
+        for t in threads:
+            if t not in uniq:
+                uniq.append(t)
+        threads = uniq
+        for t in threads:
+            try:
+                t.requestInterruption()
+            except Exception:
+                pass
+        # 短暂等待线程收尾；网络请求阻塞时不调用 terminate()，避免强制杀线程造成原生崩溃。
+        for t in threads:
+            try:
+                t.wait(1500)
+            except Exception:
+                pass
+        # 断开线程信号，避免关闭后仍有排队回调在退出阶段被清理
+        for t in threads:
+            try:
+                t.disconnect()
+            except Exception:
+                pass
+        # 线程结束信号可能仍排在事件队列里；关闭前 flush，避免退出阶段清理未投递的信号。
+        try:
+            QApplication.processEvents()
+        except Exception:
+            pass
+        try:
+            # 保留引用到进程退出，避免 Python GC 在线程收尾前销毁 QThread 对象
+            self._retired_threads.extend(threads)
+        except Exception:
+            pass
+        # 显式释放保活连接池，避免解释器退出时从后台线程关闭 socket 造成原生崩溃
+        if not getattr(self, "_keep_http_session", False):
+            try:
+                HTTP_SESSION.close()
+            except Exception:
+                pass
+        event.accept()
+
+    def _load_versions(self):
+        """从 .minecraft/versions 读取版本列表"""
+        self.version_combo.clear()
+        self.version_combo.addItem("全局（所有版本共享）", "")
+
+        versions_path = Path(self.minecraft_dir) / "versions"
+        if versions_path.exists():
+            for vdir in sorted(versions_path.iterdir()):
+                if vdir.is_dir():
+                    # 检查是否有 json 文件
+                    json_file = vdir / f"{vdir.name}.json"
+                    if json_file.exists():
+                        self.version_combo.addItem(vdir.name, vdir.name)
+
+    def _start_preload(self):
+        """启动即后台预加载：MC 版本清单 + 四个分类的首页热门。
+        目的：用户切页、点开游戏版本页时直接用缓存渲染，不再临时等网络。"""
+        if getattr(self, "_preload_started", False):
+            return
+        self._preload_started = True
+        if not CONFIG.get("preload_on_start", True):
+            return
+        import threading
+
+        def worker():
+            # 0) 先并发测速镜像 / 官方源，后续清单与下载按实测择优（失败自动兜底）
+            try:
+                probe_sources()
+            except Exception:
+                pass
+
+            # 1) MC 版本清单（游戏版本页与 MC版本筛选下拉共用这一次请求）
+            if not PRELOAD["ready"].get("mc_versions"):
+                try:
+                    versions = fetch_mc_versions()
+                    if versions:
+                        PRELOAD["mc_versions"] = versions
+                        PRELOAD["ready"]["mc_versions"] = True
+                        self._ui_call(lambda v=versions: self._on_preload_versions(v))
+                except Exception:
+                    pass
+
+            # 2) 各分类首页热门（并发拉取；已缓存过的分类跳过，避免切主题重建窗口时重复请求）
+            def one(page, rtype):
+                if PRELOAD["ready"].get("hot:" + page):
+                    return
+                try:
+                    hits = fetch_search_hits("", rtype)
+                    if hits:
+                        PRELOAD["hits"][page] = hits
+                        PRELOAD["ready"]["hot:" + page] = True
+                        self._ui_call(lambda p=page, h=hits: self._on_preload_hits(p, h))
+                except Exception:
+                    pass
+
+            child_threads = []
+            for page, rtype in (("MOD", "mod"), ("光影", "shader"),
+                                ("材质包", "resourcepack"), ("整合包", "modpack")):
+                t = threading.Thread(target=one, args=(page, rtype), daemon=True)
+                t.start()
+                child_threads.append(t)
+            self._preload_child_threads = child_threads
+            for t in child_threads:
+                t.join(timeout=30)
+
+        self._preload_thread = threading.Thread(target=worker, daemon=True)
+        self._preload_thread.start()
+
+    def _ui_call(self, fn):
+        """后台线程安全地把回调切回 GUI 线程（窗口关闭/销毁后静默忽略）"""
+        if getattr(self, "_closing", False):
+            return
+        try:
+            QTimer.singleShot(0, fn)
+        except Exception:
+            pass
+
+    def _on_preload_versions(self, versions):
+        try:
+            self._fill_mc_version_filter([v["id"] for v in versions if v.get("type") == "release"][:60])
+            # 若用户正停在游戏版本页的加载态，直接用预加载结果渲染
+            if self.current_page == "游戏版本" and self._mc_loading:
+                self._mc_loading = False
+                self._show_mc_version_list(versions)
+                try:
+                    self.download_status_label.setText("版本列表已就绪（预加载）")
+                except Exception:
+                    pass
+        except RuntimeError:
+            pass
+
+    def _on_preload_hits(self, page, hits):
+        try:
+            if self.current_page != page or not self._search_loading:
+                return
+            if self._search_key != (page, "", "", ""):
+                return
+            self._search_loading = False
+            self._show_results(hits)
+            try:
+                self.download_status_label.setText("热门资源已就绪（预加载）")
+            except Exception:
+                pass
+        except RuntimeError:
+            pass
+
+    def _refresh_mc_version_filter(self):
+        """MC 版本筛选用预加载结果填充；未就绪时保留内置兜底（不再单独发请求）"""
+        cached = PRELOAD.get("mc_versions") or []
+        if cached:
+            ids = [v["id"] for v in cached if v.get("type") == "release"][:60]
+            if ids:
+                self._fill_mc_version_filter(ids)
+
+    def _fill_mc_version_filter(self, versions):
+        """主线程填充 MC 版本下拉框（保留原选择，兜底保证非空）"""
+        current = self.mc_version_combo.currentData()
+        self.mc_version_combo.blockSignals(True)
+        self.mc_version_combo.clear()
+        self.mc_version_combo.addItem("全部", "")
+        for v in versions:
+            self.mc_version_combo.addItem(v, v)
+        if current and self.mc_version_combo.findData(current) >= 0:
+            self.mc_version_combo.setCurrentIndex(self.mc_version_combo.findData(current))
+        self.mc_version_combo.blockSignals(False)
+        # 提示数据来源
+        self.mc_version_combo.setToolTip(f"MC 版本筛选（含最新 {versions[0] if versions else ''}）")
+
+    def _sync_toolbar(self, page):
+        """按页面显隐工具栏控件：游戏版本页不需要资源筛选与搜索，设置页隐藏整行工具栏。"""
+        try:
+            if not hasattr(self, "toolbar"):
+                return
+            if page in ("设置", "存档", "账号", "启动", "截图", "版本管理"):
+                self.toolbar.hide()
+                return
+            self.toolbar.show()
+            in_mc = page == "游戏版本"
+            self._version_label.setVisible(True)
+            self.version_combo.setVisible(True)
+            self._mcver_label.setVisible(not in_mc)
+            self.mc_version_combo.setVisible(not in_mc)
+            self._loader_label.setVisible(not in_mc)
+            self.loader_combo.setVisible(not in_mc)
+            self.search_input.setVisible(not in_mc)
+            self.search_btn.setVisible(not in_mc)
+            self.local_install_btn.setVisible(not in_mc)
+        except Exception:
+            pass
+
+    def _switch_page(self, page):
+        self.current_page = page
+        self._sync_toolbar(page)
+        for key, btn in self.nav_buttons.items():
+            btn.setChecked(key == page)
+        # 切页即作废还没回来的详情页渲染，避免它晚到后覆盖新页面
+        self._detail_seq = getattr(self, "_detail_seq", 0) + 1
+
+        # 设置页处理
+        if page == "设置":
+            self._show_settings()
+            return
+
+        # 存档管理页
+        if page == "存档":
+            self._show_saves()
+            return
+
+        # 截图管理页
+        if page == "截图":
+            self._show_screenshots()
+            return
+
+        # 版本管理页（版本隔离瘦身）
+        if page == "版本管理":
+            self._show_version_manager()
+            return
+
+        # 启动器主页
+        if page == "启动":
+            self._show_launcher()
+            return
+
+        # 账号页
+        if page == "账号":
+            self._show_accounts()
+            return
+
+        # 游戏版本页
+        if page == "游戏版本":
+            self._show_mc_versions()
+            return
+
+        # 其他资源页
+        self._do_search()
+
+    def _stop_thread(self, name, wait_ms=0):
+        """安全停掉并"退休"指定线程（默认不阻塞等待）：
+        直接覆盖同名字段会让旧 QThread 被 Python GC 销毁，而底层线程仍在跑 → Qt 原生崩溃。
+        这里先请求中断，把引用留给 _retired_threads，避免 GC；默认不 wait，防止切页被拖慢。"""
+        t = getattr(self, name, None)
+        if t is None:
+            return
+        try:
+            if t.isRunning():
+                t.requestInterruption()
+                if wait_ms:
+                    if not t.wait(wait_ms):
+                        t.terminate()
+                        t.wait(200)
+        except Exception:
+            pass
+        try:
+            self._retired_threads.append(t)
+            # 限制保留数量，线程已结束的可以安全释放
+            if len(self._retired_threads) > 40:
+                self._retired_threads = [x for x in self._retired_threads if x.isRunning()]
+        except Exception:
+            pass
+        try:
+            setattr(self, name, None)
+        except Exception:
+            pass
+
+    def _show_mc_versions(self):
+        """显示MC版本下载列表：优先用启动预加载的缓存，命中即秒开"""
+        cached = PRELOAD.get("mc_versions") or []
+        if cached:
+            self._mc_loading = False
+            self._show_mc_version_list(cached)
+            try:
+                self.download_status_label.setText("版本列表来自预加载缓存")
+            except Exception:
+                pass
+            return
+
+        self._clear_results()
+        self._show_loading("正在获取 Minecraft 版本列表...")
+        self._fade_in()
+        self._mc_loading = True
+
+        self._stop_thread("mc_version_thread")
+        self._mc_seq = getattr(self, "_mc_seq", 0) + 1
+        seq = self._mc_seq
+        self.mc_version_thread = MCVersionListThread()
+        self.mc_version_thread.list_loaded.connect(lambda v, s=seq: self._show_mc_version_list(v, s))
+        self.mc_version_thread.error.connect(lambda e, s=seq: self._on_mc_list_error(e, s))
+        self.mc_version_thread.start()
+
+    def _on_mc_list_error(self, msg, seq=None):
+        if getattr(self, "_closing", False):
+            return
+        if seq is not None and seq != getattr(self, "_mc_seq", 0):
+            return
+        self._mc_loading = False
+        self._show_error(f"获取版本列表失败: {msg}")
+
+    def _show_mc_version_list(self, versions, seq=None):
+        if seq is not None and seq != getattr(self, "_mc_seq", 0):
+            return
+        self._mc_loading = False
+        if versions:
+            PRELOAD["mc_versions"] = versions
+            PRELOAD["ready"]["mc_versions"] = True
+        # 用户已经切走了：结果只进预加载缓存，不渲染到别的页面
+        if self.current_page != "游戏版本":
+            return
+        self._clear_results()
+        self._fade_in()
+
+        # 顶部筛选行
+        filter_row = QHBoxLayout()
+        filter_row.setContentsMargins(0, 0, 0, 8)
+        title = QLabel(f"共 {len(versions)} 个版本")
+        title.setStyleSheet(f"font-size: 13px; color: {TEXT_SECONDARY};")
+        filter_row.addWidget(title)
+        filter_row.addStretch()
+
+        self.mc_filter_combo = QComboBox()
+        self.mc_filter_combo.setFixedHeight(28)
+        self.mc_filter_combo.addItem("全部版本", "all")
+        self.mc_filter_combo.addItem("正式版", "release")
+        self.mc_filter_combo.addItem("快照版", "snapshot")
+        self.mc_filter_combo.setStyleSheet(f"""
+            QComboBox {{
+                border: 1px solid {BORDER_COLOR}; border-radius: 4px; padding: 2px 8px;
+                background: {card_surface_bg()}; color: {TEXT_PRIMARY}; font-size: 12px;
+            }}
+            QComboBox QAbstractItemView {{
+                background: {overlay_surface_bg()}; color: {TEXT_PRIMARY};
+                selection-background-color: {PRIMARY_COLOR}; selection-color: white;
+            }}
+        """)
+        self.mc_filter_combo.currentIndexChanged.connect(lambda: self._filter_mc_versions(versions))
+        filter_row.addWidget(QLabel("筛选："))
+        filter_row.addWidget(self.mc_filter_combo)
+
+        filter_widget = QWidget()
+        filter_widget.setLayout(filter_row)
+        self.results_layout.addWidget(filter_widget)
+
+        tip = QLabel("下载将自动包含：客户端 + 全部依赖库(libraries) + 资源文件(assets)。"
+                     "完成后无需官方启动器，可直接用 PCL2 / HMCL 等第三方启动器开始游戏。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet(
+            f"color: {TEXT_SECONDARY}; font-size: 11px; background: {NAV_SELECTED};"
+            f"border-radius: 4px; padding: 7px 10px;")
+        self.results_layout.addWidget(tip)
+
+        self._all_mc_versions = versions
+        self._render_mc_version_cards(versions)
+
+    def _filter_mc_versions(self, all_versions):
+        ftype = self.mc_filter_combo.currentData()
+        if ftype == "all":
+            filtered = all_versions
+        else:
+            filtered = [v for v in all_versions if v["type"] == ftype]
+        # 保留前两项（筛选行、提示条），清掉其余卡片
+        while self.results_layout.count() > 2:
+            item = self.results_layout.takeAt(2)
+            if item.widget():
+                item.widget().deleteLater()
+        self._render_mc_version_cards(filtered)
+        try:
+            self.scroll_area.verticalScrollBar().setValue(0)
+        except Exception:
+            pass
+
+    MC_CARD_PAGE = 30
+
+    def _render_mc_version_cards(self, versions, reset=True):
+        """分页渲染：首屏只建 30 张卡片，滚到底部继续追加，
+        避免一次性创建上千个 dropdown/button 造成几秒卡顿"""
+        self._mc_render_list = list(versions)
+        self._mc_shown = 0
+        self._append_mc_cards()
+
+    def _append_mc_cards(self):
+        items = getattr(self, "_mc_render_list", [])
+        start = getattr(self, "_mc_shown", 0)
+        end = min(start + self.MC_CARD_PAGE, len(items))
+        if start >= end:
+            return
+        stretch = None
+        n = self.results_layout.count()
+        if n:
+            it = self.results_layout.itemAt(n - 1)
+            if it is not None and it.widget() is None and it.spacerItem() is not None:
+                stretch = self.results_layout.takeAt(n - 1)
+        for v in items[start:end]:
+            self.results_layout.addWidget(self._make_mc_version_card(v))
+        if stretch is not None:
+            self.results_layout.addItem(stretch)
+        else:
+            self.results_layout.addStretch()
+        self._mc_shown = end
+
+    def _on_results_scroll(self, value):
+        """滚到接近底部时继续加载 MC 版本卡片"""
+        try:
+            if self.current_page != "游戏版本":
+                return
+            bar = self.scroll_area.verticalScrollBar()
+            if value < bar.maximum() - 80:
+                return
+            if getattr(self, "_mc_shown", 0) < len(getattr(self, "_mc_render_list", [])):
+                self._append_mc_cards()
+        except Exception:
+            pass
+
+    def _make_mc_version_card(self, v):
+        card = QFrame()
+        card.setObjectName("resourceCard")
+        card.setStyleSheet(f"""
+            QFrame#resourceCard {{
+                background: {card_surface_bg()}; border-radius: 14px; border: 1px solid {BORDER_COLOR};
+            }}
+            QFrame#resourceCard:hover {{ border: 1px solid {PRIMARY_HOVER}; background: {NAV_SELECTED}; }}
+        """)
+        # 卡片不叠加额外图形特效，避免与页面过渡效果嵌套造成渲染问题
+        card.setFixedHeight(72)
+
+        layout = QHBoxLayout(card)
+        layout.setContentsMargins(14, 8, 14, 8)
+        layout.setSpacing(10)
+
+        # 版本类型标签
+        vtype = v["type"]
+        type_color = "#2E7D32" if vtype == "release" else "#E65100"
+        type_label = QLabel({"release": "正式版", "snapshot": "快照版"}.get(vtype, vtype))
+        type_label.setFixedWidth(50)
+        type_label.setAlignment(Qt.AlignCenter)
+        type_label.setStyleSheet(f"""
+            background: {type_color}28; color: {type_color}; border-radius: 4px;
+            padding: 2px 6px; font-size: 10px; font-weight: bold;
+        """)
+        layout.addWidget(type_label)
+
+        # 版本号
+        name_label = QLabel(v["id"])
+        name_label.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 14px; font-weight: bold;")
+        layout.addWidget(name_label)
+
+        layout.addStretch()
+
+        # 加载器选择
+        loader_combo = QComboBox()
+        loader_combo.setFixedHeight(28)
+        loader_combo.setFixedWidth(100)
+        loader_combo.addItem("原版", "vanilla")
+        loader_combo.addItem("Fabric 轻量", "fabric")
+        loader_combo.addItem("Forge 传统", "forge")
+        loader_combo.addItem("NeoForge 新版", "neoforge")
+        loader_combo.addItem("Quilt 轻量", "quilt")
+        # 默认选中设置里配置的加载器
+        try:
+            _dl_idx = loader_combo.findData(CONFIG.get("default_loader", "vanilla"))
+            if _dl_idx >= 0:
+                loader_combo.setCurrentIndex(_dl_idx)
+        except Exception:
+            pass
+        loader_combo.setStyleSheet(f"""
+            QComboBox {{
+                border: 1px solid {BORDER_COLOR}; border-radius: 8px; padding: 2px 6px;
+                background: {card_surface_bg()}; color: {TEXT_PRIMARY}; font-size: 11px;
+            }}
+            QComboBox QAbstractItemView {{
+                background: {overlay_surface_bg()}; color: {TEXT_PRIMARY};
+                selection-background-color: {PRIMARY_COLOR}; selection-color: white;
+            }}
+        """)
+        layout.addWidget(loader_combo)
+
+        # 发布日期
+        date_str = v.get("releaseTime", "")[:10]
+        date_label = QLabel(date_str)
+        date_label.setFixedWidth(92)
+        date_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        date_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px;")
+        layout.addWidget(date_label)
+
+        # 启动按钮（仅本地已安装实例可用）
+        launch_btn = QPushButton("启动")
+        launch_btn.setFixedSize(60, 30)
+        launch_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        launch_btn.setEnabled(self._instance_installed(v["id"]))
+        launch_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #12B97A, stop:1 #00A467);
+                color: white; border: none; border-radius: 8px;
+                font-size: 12px; font-weight: 600;
+            }}
+            QPushButton:hover {{ background: #12B97A; }}
+            QPushButton:disabled {{ background: {DISABLED_BTN}; color: {TEXT_SECONDARY}; }}
+        """)
+        launch_btn.clicked.connect(lambda _, vid=v["id"]: self._on_launch_version(vid))
+        layout.addWidget(launch_btn)
+
+        # 下载按钮
+        btn = QPushButton("下载")
+        btn.setFixedSize(68, 30)
+        btn.setCursor(QCursor(Qt.PointingHandCursor))
+        btn.setStyleSheet(f"""
+            QPushButton {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR}); color: white; border: none;
+                border-radius: 8px; font-size: 12px; font-weight: 600;
+            }}
+            QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
+            QPushButton:pressed {{ background: {PRIMARY_DARK}; }}
+            QPushButton:disabled {{ background: {DISABLED_BTN}; color: {TEXT_SECONDARY}; }}
+        """)
+        btn.clicked.connect(lambda checked, info=v, b=btn, lc=loader_combo: self._on_mc_version_download(info, b, lc))
+        layout.addWidget(btn)
+
+        return card
+
+    def _on_mc_version_download(self, version_info, btn, loader_combo):
+        loader = loader_combo.currentData() or "vanilla"
+        btn.setText("下载中...")
+        btn.setEnabled(False)
+        loader_combo.setEnabled(False)
+        self.download_status_label.setText(f"下载 MC {version_info['id']} ({loader})...")
+        self.download_progress_bar.setValue(0)
+
+        self._stop_thread("mc_dl_thread")
+        self.mc_dl_thread = MCVersionDownloadThread(version_info, self.minecraft_dir, loader_type=loader)
+        self.mc_dl_thread.progress.connect(lambda p, t: (
+            self.download_progress_bar.setValue(p),
+            self.download_status_label.setText(t)
+        ))
+        self.mc_dl_thread.finished.connect(lambda ok, msg: (
+            self._after_mc_download(ok, msg, btn, loader_combo),
+            self._load_versions()
+        ))
+        self.mc_dl_thread.start()
+
+    def _after_mc_download(self, ok, msg, btn, loader_combo=None):
+        # 下载期间用户可能已切换页面，对应按钮/下拉框已被销毁，必须安全访问
+        try:
+            if btn is not None:
+                btn.setText("下载")
+                btn.setEnabled(True)
+        except Exception:
+            pass
+        try:
+            if loader_combo is not None:
+                loader_combo.setEnabled(True)
+        except Exception:
+            pass
+        try:
+            if ok:
+                self.download_progress_bar.setValue(100)
+                self.download_status_label.setText("✓ " + msg.split("\n")[0])
+            else:
+                self.download_status_label.setText("✗ " + msg)
+        except Exception:
+            pass
+        try:
+            if ok:
+                QMessageBox.information(self, "下载完成", msg)
+            else:
+                QMessageBox.warning(self, "下载失败", msg)
+        except Exception:
+            pass
+        # 下载完成后刷新版本卡片，让「启动」按钮对刚装好的实例生效
+        try:
+            if ok and self._all_mc_versions:
+                self._show_mc_version_list(self._all_mc_versions)
+        except Exception:
+            pass
+
+    # ---------- 账号与启动 ----------
+    def _instance_installed(self, vid):
+        vdir = Path(self.minecraft_dir) / "versions" / vid
+        return (vdir / f"{vid}.json").exists() and (vdir / f"{vid}.jar").exists()
+
+    def _on_launch_version(self, vid):
+        acc = current_account()
+        if not acc:
+            QMessageBox.information(self, "未登录", "请先在「账号」页添加离线账号或完成微软正版登录")
+            self._switch_page("账号")
+            return
+        if not self._instance_installed(vid):
+            QMessageBox.warning(self, "无法启动", f"实例 {vid} 不完整（缺少 json 或 jar），请先重新下载")
+            return
+        # 检测不到 Java 时，后台自动下载内置运行环境，完成后再重试启动
+        if not find_java_executable():
+            self._start_java_setup(vid)
+            return
+        self._stop_thread("launch_thread")
+        try:
+            self.download_status_label.setText(f"正在启动 {vid} ...")
+        except Exception:
+            pass
+        self.launch_thread = LaunchThread(self.minecraft_dir, vid, acc)
+
+        def _ok(msg):
+            try:
+                self.download_status_label.setText("✓ " + msg)
+            except Exception:
+                pass
+            try:
+                if hasattr(self, "launch_status_label"):
+                    self.launch_status_label.setText("✓ " + msg)
+            except Exception:
+                pass
+            # 启动成功不再弹信息窗，仅在状态栏/主页提示；按设置决定是否关闭启动器
+            if CONFIG.get("close_on_launch"):
+                QTimer.singleShot(600, self.close)
+
+        def _fail(msg):
+            try:
+                self.download_status_label.setText("✗ " + msg)
+            except Exception:
+                pass
+            QMessageBox.warning(self, "启动失败", msg)
+
+        self.launch_thread.started_ok.connect(_ok)
+        self.launch_thread.failed.connect(_fail)
+        self.launch_thread.start()
+
+    def _start_java_setup(self, vid):
+        """后台下载/解压内置 Java 运行环境；完成后重试启动。"""
+        self._stop_thread("java_setup_thread")
+        self._pending_launch_vid = vid
+        try:
+            self.download_progress_bar.setValue(0)
+            self.download_status_label.setText("未检测到 Java，正在自动下载运行环境…")
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "launch_status_label"):
+                self.launch_status_label.setText("未检测到 Java，正在自动下载运行环境…")
+        except Exception:
+            pass
+
+        self.java_setup_thread = JavaSetupThread(self)
+
+        def _prog(text, pct):
+            try:
+                self.download_status_label.setText(text)
+                self.download_progress_bar.setValue(pct)
+            except Exception:
+                pass
+            try:
+                if hasattr(self, "launch_status_label"):
+                    self.launch_status_label.setText(text)
+            except Exception:
+                pass
+
+        def _done(_java):
+            try:
+                self.download_progress_bar.setValue(100)
+                self.download_status_label.setText("✓ Java 运行环境已就绪，正在启动…")
+            except Exception:
+                pass
+            # 环境就绪后回到正常启动流程
+            self._on_launch_version(self._pending_launch_vid)
+
+        def _fail(msg):
+            try:
+                self.download_status_label.setText("✗ " + msg)
+            except Exception:
+                pass
+            QMessageBox.warning(self, "Java 环境", f"{msg}\n你也可以手动安装 Java 21+ 后重试。")
+
+        self.java_setup_thread.progress.connect(_prog)
+        self.java_setup_thread.done.connect(_done)
+        self.java_setup_thread.failed.connect(_fail)
+        self.java_setup_thread.start()
+
+    # ============ 自动更新（GitHub Releases） ============
+    def _set_update_status(self, text):
+        try:
+            if getattr(self, "_update_status_label", None) is not None:
+                self._update_status_label.setText(text)
+        except Exception:
+            pass
+        try:
+            self.download_status_label.setText(text)
+        except Exception:
+            pass
+
+    def _check_updates(self, auto=False):
+        """查询 GitHub 最新 Release；auto=True 为启动后静默检查，失败不弹窗。"""
+        repo = str(CONFIG.get("update_repo", "") or "").strip()
+        self._stop_thread("update_check_thread")
+        if not repo:
+            self._set_update_status("未配置更新仓库")
+            if not auto:
+                QMessageBox.information(self, "检查更新", "请先在下方填写 GitHub 仓库（owner/name）。")
+            return
+        self._set_update_status("正在检查更新…")
+        self.update_check_thread = UpdateCheckThread(repo, APP_VERSION, self)
+
+        def _available(info):
+            self._update_info = info
+            self._set_update_status(f"发现新版本 v{info['version']}")
+            self._prompt_update(info)
+
+        def _latest():
+            self._set_update_status("✓ 当前已是最新版本")
+
+        def _fail(msg):
+            self._set_update_status("✗ " + msg)
+            if not auto:
+                QMessageBox.warning(self, "检查更新", msg)
+
+        self.update_check_thread.available.connect(_available)
+        self.update_check_thread.up_to_date.connect(_latest)
+        self.update_check_thread.failed.connect(_fail)
+        self.update_check_thread.start()
+
+    def _prompt_update(self, info):
+        notes = (info.get("notes") or "").strip()
+        body = notes[:400] if notes else "点击“立即更新”下载并替换当前程序，完成后自动重启。"
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Information)
+        box.setWindowTitle("更新可用")
+        box.setText(f"发现新版本 v{info['version']}\n\n{body}")
+        btn_update = box.addButton("立即更新", QMessageBox.AcceptRole)
+        box.addButton("稍后再说", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() == btn_update:
+            self._start_update_download()
+
+    def _start_update_download(self):
+        info = self._update_info
+        if not info or not info.get("url"):
+            QMessageBox.warning(self, "更新", "未在 Release 中找到当前平台可下载的安装包。")
+            return
+        self._stop_thread("update_download_thread")
+        self._set_update_status("正在下载新版本…")
+        self.update_download_thread = UpdateDownloadThread(
+            info["url"], self, expected_sha256=info.get("sha256", ""))
+
+        def _prog(text, pct):
+            self._set_update_status(text)
+            try:
+                self.download_progress_bar.setValue(pct)
+            except Exception:
+                pass
+
+        def _done(path):
+            self._apply_update(path)
+
+        def _fail(msg):
+            self._set_update_status("✗ " + msg)
+            QMessageBox.warning(self, "更新", msg)
+
+        self.update_download_thread.progress.connect(_prog)
+        self.update_download_thread.done.connect(_done)
+        self.update_download_thread.failed.connect(_fail)
+        self.update_download_thread.start()
+
+    def _apply_update(self, new_exe):
+        """等本进程退出后，用新版 exe 原地覆盖当前 exe，然后重启。
+
+        Windows 上正在运行的 exe 被系统独占锁住，无法直接改写自己，
+        所以必须借助一个独立进程（cmd + 批处理）在本进程退出后完成替换。
+        替换成功后：新版覆盖旧版（同名同路径），临时文件和批处理自行清理。
+        """
+        if not getattr(sys, "frozen", False):
+            QMessageBox.information(self, "更新", "源码模式下不自动替换，请重新打包后分发。")
+            return
+        if not IS_WIN:
+            QMessageBox.information(
+                self, "更新",
+                "当前平台暂不支持自动覆盖替换，新版本已下载到更新目录，请手动替换后重启。")
+            return
+        current = Path(sys.executable).resolve()
+        new = Path(new_exe).resolve()
+        if not new.exists():
+            QMessageBox.warning(self, "更新", "新版文件不存在，请重新下载。")
+            return
+        pid = os.getpid()
+        UPDATE_DIR.mkdir(parents=True, exist_ok=True)
+        bat = UPDATE_DIR / "apply_update.bat"
+        log = UPDATE_DIR / "apply_update.log"
+
+        # 批处理用 GBK 编码 + chcp 936：中文用户名/路径下最稳，
+        # 避免 UTF-8 在无窗口 cmd 里被当成乱码导致路径失效。
+        # 用 %ERRORLEVEL% 与 findstr 精确匹配 PID（tasklist 输出的 PID 是独立一列）。
+        content = (
+            "@echo off\r\n"
+            "chcp 936 >nul\r\n"
+            f"set \"NEW={new}\"\r\n"
+            f"set \"CUR={current}\"\r\n"
+            f"set \"LOG={log}\"\r\n"
+            f"set \"PID={pid}\"\r\n"
+            "echo [%date% %time%] 等待进程退出 >>\"%LOG%\"\r\n"
+            ":wait\r\n"
+            "tasklist /FI \"PID eq %PID%\" /NH 2>nul | findstr /R /C:\" %PID% \" >nul\r\n"
+            "if not errorlevel 1 (\r\n"
+            "    ping 127.0.0.1 -n 2 >nul\r\n"
+            "    goto wait\r\n"
+            ")\r\n"
+            "echo [%date% %time%] 进程已退出，开始替换 >>\"%LOG%\"\r\n"
+            "set /a tries=0\r\n"
+            ":trycopy\r\n"
+            "copy /Y \"%NEW%\" \"%CUR%\" >nul 2>&1\r\n"
+            "if not errorlevel 1 goto ok\r\n"
+            "set /a tries+=1\r\n"
+            "if %tries% lss 30 (\r\n"
+            "    ping 127.0.0.1 -n 2 >nul\r\n"
+            "    goto trycopy\r\n"
+            ")\r\n"
+            "echo [%date% %time%] 替换失败（重试 %tries% 次），保留原程序 >>\"%LOG%\"\r\n"
+            "start \"\" \"%CUR%\"\r\n"
+            "goto cleanup\r\n"
+            ":ok\r\n"
+            "echo [%date% %time%] 替换成功，启动新版本 >>\"%LOG%\"\r\n"
+            "start \"\" \"%CUR%\"\r\n"
+            ":cleanup\r\n"
+            "del /F /Q \"%NEW%\" >nul 2>&1\r\n"
+            "ping 127.0.0.1 -n 2 >nul\r\n"
+            "del /F /Q \"%~f0\" >nul 2>&1\r\n"
+        )
+        try:
+            # 先清理上一轮可能残留的临时文件
+            for stale in UPDATE_DIR.glob("PCLDownloader_new*"):
+                try:
+                    stale.unlink()
+                except Exception:
+                    pass
+            bat.write_text(content, encoding="gbk", errors="replace")
+            detached = 0x00000008   # DETACHED_PROCESS
+            no_window = 0x08000000  # CREATE_NO_WINDOW
+            subprocess.Popen(["cmd", "/c", str(bat)],
+                             creationflags=detached | no_window,
+                             close_fds=True,
+                             cwd=str(UPDATE_DIR))
+        except Exception as e:
+            QMessageBox.warning(self, "更新", f"启动更新程序失败：{str(e)[:120]}")
+            return
+        self.close()
+
+    @staticmethod
+    def _account_badge(acc):
+        if acc.get("type") == "microsoft":
+            return "正版", "#0078D7"
+        return "离线", "#8A6D3B"
+
+    # ---------- 启动器主页 ----------
+    def _installed_instances(self):
+        vdir = Path(self.minecraft_dir) / "versions"
+        out = []
+        if not vdir.is_dir():
+            return out
+        try:
+            entries = sorted(vdir.iterdir())
+        except (OSError, PermissionError):
+            return out
+        for d in entries:
+            try:
+                if d.is_dir() and (d / f"{d.name}.json").exists() and (d / f"{d.name}.jar").exists():
+                    out.append(d.name)
+            except OSError:
+                continue
+        return out
+
+    def _show_launcher(self):
+        self._clear_results()
+        page = QWidget()
+        page.setStyleSheet("background: transparent;")
+        root = QVBoxLayout(page)
+        root.setContentsMargins(32, 28, 32, 26)
+        root.setSpacing(16)
+
+        title = QLabel("启动器")
+        title.setStyleSheet(f"font-size: 20px; font-weight: bold; color: {TEXT_PRIMARY};")
+        root.addWidget(title)
+
+        # 居中主卡片
+        hero, hl = self._settings_card("选择版本并启动")
+        hero.setMaximumWidth(760)
+
+        acc = current_account()
+        # 账号行
+        acc_row = QHBoxLayout()
+        acc_row.setSpacing(12)
+        avatar = QLabel((acc.get("name") or "?")[:1].upper() if acc else "?")
+        avatar.setFixedSize(46, 46)
+        avatar.setAlignment(Qt.AlignCenter)
+        avatar.setStyleSheet(
+            f"background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 {PRIMARY_HOVER},stop:1 {PRIMARY_DARK});"
+            f"color: white; border-radius: 23px; font-size: 19px; font-weight: bold;")
+        acc_row.addWidget(avatar)
+        acc_col = QVBoxLayout()
+        acc_col.setSpacing(2)
+        if acc:
+            badge_text, badge_color = self._account_badge(acc)
+            nm = QLabel(acc.get("name") or "未命名")
+            nm.setStyleSheet(f"font-size: 15px; font-weight: bold; color: {TEXT_PRIMARY};")
+            sub = QLabel(f"{badge_text}账号 · {str(acc.get('uuid'))[:13]}…")
+            sub.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+            acc_col.addWidget(nm)
+            acc_col.addWidget(sub)
+        else:
+            nm = QLabel("尚未登录账号")
+            nm.setStyleSheet(f"font-size: 15px; font-weight: bold; color: {TEXT_PRIMARY};")
+            sub = QLabel("离线账号可直接进入游戏；微软账号可正版联机")
+            sub.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+            acc_col.addWidget(nm)
+            acc_col.addWidget(sub)
+        acc_row.addLayout(acc_col)
+        acc_row.addStretch()
+        manage_acc = QPushButton("管理账号")
+        manage_acc.setFixedHeight(30)
+        manage_acc.setCursor(QCursor(Qt.PointingHandCursor))
+        manage_acc.setStyleSheet(f"""
+            QPushButton {{ background: {card_surface_bg()}; color: {PRIMARY_COLOR}; border: 1px solid {PRIMARY_COLOR};
+                border-radius: 8px; padding: 0 14px; font-size: 12px; }}
+            QPushButton:hover {{ background: {NAV_SELECTED}; }}
+            QPushButton:pressed {{ background: {NAV_HOVER}; }}
+        """)
+        manage_acc.clicked.connect(lambda: self._switch_page("账号"))
+        acc_row.addWidget(manage_acc)
+        hl.addLayout(acc_row)
+
+        # 版本选择行
+        ver_row = QHBoxLayout()
+        ver_row.setSpacing(10)
+        ver_lb = QLabel("已装版本")
+        ver_lb.setFixedWidth(72)
+        ver_lb.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY};")
+        ver_row.addWidget(ver_lb)
+        self.launcher_version_combo = QComboBox()
+        self.launcher_version_combo.setFixedHeight(32)
+        self.launcher_version_combo.setStyleSheet(f"""
+            QComboBox {{ border: 1px solid {BORDER_COLOR}; border-radius: 8px; padding: 2px 10px;
+                background: {card_surface_bg()}; color: {TEXT_PRIMARY}; font-size: 12px; }}
+            QComboBox:hover {{ border: 1px solid {PRIMARY_COLOR}; }}
+            QComboBox QAbstractItemView {{ background: {overlay_surface_bg()}; color: {TEXT_PRIMARY};
+                selection-background-color: {PRIMARY_COLOR}; selection-color: white; }}
+        """)
+        inst = self._installed_instances()
+        if inst:
+            for v in inst:
+                self.launcher_version_combo.addItem(v, v)
+        else:
+            self.launcher_version_combo.addItem("（暂无已安装版本）", "")
+        ver_row.addWidget(self.launcher_version_combo, 1)
+        hl.addLayout(ver_row)
+
+        # 内存方案摘要（自动按整机推荐 / 手动固定档位）
+        _total = detect_physical_memory_mb()
+        if CONFIG.get("memory_mode", "auto") == "auto":
+            _mem_use = recommend_memory_mb(_total)
+            mem_text = f"内存方案：智能推荐 {_mem_use} MB（整机约 {round(_total / 1024, 1)} GB）"
+        else:
+            _mem_use = cfg_int("memory_mb", 2048, 512, 16384)
+            mem_text = f"内存方案：手动 {_mem_use} MB（整机约 {round(_total / 1024, 1)} GB）"
+        mem_lb = QLabel(mem_text)
+        mem_lb.setStyleSheet(f"font-size: 12px; color: {TEXT_SECONDARY};")
+        hl.addWidget(mem_lb)
+
+        # 状态 + 启动按钮
+        action_row = QHBoxLayout()
+        action_row.setSpacing(12)
+        self.launch_status_label = QLabel("选择版本后点击启动")
+        self.launch_status_label.setStyleSheet(f"font-size: 12px; color: {TEXT_SECONDARY};")
+        action_row.addWidget(self.launch_status_label)
+        action_row.addStretch()
+        launch_btn = QPushButton("启动游戏")
+        launch_btn.setFixedHeight(42)
+        launch_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        launch_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 {PRIMARY_HOVER},stop:1 {PRIMARY_DARK});
+                color: white; border: none; border-radius: 12px; padding: 0 28px;
+                font-size: 15px; font-weight: 700;
+            }}
+            QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
+            QPushButton:pressed {{ background: {PRIMARY_DARK}; }}
+        """)
+        launch_btn.clicked.connect(self._launch_from_home)
+        action_row.addWidget(launch_btn)
+        hl.addLayout(action_row)
+        root.addWidget(hero)
+
+        # 底部提示卡
+        tip_card, tl = self._settings_card("快捷入口")
+        tip_row = QHBoxLayout()
+        tip_text = QLabel("需要安装新版本或 MOD / 光影 / 材质包？前往左侧对应页面下载，装好后回到本页启动。")
+        tip_text.setWordWrap(True)
+        tip_text.setStyleSheet(f"font-size: 12px; color: {TEXT_SECONDARY};")
+        tip_row.addWidget(tip_text)
+        tip_row.addStretch()
+        go_dl = QPushButton("去下载版本")
+        go_dl.setFixedHeight(30)
+        go_dl.setCursor(QCursor(Qt.PointingHandCursor))
+        go_dl.setStyleSheet(f"""
+            QPushButton {{ background: {card_surface_bg()}; color: {PRIMARY_COLOR}; border: 1px solid {BORDER_COLOR};
+                border-radius: 8px; padding: 0 14px; font-size: 12px; }}
+            QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; background: {NAV_SELECTED}; }}
+            QPushButton:pressed {{ background: {NAV_HOVER}; }}
+        """)
+        go_dl.clicked.connect(lambda: self._switch_page("游戏版本"))
+        tip_row.addWidget(go_dl)
+        tl.addLayout(tip_row)
+        root.addWidget(tip_card)
+
+        root.addStretch()
+        self.results_layout.addWidget(page)
+        self.results_layout.addStretch()
+        self._fade_in()
+
+    def _launch_from_home(self):
+        vid = self.launcher_version_combo.currentData() if hasattr(self, "launcher_version_combo") else ""
+        if not vid:
+            QMessageBox.information(self, "提示", "还没有已安装的版本，请先在「游戏版本」下载")
+            self._switch_page("游戏版本")
+            return
+        self._on_launch_version(vid)
+
+    def _show_accounts(self):
+        self._clear_results()
+        page = QWidget()
+        page.setStyleSheet(f"background: {container_bg()};")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(32, 26, 32, 26)
+        layout.setSpacing(14)
+
+        title = QLabel("账号与登录")
+        title.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {TEXT_PRIMARY};")
+        layout.addWidget(title)
+
+        data = load_accounts()
+        current = find_account(data.get("current", ""))
+        if current is None and data["accounts"]:
+            current = data["accounts"][0]
+
+        # ---------- 当前账号卡片 ----------
+        cur_card, cur_lay = self._settings_card("当前账号")
+        if current:
+            badge_text, badge_color = self._account_badge(current)
+            head = QHBoxLayout()
+            head.setSpacing(14)
+            avatar = QLabel((current.get("name") or "?")[:1].upper())
+            avatar.setFixedSize(48, 48)
+            avatar.setAlignment(Qt.AlignCenter)
+            avatar.setStyleSheet(
+                f"background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 {PRIMARY_HOVER},stop:1 {PRIMARY_DARK});"
+                f"color: white; border-radius: 24px; font-size: 20px; font-weight: bold;")
+            head.addWidget(avatar)
+            col = QVBoxLayout()
+            col.setSpacing(2)
+            name_row = QHBoxLayout()
+            name_lb = QLabel(current.get("name") or "未命名")
+            name_lb.setStyleSheet(f"font-size: 15px; font-weight: bold; color: {TEXT_PRIMARY};")
+            name_row.addWidget(name_lb)
+            badge = QLabel(badge_text)
+            badge.setStyleSheet(
+                f"background: {badge_color}1E; color: {badge_color}; border-radius: {RADIUS_XS}px;"
+                f"padding: 2px 8px; font-size: 10px; font-weight: bold;")
+            name_row.addWidget(badge)
+            name_row.addStretch()
+            col.addLayout(name_row)
+            uuid_lb = QLabel(f"UUID：{(current.get('uuid') or '')}")
+            uuid_lb.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+            col.addWidget(uuid_lb)
+            head.addLayout(col)
+            head.addStretch()
+            cur_lay.addLayout(head)
+        else:
+            hint = QLabel("尚未登录账号。可直接添加离线账号进入游戏，或使用微软账号完成正版登录。")
+            hint.setWordWrap(True)
+            hint.setStyleSheet(f"font-size: 12px; color: {TEXT_SECONDARY};")
+            cur_lay.addWidget(hint)
+        layout.addWidget(cur_card)
+
+        # ---------- 账号列表 ----------
+        list_card, list_lay = self._settings_card("本地账号")
+        if not data["accounts"]:
+            empty = QLabel("暂无账号")
+            empty.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px;")
+            list_lay.addWidget(empty)
+        for acc in data["accounts"]:
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            badge_text, badge_color = self._account_badge(acc)
+            radio = QRadioButton()
+            radio.setChecked(str(acc.get("uuid")) == str((current or {}).get("uuid")))
+            radio.toggled.connect(lambda _, u=acc.get("uuid"): self._pick_account(u))
+            row.addWidget(radio)
+            nm = QLabel(acc.get("name") or "未命名")
+            nm.setStyleSheet(f"font-size: 13px; color: {TEXT_PRIMARY}; font-weight: 600;")
+            row.addWidget(nm)
+            bd = QLabel(badge_text)
+            bd.setStyleSheet(
+                f"background: {badge_color}1E; color: {badge_color}; border-radius: {RADIUS_XS}px;"
+                f"padding: 2px 8px; font-size: 10px;")
+            row.addWidget(bd)
+            row.addStretch()
+            u_short = str(acc.get("uuid") or "")[:8]
+            ul = QLabel(u_short)
+            ul.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+            row.addWidget(ul)
+            del_btn = QPushButton("删除")
+            del_btn.setFixedHeight(28)
+            del_btn.setCursor(QCursor(Qt.PointingHandCursor))
+            del_btn.setStyleSheet(f"""
+                QPushButton {{ background: {card_surface_bg()}; color: #C50F1F; border: 1px solid #E8B4B8;
+                    border-radius: 6px; padding: 0 12px; font-size: 11px; }}
+                QPushButton:hover {{ background: #FCE7E7; }}
+            """)
+            del_btn.clicked.connect(lambda _, u=acc.get("uuid"): self._delete_account(u))
+            row.addWidget(del_btn)
+            list_lay.addLayout(row)
+        layout.addWidget(list_card)
+
+        # ---------- 添加离线账号 ----------
+        off_card, off_lay = self._settings_card("离线登录（无需联网验证）")
+        off_row = QHBoxLayout()
+        self.offline_name_input = QLineEdit()
+        self.offline_name_input.setPlaceholderText("输入游戏昵称（2-16 位中英文/数字/下划线）")
+        self.offline_name_input.setFixedHeight(32)
+        self.offline_name_input.setStyleSheet(f"""
+            QLineEdit {{ border: 1px solid {BORDER_COLOR}; border-radius: {RADIUS_SM}px; padding: 0 12px;
+                font-size: 12px; background: {input_surface_bg()}; color: {TEXT_PRIMARY}; }}
+            QLineEdit:focus {{ border: 1px solid {PRIMARY_COLOR}; background: {input_surface_bg()}; }}
+        """)
+        off_row.addWidget(self.offline_name_input, 1)
+        add_off_btn = QPushButton("添加离线账号")
+        add_off_btn.setFixedHeight(32)
+        add_off_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        add_off_btn.setStyleSheet(f"""
+            QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {PRIMARY_HOVER},stop:1 {PRIMARY_COLOR});
+                color: white; border: none; border-radius: 8px; padding: 0 16px; font-size: 12px; font-weight: 600; }}
+            QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
+        """)
+        add_off_btn.clicked.connect(self._add_offline_account)
+        off_row.addWidget(add_off_btn)
+        off_lay.addLayout(off_row)
+        layout.addWidget(off_card)
+
+        # ---------- 微软正版 ----------
+        ms_card, ms_lay = self._settings_card("微软正版登录")
+        ms_tip = QLabel("通过设备码授权登录微软账号，获取正版会话令牌；登录态会在本机加密保存，下次启动自动续期。")
+        ms_tip.setWordWrap(True)
+        ms_tip.setStyleSheet(f"font-size: 12px; color: {TEXT_SECONDARY};")
+        ms_lay.addWidget(ms_tip)
+        ms_btn_row = QHBoxLayout()
+        ms_btn = QPushButton("打开微软正版登录")
+        ms_btn.setFixedHeight(34)
+        ms_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        ms_btn.setStyleSheet(f"""
+            QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 {PRIMARY_HOVER},stop:1 {PRIMARY_DARK});
+                color: white; border: none; border-radius: 8px; padding: 0 20px; font-size: 12px; font-weight: 600; }}
+            QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
+        """)
+        ms_btn.clicked.connect(self._open_ms_login)
+        ms_btn_row.addWidget(ms_btn)
+        ms_btn_row.addStretch()
+        ms_lay.addLayout(ms_btn_row)
+        layout.addWidget(ms_card)
+
+        layout.addStretch()
+        self.results_layout.addWidget(page)
+        self.results_layout.addStretch()
+        self._fade_in()
+
+    def _pick_account(self, uuid_str):
+        select_account(uuid_str)
+
+    def _delete_account(self, uuid_str):
+        acc = find_account(uuid_str)
+        if acc is None:
+            return
+        confirm = QMessageBox.question(
+            self, "删除账号", f"确定删除账号「{acc.get('name')}」吗？",
+            QMessageBox.Yes | QMessageBox.No)
+        if confirm != QMessageBox.Yes:
+            return
+        remove_account(uuid_str)
+        self._show_accounts()
+
+    def _add_offline_account(self):
+        try:
+            acc = make_offline_account(self.offline_name_input.text())
+            upsert_account(acc)
+            QMessageBox.information(self, "已添加", f"离线账号「{acc['name']}」已就绪")
+            self._show_accounts()
+        except AuthError as e:
+            QMessageBox.warning(self, "无法添加", str(e))
+
+    def _open_ms_login(self):
+        self._stop_thread("ms_login_thread")
+        dialog = QDialog(self)
+        dialog.setWindowTitle("微软正版登录")
+        dialog.setFixedSize(460, 430)
+        dialog.setStyleSheet(
+            f"background: {overlay_surface_bg()}; border: 1px solid {BORDER_COLOR};"
+            f" border-radius: {RADIUS_PANEL}px;")
+        dl = QVBoxLayout(dialog)
+        dl.setContentsMargins(24, 22, 24, 22)
+        dl.setSpacing(14)
+
+        t = QLabel("微软账号授权登录")
+        t.setStyleSheet(f"font-size: 16px; font-weight: bold; color: {TEXT_PRIMARY};")
+        dl.addWidget(t)
+
+        step = QLabel("① 在浏览器打开登录页 ② 输入下方短码 ③ 完成登录后自动返回")
+        step.setWordWrap(True)
+        step.setStyleSheet(f"font-size: 12px; color: {TEXT_SECONDARY};")
+        dl.addWidget(step)
+
+        code_box = QFrame()
+        code_box.setStyleSheet(f"background: {card_surface_bg()}; border: 1px solid {BORDER_COLOR}; border-radius: {RADIUS_MD}px;")
+        cb = QVBoxLayout(code_box)
+        cb.setContentsMargins(18, 16, 18, 16)
+        self._ms_code_label = QLabel("等待获取授权码…")
+        self._ms_code_label.setAlignment(Qt.AlignCenter)
+        self._ms_code_label.setStyleSheet(
+            f"font-size: 26px; font-weight: bold; letter-spacing: 6px; color: {PRIMARY_COLOR};")
+        cb.addWidget(self._ms_code_label)
+        self._ms_url_label = QLabel("")
+        self._ms_url_label.setAlignment(Qt.AlignCenter)
+        self._ms_url_label.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+        cb.addWidget(self._ms_url_label)
+        dl.addWidget(code_box)
+
+        open_btn = QPushButton("在浏览器打开登录页")
+        open_btn.setFixedHeight(32)
+        open_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        open_btn.setEnabled(False)
+        open_btn.setStyleSheet(f"""
+            QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {PRIMARY_HOVER},stop:1 {PRIMARY_COLOR});
+                color: white; border: none; border-radius: 8px; font-size: 12px; font-weight: 600; }}
+            QPushButton:disabled {{ background: {DISABLED_BTN}; }}
+        """)
+        dl.addWidget(open_btn)
+
+        self._ms_status = QLabel("正在向微软申请授权码…")
+        self._ms_status.setWordWrap(True)
+        self._ms_status.setStyleSheet(f"font-size: 12px; color: {TEXT_SECONDARY};")
+        dl.addWidget(self._ms_status)
+        dl.addStretch()
+
+        cancel_btn = QPushButton("取消")
+        cancel_btn.setFixedHeight(30)
+        cancel_btn.setStyleSheet(f"""
+            QPushButton {{ background: {card_surface_bg()}; color: {TEXT_PRIMARY}; border: 1px solid {BORDER_COLOR};
+                border-radius: 8px; font-size: 12px; }}
+        """)
+
+        def _cancel():
+            self._stop_thread("ms_login_thread")
+            dialog.reject()
+
+        cancel_btn.clicked.connect(_cancel)
+        dialog.rejected.connect(lambda: self._stop_thread("ms_login_thread"))
+        dl.addWidget(cancel_btn)
+
+        self._ms_dialog = dialog
+        self.ms_login_thread = MSLoginThread()
+
+        def _ready(device):
+            try:
+                code = device.get("user_code", "")
+                uri = device.get("verification_uri", "https://www.microsoft.com/link")
+                self._ms_code_label.setText(code)
+                self._ms_url_label.setText(uri)
+                open_btn.setEnabled(True)
+                open_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(uri)))
+                self._ms_status.setText("等待你在浏览器完成授权（15 分钟内有效）…")
+            except Exception:
+                pass
+
+        def _done(acc):
+            try:
+                upsert_account(acc)
+                dialog.accept()
+                self._ms_dialog = None
+                QMessageBox.information(self, "登录成功", f"欢迎，{acc.get('name')}")
+                self._show_accounts()
+            except Exception:
+                pass
+
+        def _fail(msg):
+            self._ms_status.setText("✗ " + msg)
+            self._ms_status.setStyleSheet(f"font-size: 12px; color: #C50F1F;")
+
+        self.ms_login_thread.code_ready.connect(_ready)
+        self.ms_login_thread.done.connect(_done)
+        self.ms_login_thread.failed.connect(_fail)
+        self.ms_login_thread.start()
+        dialog.exec()
+
+    # ---------- 存档管理页 ----------
+    # ============ 截图管理 ============
+    def _shot_card_style(self):
+        return (f"QFrame#settingsCard {{ background: {card_surface_bg()}; "
+                f"border: 1px solid {BORDER_COLOR}; border-radius: 14px; }}")
+
+    def _show_screenshots(self):
+        self._clear_results()
+        page = QWidget()
+        page.setStyleSheet(f"background: {container_bg()};")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(14)
+
+        title = QLabel("截图管理")
+        title.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {TEXT_PRIMARY};")
+        layout.addWidget(title)
+
+        shot_dir = Path(self.minecraft_dir) / "screenshots"
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        dir_lb = QLabel(f"截图目录：{shot_dir}")
+        dir_lb.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+        top.addWidget(dir_lb, 1)
+        refresh_btn = self._save_btn("刷新", self._show_screenshots)
+        open_dir_btn = self._save_btn(
+            "打开文件夹", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(shot_dir))))
+        top.addWidget(refresh_btn)
+        top.addWidget(open_dir_btn)
+        layout.addLayout(top)
+
+        shots = []
+        try:
+            if shot_dir.exists():
+                for f in shot_dir.iterdir():
+                    if f.is_file() and f.suffix.lower() in (".png", ".jpg", ".jpeg"):
+                        st = f.stat()
+                        shots.append((f, st.st_mtime, st.st_size))
+        except Exception:
+            pass
+        shots.sort(key=lambda x: x[1], reverse=True)
+
+        if not shots:
+            empty = QLabel("未找到截图：在游戏中按 F2 截图后，截图会保存在此目录。")
+            empty.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px; padding: 40px 0;")
+            layout.addWidget(empty)
+            self.results_layout.addWidget(page)
+            return
+
+        grid = QGridLayout()
+        grid.setSpacing(12)
+        cols = 3
+        for idx, (f, mtime, size) in enumerate(shots):
+            card = QFrame()
+            card.setObjectName("settingsCard")
+            card.setStyleSheet(self._shot_card_style())
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(12, 12, 12, 12)
+
+            thumb = QLabel()
+            thumb.setFixedHeight(130)
+            thumb.setAlignment(Qt.AlignCenter)
+            pm = QPixmap(str(f))
+            if not pm.isNull():
+                thumb.setPixmap(pm.scaled(240, 130, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            else:
+                thumb.setText("（图片无法预览）")
+            cl.addWidget(thumb)
+
+            name_lb = QLabel(f.name)
+            name_lb.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY};")
+            name_lb.setToolTip(str(f))
+            cl.addWidget(name_lb)
+            meta = QLabel(f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(mtime))} · {human_size(size)}")
+            meta.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+            cl.addWidget(meta)
+
+            btns = QHBoxLayout()
+            btns.setSpacing(8)
+            open_b = self._save_btn(
+                "查看", lambda _=False, p=f: QDesktopServices.openUrl(QUrl.fromLocalFile(str(p))))
+            del_b = self._save_btn("删除", lambda _=False, p=f: self._delete_screenshot(p))
+            btns.addWidget(open_b)
+            btns.addWidget(del_b)
+            cl.addLayout(btns)
+            grid.addWidget(card, idx // cols, idx % cols)
+        layout.addLayout(grid)
+        layout.addStretch()
+        self.results_layout.addWidget(page)
+
+    def _delete_screenshot(self, path):
+        try:
+            ans = QMessageBox.question(
+                self, "删除截图", f"确定删除截图「{path.name}」吗？此操作不可恢复。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ans != QMessageBox.Yes:
+                return
+            path.unlink()
+            self._show_screenshots()
+        except Exception as e:
+            QMessageBox.warning(self, "删除失败", f"无法删除：{e}")
+
+    # ============ 版本管理（版本隔离瘦身） ============
+    def _show_version_manager(self):
+        self._clear_results()
+        page = QWidget()
+        page.setStyleSheet(f"background: {container_bg()};")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(14)
+
+        title = QLabel("版本管理")
+        title.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {TEXT_PRIMARY};")
+        layout.addWidget(title)
+        tip = QLabel("列出本机已下载的游戏版本（版本隔离），可查看占用空间并清理不再使用的版本；"
+                     "删除前请确认没有存档或 MOD 依赖它。删除版本不会动你的存档与 MOD 文件。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+        layout.addWidget(tip)
+
+        versions_path = Path(self.minecraft_dir) / "versions"
+        rows = []
+        total = 0
+        try:
+            if versions_path.exists():
+                for vdir in sorted(versions_path.iterdir()):
+                    if not vdir.is_dir():
+                        continue
+                    if not (vdir / f"{vdir.name}.json").exists():
+                        continue
+                    size = dir_size(vdir)
+                    total += size
+                    rows.append((vdir, size, (vdir / f"{vdir.name}.json").stat().st_mtime))
+        except Exception:
+            pass
+
+        if not rows:
+            empty = QLabel("本机还没有已下载的游戏版本，可在「游戏版本」页下载。")
+            empty.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px; padding: 40px 0;")
+            layout.addWidget(empty)
+            self.results_layout.addWidget(page)
+            return
+
+        summary = QLabel(f"共 {len(rows)} 个版本，占用 {human_size(total)}")
+        summary.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY}; font-weight: 600;")
+        layout.addWidget(summary)
+
+        for vdir, size, mtime in rows:
+            card = QFrame()
+            card.setObjectName("settingsCard")
+            card.setStyleSheet(self._shot_card_style())
+            cl = QVBoxLayout(card)
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            info = QLabel(f"{vdir.name}\n{human_size(size)} · {time.strftime('%Y-%m-%d', time.localtime(mtime))}")
+            info.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY};")
+            row.addWidget(info, 1)
+            open_b = self._save_btn(
+                "打开目录", lambda _=False, p=vdir: QDesktopServices.openUrl(QUrl.fromLocalFile(str(p))))
+            del_b = self._save_btn("删除版本", lambda _=False, p=vdir: self._delete_version(p))
+            row.addWidget(open_b)
+            row.addWidget(del_b)
+            cl.addLayout(row)
+            layout.addWidget(card)
+        layout.addStretch()
+        self.results_layout.addWidget(page)
+
+    def _delete_version(self, vdir):
+        try:
+            ans = QMessageBox.warning(
+                self, "删除版本",
+                f"确定删除版本「{vdir.name}」吗？\n将移除该版本的客户端文件、依赖库与配置；存档和 MOD 不受影响。此操作不可恢复。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ans != QMessageBox.Yes:
+                return
+            shutil.rmtree(vdir, ignore_errors=True)
+            if hasattr(self, "_load_versions"):
+                try:
+                    self._load_versions()
+                except Exception:
+                    pass
+            self._show_version_manager()
+        except Exception as e:
+            QMessageBox.warning(self, "删除失败", f"无法删除：{e}")
+
+    def _show_saves(self):
+        self._clear_results()
+        self._save_worlds = []
+        self._save_world_path = None
+        self._save_player = None
+        self._save_inv = []
+        self._save_ender = []
+        self._save_equip = []
+        self._save_view = "inv"
+        self._save_regions = []
+
+        page = QWidget()
+        page.setStyleSheet(f"background: {container_bg()};")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(14)
+
+        title = QLabel("存档管理")
+        title.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {TEXT_PRIMARY};")
+        layout.addWidget(title)
+
+        # 顶部：世界选择 + 目录
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        top.addWidget(QLabel("世界:"))
+        self.save_world_combo = QComboBox()
+        self.save_world_combo.setFixedHeight(30)
+        self.save_world_combo.setMinimumWidth(220)
+        self.save_world_combo.currentIndexChanged.connect(self._save_load_world)
+        top.addWidget(self.save_world_combo)
+
+        refresh_btn = self._save_btn("刷新", self._save_refresh_worlds)
+        top.addWidget(refresh_btn)
+
+        dir_btn = self._save_btn("浏览存档目录", self._save_browse_dir)
+        top.addWidget(dir_btn)
+        top.addStretch()
+        layout.addLayout(top)
+
+        self.save_dir_label = QLabel(f"存档目录：{_saves_dir(self.minecraft_dir)}")
+        self.save_dir_label.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+        self.save_dir_label.setMaximumWidth(420)
+        layout.addWidget(self.save_dir_label)
+
+        self.save_empty_label = QLabel("未发现存档：请在「设置」中选择正确的 .minecraft 目录，或点击上方「浏览存档目录」。")
+        self.save_empty_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px; padding: 6px 0;")
+        self.save_empty_label.hide()
+        layout.addWidget(self.save_empty_label)
+
+        # ===== 卡片：世界信息 =====
+        card, cl = self._settings_card("世界信息")
+        row = QHBoxLayout(); row.setSpacing(10)
+        row.addWidget(QLabel("世界名"))
+        self.save_name_edit = QLineEdit()
+        self.save_name_edit.setFixedHeight(30)
+        row.addWidget(self.save_name_edit)
+        row.addWidget(QLabel("种子"))
+        self.save_seed_edit = QLineEdit()
+        self.save_seed_edit.setFixedHeight(30)
+        self.save_seed_edit.setMaximumWidth(180)
+        row.addWidget(self.save_seed_edit)
+        cl.addLayout(row)
+
+        row2 = QHBoxLayout(); row2.setSpacing(10)
+        row2.addWidget(QLabel("游戏模式"))
+        self.save_mode_combo = QComboBox()
+        for text, val in GAME_MODES:
+            self.save_mode_combo.addItem(text, val)
+        row2.addWidget(self.save_mode_combo)
+        row2.addWidget(QLabel("难度"))
+        self.save_diff_combo = QComboBox()
+        for text, val in DIFFICULTIES:
+            self.save_diff_combo.addItem(text, val)
+        row2.addWidget(self.save_diff_combo)
+        self.save_hardcore = QCheckBox("硬核")
+        self.save_cheats = QCheckBox("允许作弊")
+        row2.addWidget(self.save_hardcore)
+        row2.addWidget(self.save_cheats)
+        row2.addStretch()
+        cl.addLayout(row2)
+
+        row3 = QHBoxLayout(); row3.setSpacing(10)
+        row3.addWidget(QLabel("出生点 X"))
+        self.save_spawn_x = QSpinBox(); self.save_spawn_x.setRange(-30000000, 30000000)
+        row3.addWidget(self.save_spawn_x)
+        row3.addWidget(QLabel("Y"))
+        self.save_spawn_y = QSpinBox(); self.save_spawn_y.setRange(-64, 400)
+        row3.addWidget(self.save_spawn_y)
+        row3.addWidget(QLabel("Z"))
+        self.save_spawn_z = QSpinBox(); self.save_spawn_z.setRange(-30000000, 30000000)
+        row3.addWidget(self.save_spawn_z)
+        row3.addWidget(QLabel("游戏刻"))
+        self.save_daytime = QSpinBox()
+        self.save_daytime.setRange(0, 23999)
+        row3.addWidget(self.save_daytime)
+        day_btn = self._save_btn("白天", lambda: self.save_daytime.setValue(1000))
+        row3.addWidget(day_btn)
+        night_btn = self._save_btn("夜晚", lambda: self.save_daytime.setValue(13000))
+        row3.addWidget(night_btn)
+        row3.addStretch()
+        cl.addLayout(row3)
+
+        apply_world_btn = QPushButton("保存世界设置")
+        apply_world_btn.setFixedHeight(32)
+        apply_world_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        apply_world_btn.setStyleSheet(f"""
+            QPushButton {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR}); color: white; border: none;
+                border-radius: 8px; padding: 0 16px; font-size: 12px; font-weight: 600; }}
+            QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
+            QPushButton:pressed {{ background: {PRIMARY_DARK}; }}
+        """)
+        apply_world_btn.clicked.connect(self._save_apply_world)
+        cl.addWidget(apply_world_btn)
+        layout.addWidget(card)
+
+        # ===== 卡片：玩家与物品 =====
+        pcard, pl = self._settings_card("玩家与物品栏")
+        prow = QHBoxLayout(); prow.setSpacing(10)
+        prow.addWidget(QLabel("玩家档案"))
+        self.save_player_combo = QComboBox()
+        self.save_player_combo.setMinimumWidth(240)
+        self.save_player_combo.currentIndexChanged.connect(self._save_load_player)
+        prow.addWidget(self.save_player_combo)
+        prow.addStretch()
+        pl.addLayout(prow)
+
+        # 背包 / 末影箱 / 装备 切换
+        vrow = QHBoxLayout(); vrow.setSpacing(8)
+        self.save_view_inv = QPushButton("物品栏")
+        self.save_view_ender = QPushButton("末影箱")
+        self.save_view_equip = QPushButton("装备/副手")
+        for b, key in ((self.save_view_inv, "inv"),
+                       (self.save_view_ender, "ender"),
+                       (self.save_view_equip, "equip")):
+            b.setCheckable(True); b.setFixedHeight(32); b.setCursor(QCursor(Qt.PointingHandCursor))
+            b.setStyleSheet(b.styleSheet() + f"""
+                QPushButton:checked {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {PRIMARY_COLOR}, stop:1 {PRIMARY_HOVER}); color: white;
+                    border-color: {PRIMARY_COLOR}; font-weight: 600; }}
+            """)
+            b.clicked.connect(lambda _=False, k=key: self._save_switch_view(k))
+            vrow.addWidget(b)
+        vrow.addSpacing(12)
+        add_btn = self._save_btn("创造式拿取", self._save_add_item)
+        vrow.addWidget(add_btn)
+        clear_btn = self._save_btn("清空", self._save_clear_items)
+        vrow.addWidget(clear_btn)
+        vrow.addStretch()
+        pl.addLayout(vrow)
+
+        self.save_inventory = InventoryPanel()
+        self.save_inventory.editRequested.connect(self._save_edit_slot)
+        self.save_inventory.itemsChanged.connect(self._save_sync_panel)
+        pl.addWidget(self.save_inventory)
+
+        # 容器（潜影盒/背包等）内层物品只读展开，避免漏看箱子里的物品
+        self.save_container_table = QTableWidget(0, 6)
+        self.save_container_table.setHorizontalHeaderLabels(
+            ["容器槽位", "内层槽位", "物品 ID", "数量", "附魔", "名称/Lore"])
+        self.save_container_table.verticalHeader().setVisible(False)
+        self.save_container_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.save_container_table.setMaximumHeight(150)
+        self.save_container_table.setStyleSheet(f"""
+            QTableWidget {{ border: 1px solid {BORDER_COLOR}; border-radius: {RADIUS_SM}px;
+                background: {card_surface_bg()}; gridline-color: {BORDER_COLOR}; font-size: 12px; }}
+            QHeaderView::section {{ background: transparent; color: {TEXT_SECONDARY};
+                border: none; padding: 6px; font-size: 12px; }}
+        """)
+        ch = self.save_container_table.horizontalHeader()
+        ch.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        ch.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        ch.setSectionResizeMode(2, QHeaderView.Stretch)
+        ch.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        ch.setSectionResizeMode(4, QHeaderView.Stretch)
+        ch.setSectionResizeMode(5, QHeaderView.Stretch)
+        pl.addWidget(self.save_container_table)
+
+        # 玩家属性
+        arow = QHBoxLayout(); arow.setSpacing(10)
+        arow.addWidget(QLabel("生命"))
+        self.save_health = QSpinBox(); self.save_health.setRange(0, 20)
+        arow.addWidget(self.save_health)
+        arow.addWidget(QLabel("饥饿"))
+        self.save_food = QSpinBox(); self.save_food.setRange(0, 20)
+        arow.addWidget(self.save_food)
+        arow.addWidget(QLabel("经验等级"))
+        self.save_xp = QSpinBox(); self.save_xp.setRange(0, 9999)
+        arow.addWidget(self.save_xp)
+        arow.addWidget(QLabel("进度%"))
+        self.save_xpp = QSpinBox(); self.save_xpp.setRange(0, 100)
+        arow.addWidget(self.save_xpp)
+        arow.addWidget(QLabel("玩家模式"))
+        self.save_ptype_combo = QComboBox()
+        for text, val in GAME_MODES:
+            self.save_ptype_combo.addItem(text, val)
+        arow.addWidget(self.save_ptype_combo)
+        self.save_flying = QCheckBox("飞行")
+        self.save_instabuild = QCheckBox("即时破坏")
+        arow.addWidget(self.save_flying)
+        arow.addWidget(self.save_instabuild)
+        arow.addStretch()
+        pl.addLayout(arow)
+
+        apply_player_btn = QPushButton("保存玩家与物品")
+        apply_player_btn.setFixedHeight(32)
+        apply_player_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        apply_player_btn.setStyleSheet(f"""
+            QPushButton {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR}); color: white; border: none;
+                border-radius: 8px; padding: 0 16px; font-size: 12px; font-weight: 600; }}
+            QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
+            QPushButton:pressed {{ background: {PRIMARY_DARK}; }}
+        """)
+        apply_player_btn.clicked.connect(self._save_apply_player)
+        pl.addWidget(apply_player_btn)
+        layout.addWidget(pcard)
+
+        # ===== 卡片：区块管理 =====
+        rcard, rl = self._settings_card("区块管理（.mca）")
+        rrow = QHBoxLayout(); rrow.setSpacing(10)
+        rrow.addWidget(QLabel("维度"))
+        self.save_region_combo = QComboBox()
+        self.save_region_combo.currentIndexChanged.connect(self._save_region_combo_changed)
+        rrow.addWidget(self.save_region_combo)
+        rrow.addStretch()
+        rl.addLayout(rrow)
+
+        region_scroll = QScrollArea()
+        region_scroll.setWidgetResizable(True)
+        region_scroll.setMinimumHeight(300)
+        region_scroll.setStyleSheet(f"QScrollArea {{ border: none; background: {container_bg()}; }} QScrollArea > QWidget > QWidget {{ background: transparent; }}")
+        self.save_region_map = RegionMapWidget()
+        self.save_region_map.selectionChanged.connect(self._save_update_region_count)
+        region_scroll.setWidget(self.save_region_map)
+        rl.addWidget(region_scroll)
+
+        self.save_region_count = QLabel("选中 0 / 0 个区块文件")
+        self.save_region_count.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px;")
+        rl.addWidget(self.save_region_count)
+
+        rbtn_row = QHBoxLayout(); rbtn_row.setSpacing(10)
+        import_btn = self._save_btn("导入区块 (.mca)", self._save_import_region)
+        rbtn_row.addWidget(import_btn)
+        select_all_btn = self._save_btn("全选现有", self._save_region_select_all)
+        rbtn_row.addWidget(select_all_btn)
+        invert_btn = self._save_btn("反选", self._save_region_invert)
+        rbtn_row.addWidget(invert_btn)
+        clear_btn = self._save_btn("清空选择", self._save_region_clear)
+        rbtn_row.addWidget(clear_btn)
+        export_btn = self._save_btn("导出选中区块", self._save_export_region)
+        rbtn_row.addWidget(export_btn)
+        rbtn_row.addStretch()
+        rl.addLayout(rbtn_row)
+        layout.addWidget(rcard)
+
+        layout.addStretch()
+        self.results_layout.addWidget(page)
+        self.results_layout.addStretch()
+
+        self._save_refresh_worlds()
+        self._fade_in()
+
+    def _save_refresh_worlds(self):
+        self._save_worlds = list_worlds(self.minecraft_dir)
+        self.save_world_combo.blockSignals(True)
+        self.save_world_combo.clear()
+        for w in self._save_worlds:
+            self.save_world_combo.addItem(w["name"], w["path"])
+        self.save_world_combo.blockSignals(False)
+        self.save_dir_label.setText(_saves_label(self.minecraft_dir))
+        self.save_empty_label.setVisible(not self._save_worlds)
+        if self._save_worlds:
+            self._save_load_world()
+        else:
+            self._save_world_path = None
+            self._save_player = None
+
+    def _save_load_world(self):
+        idx = self.save_world_combo.currentIndex()
+        if idx < 0 or idx >= len(self._save_worlds):
+            return
+        self._save_world_path = self._save_worlds[idx]["path"]
+        try:
+            info = read_world(self._save_world_path)
+            self.save_name_edit.setText(info["name"])
+            self.save_seed_edit.setText(str(info["seed"]))
+            mode_vals = [v for _, v in GAME_MODES]
+            diff_vals = [v for _, v in DIFFICULTIES]
+            self.save_mode_combo.setCurrentIndex(
+                mode_vals.index(info["game_type"]) if info["game_type"] in mode_vals else 0)
+            self.save_diff_combo.setCurrentIndex(
+                diff_vals.index(info["difficulty"]) if info["difficulty"] in diff_vals else 0)
+            self.save_hardcore.setChecked(info["hardcore"])
+            self.save_cheats.setChecked(info["cheats"])
+            self.save_spawn_x.setValue(info["spawn"][0])
+            self.save_spawn_y.setValue(info["spawn"][1])
+            self.save_spawn_z.setValue(info["spawn"][2])
+            self.save_daytime.setValue(info["day_time"] % 24000)
+        except Exception as e:
+            QMessageBox.warning(self, "存档读取", f"读取世界信息失败：{e}")
+            return
+        self._save_rebuild_player_combo()
+        self._save_regions = list_regions(self._save_world_path)
+        self.save_region_combo.blockSignals(True)
+        self.save_region_combo.clear()
+        for r in self._save_regions:
+            self.save_region_combo.addItem(r["label"], r)
+        self.save_region_combo.blockSignals(False)
+        self._save_refresh_region_files()
+
+    def _save_rebuild_player_combo(self):
+        self.save_player_combo.blockSignals(True)
+        self.save_player_combo.clear()
+        self.save_player_combo.addItem("世界内置玩家", "")
+        for p in list_playerdata(self._save_world_path):
+            self.save_player_combo.addItem(p["name"][:13], p["path"])
+        self.save_player_combo.blockSignals(False)
+        self._save_load_player()
+
+    def _save_load_player(self):
+        if not self._save_world_path:
+            return
+        ppath = self.save_player_combo.currentData() or None
+        try:
+            self._save_player = read_player(self._save_world_path, ppath)
+        except Exception as e:
+            QMessageBox.warning(self, "玩家读取", f"读取玩家数据失败：{e}")
+            self._save_player = None
+        if self._save_player is None:
+            self._save_inv, self._save_ender, self._save_equip = [], [], []
+            self.save_health.setValue(20); self.save_food.setValue(20); self.save_xp.setValue(0)
+            self.save_xpp.setValue(0)
+            self.save_flying.setChecked(False); self.save_instabuild.setChecked(False)
+            self.save_ptype_combo.setCurrentIndex(0)
+        else:
+            self._save_inv = self._save_player["inventory"]
+            self._save_ender = self._save_player["ender"]
+            self._save_equip = self._save_player.get("equipment", [])
+            self.save_health.setValue(self._save_player["health"])
+            self.save_food.setValue(self._save_player["food"])
+            self.save_xp.setValue(self._save_player["xp"])
+            self.save_xpp.setValue(round(self._save_player["xp_progress"] * 100))
+            ptype = self._save_player["game_type"]
+            pidx = [v for _, v in GAME_MODES].index(ptype) if ptype in [v for _, v in GAME_MODES] else 0
+            self.save_ptype_combo.setCurrentIndex(pidx)
+            self.save_flying.setChecked(self._save_player["flying"])
+            self.save_instabuild.setChecked(self._save_player["instabuild"])
+        self._save_refresh_items_table()
+
+    def _save_switch_view(self, which):
+        if which != self._save_view:
+            self._save_sync_panel()
+        self._save_view = which
+        self.save_view_inv.setChecked(which == "inv")
+        self.save_view_ender.setChecked(which == "ender")
+        self.save_view_equip.setChecked(which == "equip")
+        self.save_inventory.set_view(which)
+        self._save_refresh_items_table()
+
+    def _current_items(self):
+        if self._save_view == "inv":
+            return self._save_inv
+        if self._save_view == "ender":
+            return self._save_ender
+        return self._save_equip
+
+    def _save_sync_panel(self):
+        if self._save_view == "inv":
+            self._save_inv = self.save_inventory.collect_inv()
+            self._save_equip = self.save_inventory.collect_equip()
+        elif self._save_view == "ender":
+            self._save_ender = self.save_inventory.collect_ender()
+        else:
+            self._save_equip = self.save_inventory.collect_equip()
+        self._save_refresh_container_table()
+
+    def _save_refresh_items_table(self):
+        self.save_inventory.load(self._save_inv, self._save_ender, self._save_equip)
+        self.save_inventory.set_view(self._save_view)
+        self._save_refresh_container_table()
+
+    def _save_container_items(self):
+        """展开当前物品栏/末影箱中容器（潜影盒等）的内层物品。"""
+        out = []
+        for source in (self._save_inv, self._save_ender):
+            for it in source:
+                raw = it.get("raw")
+                comp = raw.get("components") if isinstance(raw, Compound) else None
+                container = comp.get("minecraft:container") if comp else None
+                if container is None:
+                    continue
+                for entry in list(container):
+                    inner = entry.get("item") if isinstance(entry, Compound) else None
+                    if not isinstance(inner, Compound):
+                        continue
+                    inner_slot = entry.get("slot", "?")
+                    expanded = _read_item_list([inner], default_slot=f"{it['slot']}:{inner_slot}")
+                    for row in expanded:
+                        row["container_slot"] = str(it["slot"])
+                        out.append(row)
+        return out
+
+    def _save_refresh_container_table(self):
+        table = self.save_container_table
+        table.setRowCount(0)
+        for it in self._save_container_items():
+            row = table.rowCount()
+            table.insertRow(row)
+            table.setItem(row, 0, QTableWidgetItem(str(it.get("container_slot", ""))))
+            slot_text = str(it["slot"])
+            inner_slot = slot_text.split(":", 1)[1] if ":" in slot_text else slot_text
+            table.setItem(row, 1, QTableWidgetItem(inner_slot))
+            table.setItem(row, 2, QTableWidgetItem(it["id"]))
+            table.setItem(row, 3, QTableWidgetItem(str(it["count"])))
+            table.setItem(row, 4, QTableWidgetItem(it.get("enchant", "")))
+            table.setItem(row, 5, QTableWidgetItem(it.get("display", "")))
+
+    def _save_edit_slot(self, item):
+        if self._save_player is None:
+            QMessageBox.information(self, "提示", "该世界还没有玩家数据，请先进一次游戏后再编辑物品。")
+            return
+        dialog = ItemEditDialog(self, item)
+        if not dialog.exec():
+            return
+        new_item = dialog.result_item()
+        for source in (self._save_inv, self._save_ender, self._save_equip):
+            for i, old in enumerate(source):
+                if old is item:
+                    source[i] = new_item
+        self._save_refresh_items_table()
+
+    def _save_add_item(self):
+        if self._save_player is None:
+            QMessageBox.information(self, "提示", "该世界还没有玩家数据，请先进一次游戏后再编辑物品。")
+            return
+        dialog = ItemPickerDialog(self)
+        if not dialog.exec():
+            return
+        item = {"slot": 0, "id": dialog.selected_id, "count": 1,
+                "damage": 0, "enchant": "", "display": "", "raw": None}
+        if not self.save_inventory.add_item(item):
+            QMessageBox.information(self, "提示", "当前背包槽位已满，请先清空部分物品。")
+
+    def _save_clear_items(self):
+        self.save_inventory.clear_current()
+        self._save_sync_panel()
+
+    def _save_apply_world(self):
+        if not self._save_world_path:
+            return
+        try:
+            seed_text = self.save_seed_edit.text().strip()
+            seed = int(seed_text) if seed_text else None
+            write_world_settings(self._save_world_path, {
+                "name": self.save_name_edit.text().strip(),
+                "seed": seed,
+                "game_type": self.save_mode_combo.currentData(),
+                "difficulty": self.save_diff_combo.currentData(),
+                "hardcore": self.save_hardcore.isChecked(),
+                "cheats": self.save_cheats.isChecked(),
+                "spawn": [self.save_spawn_x.value(), self.save_spawn_y.value(),
+                          self.save_spawn_z.value()],
+                "day_time": self.save_daytime.value(),
+            })
+            QMessageBox.information(self, "保存成功", "世界设置已保存（原文件已自动备份）。")
+        except Exception as e:
+            QMessageBox.warning(self, "保存失败", f"世界设置写入失败：{e}")
+
+    def _save_apply_player(self):
+        if self._save_player is None:
+            QMessageBox.information(self, "提示", "当前没有可编辑的玩家数据。")
+            return
+        try:
+            self._save_sync_panel()
+            write_player(self._save_player, self._save_inv, self._save_ender, {
+                "health": self.save_health.value(),
+                "food": self.save_food.value(),
+                "xp": self.save_xp.value(),
+                "xp_progress": self.save_xpp.value() / 100.0,
+                "game_type": self.save_ptype_combo.currentData(),
+                "flying": self.save_flying.isChecked(),
+                "instabuild": self.save_instabuild.isChecked(),
+            }, self._save_equip)
+            QMessageBox.information(self, "保存成功", "玩家与物品已保存（原文件已自动备份）。")
+        except Exception as e:
+            QMessageBox.warning(self, "保存失败", f"玩家数据写入失败：{e}")
+
+    def _save_refresh_region_files(self):
+        self.save_region_map.set_dims(self._save_regions)
+        self.save_region_map.set_dim(self.save_region_combo.currentIndex())
+        self._save_update_region_count()
+
+    def _save_region_combo_changed(self):
+        self.save_region_map.set_dim(self.save_region_combo.currentIndex())
+        self._save_update_region_count()
+
+    def _save_update_region_count(self):
+        files = self.save_region_map.current_files()
+        selected_files = self.save_region_map.selected_files()
+        selected_chunks = self.save_region_map.selected_chunks()
+        self.save_region_count.setText(
+            f"选中 {len(selected_chunks)} 个区块 / {len(selected_files)} 个区域文件，"
+            f"共 {len(files)} 个 .mca，含 {sum(f.get('present', 0) for f in selected_files)} 个已生成区块")
+
+    def _save_region_select_all(self):
+        self.save_region_map.select_all()
+
+    def _save_region_invert(self):
+        self.save_region_map.invert_selection()
+
+    def _save_region_clear(self):
+        self.save_region_map.clear_selection()
+
+    def _save_import_region(self):
+        idx = self.save_region_combo.currentIndex()
+        if idx < 0:
+            QMessageBox.information(self, "提示", "请先选择一个世界与维度。")
+            return
+        data = self.save_region_combo.currentData()
+        src, _ = QFileDialog.getOpenFileName(self, "选择要导入的区块文件", "", "区块文件 (*.mca)")
+        if not src:
+            return
+        try:
+            dest = import_region_file(self._save_world_path, data["dir"], src)
+            QMessageBox.information(self, "导入成功", f"区块已导入：{Path(dest).name}")
+            self._save_load_world()
+        except Exception as e:
+            QMessageBox.warning(self, "导入失败", str(e))
+
+    def _save_export_region(self):
+        selected = self.save_region_map.selected_files()
+        if not selected:
+            QMessageBox.information(self, "提示", "请先在地图上选择要导出的区块文件。")
+            return
+        out_dir = QFileDialog.getExistingDirectory(self, "选择导出目录")
+        if not out_dir:
+            return
+        idx = self.save_region_combo.currentIndex()
+        data = self.save_region_combo.currentData()
+        try:
+            for f in selected:
+                export_region_file(data["dir"], f["name"], out_dir)
+            QMessageBox.information(self, "导出成功", f"已导出 {len(selected)} 个区块文件到：{out_dir}")
+        except Exception as e:
+            QMessageBox.warning(self, "导出失败", str(e))
+
+    def _save_browse_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "选择 .minecraft 目录", self.minecraft_dir)
+        if d:
+            self.minecraft_dir = d
+            CONFIG["minecraft_dir"] = d
+            save_config()
+            self.save_dir_label.setText(_saves_label(d))
+            self._save_refresh_worlds()
+
+    # ---------- 设置页辅助 ----------
+    def _settings_card(self, title_text):
+        card = QFrame()
+        card.setObjectName("settingsCard")
+        card_bg = card_surface_bg()
+        # 科技感：未启用背景时给卡片加一层微弱的顶部亮边，像座舱面板
+        top_edge = "rgba(255,255,255,18)" if _is_dark_theme() else "rgba(255,255,255,70)"
+        card.setStyleSheet(f"""
+            QFrame {{
+                background: {card_bg};
+                border: 1px solid {BORDER_COLOR};
+                border-top: 1px solid {top_edge};
+                border-radius: {RADIUS_MD}px;
+            }}
+        """)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(22, 18, 22, 20)
+        lay.setSpacing(14)
+        t = QLabel(title_text)
+        t.setStyleSheet(f"font-size: 14px; font-weight: bold; color: {TEXT_PRIMARY}; font-family: {FONT_UI};")
+        lay.addWidget(t)
+        return card, lay
+
+    def _save_btn(self, text, handler=None):
+        b = QPushButton(text)
+        b.setFixedHeight(32)
+        b.setCursor(QCursor(Qt.PointingHandCursor))
+        b.setStyleSheet(f"""
+            QPushButton {{ background: {card_surface_bg()}; color: {TEXT_PRIMARY};
+                border: 1px solid {BORDER_COLOR}; border-radius: 8px;
+                padding: 0 14px; font-size: 12px; }}
+            QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; color: {PRIMARY_COLOR};
+                background: {NAV_SELECTED}; }}
+            QPushButton:pressed {{ background: {NAV_HOVER}; }}
+        """)
+        if handler:
+            b.clicked.connect(handler)
+        return b
+
+    def _settings_chip(self, text, checked=False):
+        b = QPushButton(text)
+        b.setCheckable(True)
+        b.setChecked(checked)
+        b.setFixedHeight(30)
+        b.setCursor(QCursor(Qt.PointingHandCursor))
+        b.setStyleSheet(f"""
+            QPushButton {{
+                background: {card_surface_bg()}; color: {TEXT_PRIMARY};
+                border: 1px solid {BORDER_COLOR}; border-radius: 6px;
+                padding: 0 14px; font-size: 12px;
+            }}
+            QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; color: {PRIMARY_COLOR}; }}
+            QPushButton:checked {{
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {PRIMARY_COLOR}, stop:1 {PRIMARY_HOVER}); color: white; border: 1px solid {PRIMARY_COLOR};
+            }}
+        """)
+        return b
+
+    def _settings_combo_row(self, lay, label_text, options, current, key, cast=int):
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        lb = QLabel(label_text)
+        lb.setFixedWidth(92)
+        lb.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY};")
+        row.addWidget(lb)
+        combo = QComboBox()
+        combo.setFixedHeight(30)
+        combo.setFixedWidth(200)
+        combo.setStyleSheet(f"""
+            QComboBox {{
+                border: 1px solid {BORDER_COLOR}; border-radius: 8px;
+                padding: 2px 8px; background: {card_surface_bg()};
+                font-size: 12px; color: {TEXT_PRIMARY};
+            }}
+            QComboBox QAbstractItemView {{
+                background: {overlay_surface_bg()}; color: {TEXT_PRIMARY};
+                selection-background-color: {PRIMARY_COLOR};
+                selection-color: white;
+                border: 1px solid {BORDER_COLOR};
+            }}
+        """)
+        for val, text in options:
+            combo.addItem(text, val)
+        idx = combo.findData(current)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+
+        def on_change(_i=None):
+            try:
+                CONFIG[key] = cast(combo.currentData())
+                save_config()
+                if str(key).startswith("bg_"):
+                    self._bg_widget.refresh()
+                    self._refresh_panel_style()
+            except Exception:
+                pass
+
+        combo.currentIndexChanged.connect(on_change)
+        row.addWidget(combo)
+        row.addStretch()
+        lay.addLayout(row)
+        return combo
+
+    def _settings_check(self, lay, text, checked, key):
+        cb = QCheckBox(text)
+        cb.setChecked(bool(checked))
+        cb.setCursor(QCursor(Qt.PointingHandCursor))
+        cb.setStyleSheet(f"""
+            QCheckBox {{ spacing: 8px; font-size: 12px; color: {TEXT_PRIMARY}; background: transparent; }}
+            QCheckBox::indicator {{
+                width: 16px; height: 16px; border: 1px solid {BORDER_COLOR};
+                border-radius: 3px; background: {card_surface_bg()};
+            }}
+            QCheckBox::indicator:hover {{ border: 1px solid {PRIMARY_COLOR}; }}
+            QCheckBox::indicator:checked {{
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {PRIMARY_COLOR}, stop:1 {PRIMARY_HOVER}); border: 1px solid {PRIMARY_COLOR};
+            }}
+        """)
+
+        def on_toggle(v):
+            CONFIG[key] = bool(v)
+            save_config()
+            if str(key).startswith("bg_"):
+                self._bg_widget.refresh()
+                self._refresh_panel_style()
+
+        cb.toggled.connect(on_toggle)
+        lay.addWidget(cb)
+        return cb
+
+    def _settings_text_row(self, lay, label_text, current, key, placeholder="", cast=str):
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        lb = QLabel(label_text)
+        lb.setFixedWidth(92)
+        lb.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY};")
+        row.addWidget(lb)
+        edit = QLineEdit()
+        edit.setText(str(current or ""))
+        edit.setPlaceholderText(placeholder)
+        edit.setFixedHeight(30)
+        edit.setStyleSheet(f"""
+            QLineEdit {{ border: 1px solid {BORDER_COLOR}; border-radius: 8px; padding: 0 10px;
+                background: {card_surface_bg()}; color: {TEXT_PRIMARY}; font-size: 12px; }}
+            QLineEdit:focus {{ border: 1px solid {PRIMARY_COLOR}; }}
+        """)
+
+        def on_commit():
+            try:
+                CONFIG[key] = cast(edit.text().strip())
+                save_config()
+            except Exception:
+                pass
+
+        edit.editingFinished.connect(on_commit)
+        row.addWidget(edit, 1)
+        lay.addLayout(row)
+        return edit
+
+    def _settings_spin_row(self, lay, label_text, current, key, lo, hi, suffix=""):
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        lb = QLabel(label_text)
+        lb.setFixedWidth(92)
+        lb.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY};")
+        row.addWidget(lb)
+        spin = QSpinBox()
+        spin.setRange(lo, hi)
+        spin.setValue(max(lo, min(hi, int(current or lo))))
+        spin.setSuffix(suffix)
+        spin.setFixedHeight(30)
+        spin.setFixedWidth(160)
+        spin.setStyleSheet(f"""
+            QSpinBox {{ border: 1px solid {BORDER_COLOR}; border-radius: 8px; padding: 0 8px;
+                background: {card_surface_bg()}; color: {TEXT_PRIMARY}; font-size: 12px; }}
+        """)
+
+        def on_change(v):
+            CONFIG[key] = int(v)
+            save_config()
+
+        spin.valueChanged.connect(on_change)
+        row.addWidget(spin)
+        row.addStretch()
+        lay.addLayout(row)
+        return spin
+
+    def _show_settings(self):
+        """设置页：外观（主题/主题色）+ 下载设置 + 游戏目录"""
+        self._clear_results()
+
+        page = QWidget()
+        page.setStyleSheet(f"background: {container_bg()};")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(32, 26, 32, 26)
+        layout.setSpacing(14)
+
+        title = QLabel("设置")
+        title.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {TEXT_PRIMARY};")
+        layout.addWidget(title)
+
+        # ---------- 外观 ----------
+        card, cl = self._settings_card("外观")
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        lb = QLabel("主题")
+        lb.setFixedWidth(92)
+        lb.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY};")
+        row.addWidget(lb)
+        theme_row = QHBoxLayout()
+        theme_row.setSpacing(8)
+        cur_theme = CONFIG.get("theme", "tech")
+        for key, text in (("tech", "深空科技"), ("dark", "深色"), ("light", "浅色")):
+            b = self._settings_chip(text, key == cur_theme)
+            b.clicked.connect(lambda _=False, k=key: self._set_theme(k))
+            theme_row.addWidget(b)
+        theme_row.addStretch()
+        row.addLayout(theme_row)
+        cl.addLayout(row)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        lb2 = QLabel("主题色")
+        lb2.setFixedWidth(92)
+        lb2.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY};")
+        row2.addWidget(lb2)
+        accent_row = QHBoxLayout()
+        accent_row.setSpacing(8)
+        cur_accent = CONFIG.get("accent", "blue")
+        accent_names = {"cyan": "青", "blue": "蓝", "green": "绿", "purple": "紫", "orange": "橙", "pink": "粉"}
+        for key, text in accent_names.items():
+            b = self._settings_chip(text, key == cur_accent)
+            b.setFixedWidth(44)
+            b.clicked.connect(lambda _=False, k=key: self._set_accent(k))
+            accent_row.addWidget(b)
+        accent_row.addStretch()
+        row2.addLayout(accent_row)
+        cl.addLayout(row2)
+
+        tip = QLabel("切换主题会重新载入界面（下载中的任务会中断，建议空闲时切换）")
+        tip.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+        cl.addWidget(tip)
+        layout.addWidget(card)
+
+        # ---------- 自定义背景图 ----------
+        card_bg, cbg = self._settings_card("自定义背景图")
+        bg_check = self._settings_check(cbg, "启用自定义背景图", CONFIG.get("bg_enabled", False), "bg_enabled")
+
+        def _on_bg_toggle(v):
+            CONFIG["bg_enabled"] = bool(v)
+            save_config()
+            if hasattr(self, "_bg_widget"):
+                self._bg_widget.refresh()
+            self._refresh_panel_style()
+        bg_check.toggled.connect(_on_bg_toggle)
+
+        bg_row = QHBoxLayout()
+        bg_row.setSpacing(10)
+        bg_lb = QLabel("背景图片")
+        bg_lb.setFixedWidth(92)
+        bg_lb.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY};")
+        bg_row.addWidget(bg_lb)
+        bg_path = QLabel(Path(CONFIG["bg_image"]).name if CONFIG.get("bg_image") else "未选择")
+        bg_path.setStyleSheet(f"font-size: 12px; color: {TEXT_SECONDARY};")
+        bg_row.addWidget(bg_path, 1)
+
+        def _choose_bg():
+            path, _ = QFileDialog.getOpenFileName(
+                self, "选择背景图片", "", "图片文件 (*.png *.jpg *.jpeg *.webp *.bmp)")
+            if path:
+                CONFIG["bg_image"] = path
+                CONFIG["bg_enabled"] = True
+                save_config()
+                bg_path.setText(Path(path).name)
+                bg_check.setChecked(True)
+                if hasattr(self, "_bg_widget"):
+                    self._bg_widget.refresh()
+                self._refresh_panel_style()
+
+        def _clear_bg():
+            CONFIG["bg_image"] = ""
+            CONFIG["bg_enabled"] = False
+            save_config()
+            bg_path.setText("未选择")
+            bg_check.setChecked(False)
+            if hasattr(self, "_bg_widget"):
+                self._bg_widget.refresh()
+            self._refresh_panel_style()
+
+        choose_btn = QPushButton("浏览…")
+        choose_btn.setFixedHeight(30)
+        choose_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        choose_btn.setStyleSheet(f"""
+            QPushButton {{ background: {card_surface_bg()}; color: {PRIMARY_COLOR}; border: 1px solid {BORDER_COLOR};
+                border-radius: 8px; padding: 0 14px; font-size: 12px; }}
+            QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; }}
+        """)
+        choose_btn.clicked.connect(_choose_bg)
+        clear_btn = QPushButton("清除")
+        clear_btn.setFixedHeight(30)
+        clear_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        clear_btn.setStyleSheet(f"""
+            QPushButton {{ background: {card_surface_bg()}; color: {TEXT_SECONDARY}; border: 1px solid {BORDER_COLOR};
+                border-radius: 8px; padding: 0 14px; font-size: 12px; }}
+            QPushButton:hover {{ border: 1px solid {TEXT_SECONDARY}; }}
+        """)
+        clear_btn.clicked.connect(_clear_bg)
+        bg_row.addWidget(choose_btn)
+        bg_row.addWidget(clear_btn)
+        cbg.addLayout(bg_row)
+
+        self._settings_combo_row(
+            cbg, "背景不透明度",
+            [(0.15, "15%（较淡）"), (0.25, "25%"), (0.35, "35%（推荐）"),
+             (0.5, "50%"), (0.65, "65%（较浓）")],
+            float(CONFIG.get("bg_opacity", 0.35) or 0.35), "bg_opacity", cast=float)
+        self._settings_combo_row(
+            cbg, "填充方式",
+            [("cover", "封面裁切（铺满，推荐）"), ("contain", "完整适应（留白）"),
+             ("stretch", "拉伸填满（不变形保护）")],
+            str(CONFIG.get("bg_mode", "cover") or "cover"), "bg_mode", cast=str)
+        self._settings_combo_row(
+            cbg, "背景压暗",
+            [(0.0, "不压暗"), (0.15, "15%（轻微）"), (0.25, "25%（推荐）"),
+             (0.35, "35%"), (0.5, "50%（较暗）")],
+            float(CONFIG.get("bg_scrim", 0.25) or 0.25), "bg_scrim", cast=float)
+        layout.addWidget(card_bg)
+
+        # ---------- 下载设置 ----------
+        card2, cl2 = self._settings_card("下载设置")
+        self._settings_combo_row(
+            cl2, "并发线程",
+            [(8, "8 线程（省带宽）"), (16, "16 线程（推荐）"),
+             (24, "24 线程（较快）"), (32, "32 线程（最快）")],
+            int(CONFIG.get("asset_threads", 24) or 24), "asset_threads", int)
+        self._settings_combo_row(
+            cl2, "单文件分片",
+            [(4, "4 段（保守）"), (8, "8 段（推荐）"),
+             (12, "12 段（较快）"), (16, "16 段（极限）")],
+            cfg_int("dl_segments", 8, 1, 16), "dl_segments", int)
+        # 内存方案：自动按整机智能推荐 / 手动固定档位
+        mem_mode_row = QHBoxLayout()
+        mem_mode_row.setSpacing(10)
+        mem_mode_lb = QLabel("内存方案")
+        mem_mode_lb.setFixedWidth(92)
+        mem_mode_lb.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY};")
+        mem_mode_row.addWidget(mem_mode_lb)
+        mem_mode_combo = QComboBox()
+        mem_mode_combo.setFixedHeight(30)
+        mem_mode_combo.setFixedWidth(200)
+        mem_mode_combo.setStyleSheet(f"""
+            QComboBox {{ border: 1px solid {BORDER_COLOR}; border-radius: 8px; padding: 2px 8px;
+                background: {card_surface_bg()}; font-size: 12px; color: {TEXT_PRIMARY}; }}
+            QComboBox QAbstractItemView {{ background: {overlay_surface_bg()}; color: {TEXT_PRIMARY};
+                selection-background-color: {PRIMARY_COLOR}; selection-color: white;
+                border: 1px solid {BORDER_COLOR}; }}
+        """)
+        mem_mode_combo.addItem("自动（按整机内存推荐）", "auto")
+        mem_mode_combo.addItem("手动（固定档位）", "manual")
+        if CONFIG.get("memory_mode", "auto") == "manual":
+            mem_mode_combo.setCurrentIndex(1)
+        mem_mode_row.addWidget(mem_mode_combo)
+        mem_mode_row.addStretch()
+        cl2.addLayout(mem_mode_row)
+
+        mem_tier_combo = self._settings_combo_row(
+            cl2, "内存上限",
+            [(1024, "1 GB（低内存机）"), (1536, "1.5 GB"), (2048, "2 GB"),
+             (3072, "3 GB"), (4096, "4 GB"), (6144, "6 GB"), (8192, "8 GB")],
+            cfg_int("memory_mb", 2048, 512, 16384), "memory_mb", int)
+
+        mem_tip = QLabel("")
+        mem_tip.setWordWrap(True)
+        mem_tip.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+        cl2.addWidget(mem_tip)
+
+        def _refresh_mem_tip():
+            auto = CONFIG.get("memory_mode", "auto") == "auto"
+            mem_tier_combo.setEnabled(not auto)
+            if auto:
+                total = detect_physical_memory_mb()
+                rec = recommend_memory_mb(total)
+                mem_tip.setText(f"智能推荐 {rec} MB（整机约 {round(total / 1024, 1)} GB，已为系统预留约 1.5 GB）")
+            else:
+                mem_tip.setText("手动模式：固定使用所选内存档位，不再按整机自动调整。")
+
+        def _on_mem_mode(_i=None):
+            CONFIG["memory_mode"] = str(mem_mode_combo.currentData())
+            save_config()
+            _refresh_mem_tip()
+
+        mem_mode_combo.currentIndexChanged.connect(_on_mem_mode)
+        _refresh_mem_tip()
+
+        self._settings_combo_row(
+            cl2, "下载限速",
+            [(0, "不限速（推荐）"), (512, "512 KB/s（省带宽）"),
+             (1024, "1 MB/s"), (2048, "2 MB/s"), (4096, "4 MB/s")],
+            cfg_int("speed_limit_kbps", 0, 0, 100000), "speed_limit_kbps", int)
+        self._settings_combo_row(
+            cl2, "下载源",
+            [("auto", "自动选择（智能测速）"), ("mirror", "国内镜像优先"),
+             ("official", "官方源优先")],
+            CONFIG.get("source_mode", "auto"), "source_mode", str)
+        self._settings_check(
+            cl2, "下载完整资源（依赖库、音效、语言文件，关闭后需 PCL 补全）",
+            CONFIG.get("download_assets", True), "download_assets")
+        self._settings_combo_row(
+            cl2, "默认加载器",
+            [("vanilla", "原版（不装加载器）"), ("fabric", "Fabric"), ("forge", "Forge"),
+             ("neoforge", "NeoForge"), ("quilt", "Quilt")],
+            CONFIG.get("default_loader", "vanilla"), "default_loader", str)
+        self._settings_combo_row(
+            cl2, "失败重试",
+            [(1, "1 次（不重试）"), (2, "2 次（推荐）"), (3, "3 次（更稳）")],
+            cfg_int("retries", 2, 1, 3), "retries", int)
+        self._settings_combo_row(
+            cl2, "连接超时",
+            [(5, "5 秒"), (8, "8 秒（推荐）"), (12, "12 秒（弱网）")],
+            cfg_int("connect_timeout", 8, 3, 30), "connect_timeout", int)
+        self._settings_check(
+            cl2, "下载后校验资源完整性（SHA1，损坏自动重下）",
+            CONFIG.get("verify_assets", True), "verify_assets")
+        self._settings_check(
+            cl2, "启动时后台预加载版本清单与热门资源（关闭则切页时临时拉取）",
+            CONFIG.get("preload_on_start", True), "preload_on_start")
+        layout.addWidget(card2)
+
+        # ---------- 启动自定义 ----------
+        card_l, cl_l = self._settings_card("启动自定义")
+
+        # 窗口比例预设：选择后回填宽高
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(10)
+        preset_lb = QLabel("窗口比例")
+        preset_lb.setFixedWidth(92)
+        preset_lb.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY};")
+        preset_row.addWidget(preset_lb)
+        self._preset_combo = QComboBox()
+        self._preset_combo.setFixedHeight(30)
+        self._preset_combo.setFixedWidth(200)
+        self._preset_combo.setStyleSheet(f"""
+            QComboBox {{ border: 1px solid {BORDER_COLOR}; border-radius: 8px; padding: 2px 8px;
+                background: {card_surface_bg()}; font-size: 12px; color: {TEXT_PRIMARY}; }}
+            QComboBox QAbstractItemView {{ background: {overlay_surface_bg()}; color: {TEXT_PRIMARY};
+                selection-background-color: {PRIMARY_COLOR}; selection-color: white;
+                border: 1px solid {BORDER_COLOR}; }}
+        """)
+        PRESETS = [
+            (854, 480, "854×480（16:9 标准）"),
+            (1280, 720, "1280×720（720p）"),
+            (1600, 900, "1600×900（高清）"),
+            (1024, 768, "1024×768（4:3）"),
+            (1280, 800, "1280×800（宽屏）"),
+        ]
+        for w, h, t in PRESETS:
+            self._preset_combo.addItem(t, (w, h))
+        preset_row.addWidget(self._preset_combo)
+        preset_row.addStretch()
+        cl_l.addLayout(preset_row)
+
+        self._width_spin = self._settings_spin_row(
+            cl_l, "游戏宽度", cfg_int("game_width", 854, 320, 7680),
+            "game_width", 320, 7680, " px")
+        self._height_spin = self._settings_spin_row(
+            cl_l, "游戏高度", cfg_int("game_height", 480, 240, 4320),
+            "game_height", 240, 4320, " px")
+
+        def _apply_preset(_i=None):
+            wh = self._preset_combo.currentData()
+            if not wh:
+                return
+            w, h = int(wh[0]), int(wh[1])
+            CONFIG["game_width"] = w
+            CONFIG["game_height"] = h
+            save_config()
+            self._width_spin.setValue(w)
+            self._height_spin.setValue(h)
+
+        self._preset_combo.currentIndexChanged.connect(_apply_preset)
+        self._settings_text_row(
+            cl_l, "附加 JVM", CONFIG.get("jvm_extra", ""), "jvm_extra",
+            "例：-Djava.net.preferIPv4Stack=true（留空则不附加）")
+        self._settings_check(
+            cl_l, "游戏启动成功后自动关闭启动器",
+            CONFIG.get("close_on_launch", False), "close_on_launch")
+        launch_tip = QLabel("附加 JVM 参数会追加在低内存 / G1GC 参数之后；-cp、-classpath、-jar 会被自动忽略以防覆盖启动链路。")
+        launch_tip.setWordWrap(True)
+        launch_tip.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+        cl_l.addWidget(launch_tip)
+        layout.addWidget(card_l)
+
+        # ---------- 游戏目录 ----------
+        card3, cl3 = self._settings_card("游戏目录")
+        dir_label = QLabel(f"当前 .minecraft 目录：\n{self.minecraft_dir}")
+        dir_label.setStyleSheet(f"font-size: 12px; color: {TEXT_SECONDARY};")
+        dir_label.setWordWrap(True)
+        cl3.addWidget(dir_label)
+
+        btn_row = QHBoxLayout()
+        choose_btn = QPushButton("选择 .minecraft 目录")
+        choose_btn.setFixedHeight(32)
+        choose_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR}); color: white; border: none;
+                border-radius: 8px; padding: 0 16px; font-size: 12px;
+            }}
+            QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
+        """)
+        choose_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        choose_btn.clicked.connect(self._choose_dir)
+        btn_row.addWidget(choose_btn)
+
+        auto_btn = QPushButton("自动检测")
+        auto_btn.setFixedHeight(32)
+        auto_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {card_surface_bg()}; color: {PRIMARY_COLOR};
+                border: 1px solid {PRIMARY_COLOR};
+                border-radius: 4px; padding: 0 16px; font-size: 12px;
+            }}
+            QPushButton:hover {{ background: {NAV_SELECTED}; }}
+        """)
+        auto_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        auto_btn.clicked.connect(self._auto_detect)
+        btn_row.addWidget(auto_btn)
+        btn_row.addStretch()
+        cl3.addLayout(btn_row)
+
+        info = QLabel(
+            "版本隔离说明：\n"
+            "• 在上方版本下拉框选择特定版本后，下载的文件将放入该版本的独立目录\n"
+            "  （如 versions/1.20.1/mods/），与 PCL2 版本隔离完全兼容\n"
+            "• 选择「全局」则下载到 .minecraft 根目录下对应文件夹\n"
+            "• PCL2 本身的下载和启动功能不受影响"
+        )
+        info.setStyleSheet(f"font-size: 12px; color: {TEXT_SECONDARY}; line-height: 1.5;")
+        info.setWordWrap(True)
+        cl3.addWidget(info)
+        layout.addWidget(card3)
+
+        # ---------- 缓存与占用 ----------
+        card4, cl4 = self._settings_card("缓存与占用")
+        self._space_label = QLabel("统计中…")
+        self._space_label.setWordWrap(True)
+        self._space_label.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY}; line-height: 1.5;")
+        cl4.addWidget(self._space_label)
+        cache_note = QLabel("资源图标缓存在本地，可离线显示；清除后下次浏览需重新下载图标。临时文件是未完成下载的残留，可安全清理。")
+        cache_note.setWordWrap(True)
+        cache_note.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+        cl4.addWidget(cache_note)
+        cache_row = QHBoxLayout()
+        outline_btn = f"""
+            QPushButton {{
+                background: {card_surface_bg()}; color: {PRIMARY_COLOR};
+                border: 1px solid {PRIMARY_COLOR};
+                border-radius: 4px; padding: 0 16px; font-size: 12px;
+            }}
+            QPushButton:hover {{ background: {NAV_SELECTED}; }}
+        """
+        clear_btn = QPushButton("清除图标缓存")
+        clear_btn.setFixedHeight(32)
+        clear_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        clear_btn.setStyleSheet(outline_btn)
+        clear_btn.clicked.connect(self._clear_icon_cache)
+        tmp_btn = QPushButton("清理下载临时文件")
+        tmp_btn.setFixedHeight(32)
+        tmp_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        tmp_btn.setStyleSheet(outline_btn)
+        tmp_btn.clicked.connect(self._clean_tmp_files)
+        cache_row.addWidget(clear_btn)
+        cache_row.addWidget(tmp_btn)
+        cache_row.addStretch()
+        cl4.addLayout(cache_row)
+        layout.addWidget(card4)
+        self._refresh_space_overview()
+
+        # ---------- 关于与更新 ----------
+        card_u, cl_u = self._settings_card("关于与更新")
+        ver_label = QLabel(f"当前版本：{APP_VERSION}")
+        ver_label.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {TEXT_PRIMARY};")
+        cl_u.addWidget(ver_label)
+
+        # Java 运行环境检测
+        _java = find_java_executable()
+        java_label = QLabel(f"Java：{_java}" if _java else "Java：未检测到（启动游戏前会自动下载内置运行时）")
+        java_label.setWordWrap(True)
+        java_label.setStyleSheet(f"font-size: 12px; color: {TEXT_SECONDARY};")
+        cl_u.addWidget(java_label)
+
+        log_row = QHBoxLayout()
+        log_btn = QPushButton("查看启动日志")
+        log_btn.setFixedHeight(32)
+        log_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        log_btn.setStyleSheet(f"""
+            QPushButton {{ background: {card_surface_bg()}; color: {PRIMARY_COLOR};
+                border: 1px solid {BORDER_COLOR}; border-radius: 4px;
+                padding: 0 16px; font-size: 12px; }}
+            QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; }}
+        """)
+        log_btn.clicked.connect(self._open_launcher_log)
+        log_row.addWidget(log_btn)
+        log_row.addStretch()
+        cl_u.addLayout(log_row)
+
+        self._settings_text_row(
+            cl_u, "更新仓库", CONFIG.get("update_repo", ""), "update_repo",
+            "GitHub 仓库 owner/name，例如 myname/PCLDownloader")
+        self._update_status_label = QLabel("尚未检查更新")
+        self._update_status_label.setStyleSheet(f"font-size: 12px; color: {TEXT_SECONDARY};")
+        cl_u.addWidget(self._update_status_label)
+        upd_row = QHBoxLayout()
+        check_btn = QPushButton("检查更新")
+        check_btn.setFixedHeight(32)
+        check_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        check_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR});
+                color: white; border: none; border-radius: 8px; padding: 0 16px; font-size: 12px;
+            }}
+            QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
+        """)
+        check_btn.clicked.connect(lambda: self._check_updates(auto=False))
+        upd_row.addWidget(check_btn)
+        upd_row.addStretch()
+        cl_u.addLayout(upd_row)
+        upd_tip = QLabel("更新通过 GitHub Releases 检查：Release 标签版本号高于当前版本时，下载附件 EXE 并在退出后自动覆盖重启。")
+        upd_tip.setWordWrap(True)
+        upd_tip.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+        cl_u.addWidget(upd_tip)
+        layout.addWidget(card_u)
+
+        foot = QLabel("以上设置均自动保存，下次打开程序时保留")
+        foot.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+        layout.addWidget(foot)
+        layout.addStretch()
+
+        self.results_layout.addWidget(page)
+        self.results_layout.addStretch()
+        self._fade_in()
+
+    def _set_theme(self, key):
+        if CONFIG.get("theme") == key:
+            return
+        CONFIG["theme"] = key
+        save_config()
+        self._restart_for_theme()
+
+    def _set_accent(self, key):
+        if CONFIG.get("accent") == key:
+            return
+        CONFIG["accent"] = key
+        save_config()
+        self._restart_for_theme()
+
+    def _restart_for_theme(self):
+        """应用主题：按新配色重建窗口，并保留当前页面与窗口尺寸。"""
+        try:
+            apply_theme()
+            self._keep_http_session = True
+            geo = self.geometry()
+            was_max = self.isMaximized()
+            current_page = self.current_page
+            new_win = PCLDownloader()
+            new_win._first_shown = True
+            new_win._switch_page(current_page)
+            if was_max:
+                new_win.showMaximized()
+            else:
+                new_win.setGeometry(geo)
+                new_win.show()
+            self.close()
+            self.deleteLater()
+        except Exception as e:
+            QMessageBox.warning(self, "提示", f"应用主题失败：{e}")
+
+    def _choose_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "选择 .minecraft 目录", self.minecraft_dir)
+        if d:
+            self.minecraft_dir = d
+            CONFIG["minecraft_dir"] = d
+            save_config()
+            self.dir_label.setText(f"目录：{d}")
+            self._load_versions()
+            self._show_settings()
+
+    def _auto_detect(self):
+        self.minecraft_dir = self._detect_minecraft_dir()
+        CONFIG["minecraft_dir"] = self.minecraft_dir
+        save_config()
+        self.dir_label.setText(f"目录：{self.minecraft_dir}")
+        self._load_versions()
+        self._show_settings()
+        QMessageBox.information(self, "自动检测", f"已检测到目录：\n{self.minecraft_dir}")
+
+    def _clear_icon_cache(self):
+        try:
+            count = 0
+            if ICON_CACHE_DIR.exists():
+                for f in ICON_CACHE_DIR.iterdir():
+                    try:
+                        if f.is_file():
+                            f.unlink()
+                            count += 1
+                    except Exception:
+                        pass
+            QMessageBox.information(self, "缓存", f"已清除 {count} 个缓存图标。")
+        except Exception as e:
+            QMessageBox.warning(self, "缓存", f"清除失败：{e}")
+
+    def _install_local_file(self):
+        """把本地模组 / 资源包文件直接装入当前版本对应的资源目录。"""
+        try:
+            if self.current_page not in ("MOD", "光影", "材质包", "整合包"):
+                QMessageBox.information(self, "本地安装", "请先进入 MOD / 光影 / 材质包 / 整合包页面。")
+                return
+            path, _ = QFileDialog.getOpenFileName(
+                self, "选择要安装的本地文件", "",
+                "模组与资源包 (*.jar *.zip *.mrpack *.pack.mcmeta *.json);;所有文件 (*.*)")
+            if not path:
+                return
+            src = Path(path)
+            if not src.exists():
+                QMessageBox.warning(self, "本地安装", "所选文件不存在。")
+                return
+            save_dir = Path(self._get_download_dir())
+            save_dir.mkdir(parents=True, exist_ok=True)
+            dest = save_dir / src.name
+            if dest.exists():
+                ans = QMessageBox.question(
+                    self, "覆盖确认",
+                    f"目标位置已存在同名文件：\n{dest}\n\n是否覆盖？",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if ans != QMessageBox.Yes:
+                    return
+            shutil.copy2(src, dest)
+            note = "启动对应版本后即可在游戏内生效。"
+            if src.suffix.lower() == ".mrpack":
+                note = "整合包已暂存到 modpacks 目录；mrpack 需在游戏内或整合包导入流程中完成安装。"
+            QMessageBox.information(self, "本地安装", f"已安装到：\n{dest}\n\n{note}")
+        except Exception as e:
+            QMessageBox.warning(self, "本地安装", f"安装失败：{e}")
+
+    def _tmp_files(self):
+        """收集 .minecraft 下未完成下载的 .part / .parts 临时文件。"""
+        root = Path(self.minecraft_dir)
+        files = []
+        try:
+            if root.exists():
+                files.extend(f for f in root.rglob("*.part") if f.is_file())
+                for d in root.glob("*.parts"):
+                    if d.is_dir():
+                        files.extend(p for p in d.rglob("*.part") if p.is_file())
+        except Exception:
+            pass
+        size = 0
+        for f in files:
+            try:
+                size += f.stat().st_size
+            except Exception:
+                pass
+        return files, size
+
+    def _space_breakdown(self):
+        root = Path(self.minecraft_dir)
+        label_map = {"mods": "MOD", "shaderpacks": "光影", "resourcepacks": "材质包",
+                     "screenshots": "截图", "saves": "存档"}
+        parts = {"已下载版本": dir_size(root / "versions") if (root / "versions").is_dir() else 0}
+        for sub, name in label_map.items():
+            d = root / sub
+            parts[name] = dir_size(d) if d.is_dir() else 0
+        parts["图标缓存"] = dir_size(ICON_CACHE_DIR) if ICON_CACHE_DIR.exists() else 0
+        _files, tmp_size = self._tmp_files()
+        parts["未完成下载临时文件"] = tmp_size
+        return parts
+
+    def _refresh_space_overview(self):
+        try:
+            parts = self._space_breakdown()
+            lines = [f"{name}：{human_size(size)}" for name, size in parts.items() if size > 0]
+            total = sum(parts.values())
+            text = "本目录占用：" + human_size(total) + "\n" + "　".join(lines)
+            if hasattr(self, "_space_label"):
+                self._space_label.setText(text)
+        except Exception:
+            pass
+
+    def _clean_tmp_files(self):
+        try:
+            files, size = self._tmp_files()
+            if not files:
+                QMessageBox.information(self, "临时文件", "没有发现未完成下载的临时文件。")
+                return
+            ans = QMessageBox.question(
+                self, "清理临时文件",
+                f"发现 {len(files)} 个未完成下载的临时文件（共 {human_size(size)}）。\n删除后不影响已安装的版本与 MOD，确定清理吗？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ans != QMessageBox.Yes:
+                return
+            removed = 0
+            for f in files:
+                try:
+                    f.unlink()
+                    removed += 1
+                except Exception:
+                    pass
+            # 清理空的 .parts 目录
+            root = Path(self.minecraft_dir)
+            try:
+                for d in root.glob("*.parts"):
+                    if d.is_dir() and not any(d.iterdir()):
+                        d.rmdir()
+            except Exception:
+                pass
+            self._refresh_space_overview()
+            QMessageBox.information(self, "临时文件", f"已清理 {removed} 个临时文件，释放 {human_size(size)}。")
+        except Exception as e:
+            QMessageBox.warning(self, "临时文件", f"清理失败：{e}")
+
+    def _open_launcher_log(self):
+        """用系统默认程序打开最新的启动日志；没有则回退到错误日志。"""
+        try:
+            candidates = []
+            versions = Path(self.minecraft_dir) / "versions"
+            if versions.is_dir():
+                logs = sorted(versions.glob("*/launcher.log"),
+                              key=lambda p: p.stat().st_mtime, reverse=True)
+                candidates.extend(logs)
+            app_dir = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+            candidates.append(app_dir / "PCL下载器_error.log")
+            for c in candidates:
+                if c.exists():
+                    QDesktopServices.openUrl(QUrl.fromLocalFile(str(c)))
+                    return
+            QMessageBox.information(self, "日志", "暂时还没有启动日志，启动一次游戏后即可生成。")
+        except Exception as e:
+            QMessageBox.warning(self, "日志", f"无法打开日志：{e}")
+
+    def _clear_results(self):
+        self._stop_loading_anim()
+        while self.results_layout.count():
+            item = self.results_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+    def _on_filter_changed(self):
+        """筛选条件变化后自动重新搜索，避免用户还需要手动点搜索按钮。"""
+        if self.current_page in ("启动", "游戏版本", "账号", "存档", "设置", "截图", "版本管理"):
+            return
+        self._do_search()
+
+    def _do_search(self):
+        query = self.search_input.text().strip()
+        if self.current_page in ("启动", "游戏版本", "账号", "存档", "设置", "截图", "版本管理"):
+            return
+
+        res_type = RESOURCE_TYPES.get(self.current_page, "mod")
+        mc_ver = self.mc_version_combo.currentData() or ""
+        loader = self.loader_combo.currentData() or ""
+        key = (self.current_page, query, mc_ver, loader)
+        self._search_key = key
+
+        # 快路径：无关键词、无筛选时直接吃启动预加载的热门缓存（秒开，不再等网络）
+        cached = PRELOAD.get("hits", {}).get(self.current_page)
+        if cached and not query and not mc_ver and not loader:
+            self._search_loading = False
+            self.search_btn.setEnabled(True)
+            self._show_results(cached)
+            try:
+                self.download_status_label.setText("热门资源来自预加载缓存")
+            except Exception:
+                pass
+            return
+
+        # 快路径二：同一组参数 10 分钟内复用上次结果（切回页面不用重搜）
+        recent = SEARCH_CACHE.get(key)
+        if recent and (time.time() - recent[0]) < SEARCH_CACHE_TTL:
+            self._search_loading = False
+            self.search_btn.setEnabled(True)
+            self._show_results(recent[1])
+            try:
+                self.download_status_label.setText("搜索结果来自缓存")
+            except Exception:
+                pass
+            return
+
+        self._clear_results()
+        self._show_loading("搜索中...")
+        self._fade_in()
+        self._search_loading = True
+        self.search_btn.setEnabled(False)
+
+        # 该页面已有同一组参数的请求在飞：直接"复活"这条请求，不再新建线程
+        inf = getattr(self, "_page_inflight", {}).get(self.current_page)
+        if inf is not None:
+            th = inf.get("thread")
+            if th is not None and th.isRunning() and inf.get("key", ("",))[1:] == key[1:]:
+                self._search_seq = inf["seq"]
+                self._search_key = key
+                self._search_loading = True
+                return
+            else:
+                self._page_inflight.pop(self.current_page, None)
+
+        # 代次校验：旧线程（已退休但仍可能在跑）回包后不会覆盖当前结果
+        self._inflight_key = key
+        self._search_seq = getattr(self, "_search_seq", 0) + 1
+        seq = self._search_seq
+        self._stop_thread("search_thread")
+        self.search_thread = SearchThread(query, res_type, mc_ver, loader)
+        self.search_thread.results.connect(lambda hits, s=seq: self._show_results(hits, s))
+        self.search_thread.error.connect(lambda e, s=seq: self._on_search_error(e, s))
+        self.search_thread.start()
+        if not hasattr(self, "_page_inflight"):
+            self._page_inflight = {}
+        self._page_inflight[self.current_page] = {"key": key, "seq": seq, "thread": self.search_thread}
+
+    def _on_search_error(self, msg, seq=None):
+        if getattr(self, "_closing", False):
+            return
+        if seq is not None and seq != getattr(self, "_search_seq", 0):
+            return
+        self._search_loading = False
+        try:
+            self.search_btn.setEnabled(True)
+        except Exception:
+            pass
+        self._inflight_key = None
+        try:
+            for p, inf in list(getattr(self, "_page_inflight", {}).items()):
+                if inf.get("seq") == seq:
+                    self._page_inflight.pop(p, None)
+        except Exception:
+            pass
+        self._show_error(f"搜索失败: {msg}")
+
+    def _show_results(self, hits, seq=None):
+        if getattr(self, "_closing", False):
+            return
+        if seq is not None and seq != getattr(self, "_search_seq", 0):
+            return
+        if seq is not None:
+            self._inflight_key = None
+            try:
+                for p, inf in list(getattr(self, "_page_inflight", {}).items()):
+                    if inf.get("seq") == seq:
+                        self._page_inflight.pop(p, None)
+            except Exception:
+                pass
+        self._search_loading = False
+        try:
+            self.search_btn.setEnabled(True)
+        except Exception:
+            pass
+        # 只有真实网络回包才写缓存（预加载/兜底渲染走 seq=None，不污染查询缓存）
+        if seq is not None and getattr(self, "_search_key", None):
+            try:
+                SEARCH_CACHE[self._search_key] = (time.time(), hits)
+            except Exception:
+                pass
+        self._clear_results()
+        try:
+            self.download_status_label.setText(f"已找到 {len(hits)} 个资源")
+        except Exception:
+            pass
+        if not hits:
+            empty = QLabel(
+                "未找到相关资源\n\n可换用更短的中文词，或直接输入英文关键词\n（如 sword、map、shader）"
+            )
+            empty.setAlignment(Qt.AlignCenter)
+            empty.setWordWrap(True)
+            empty.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 14px; padding: 50px 40px;")
+            self.results_layout.addWidget(empty)
+            self.results_layout.addStretch()
+            return
+
+        cards = []
+        for hit in hits:
+            card = ResourceCard(hit)
+            card.card_clicked.connect(self._open_detail)
+            self.results_layout.addWidget(card)
+            cards.append(card)
+
+            # 异步加载图标
+            icon_url = hit.get("icon_url")
+            if icon_url:
+                t = IconLoader(hit.get("project_id", ""), icon_url)
+                t.loaded.connect(lambda pid, data, c=card: self._on_icon_bytes(pid, data, c))
+                t.finished.connect(lambda t=t: self._clean_icon_thread(t))
+                self.icon_threads.append(t)
+                t.start()
+
+        self.results_layout.addStretch()
+        self._fade_in()
+        # 卡片 stagger 入场：等页面淡入启动后再开始，避免两套动画抢首帧
+        try:
+            QTimer.singleShot(120, lambda: StaggerAnimator.run(self, cards))
+        except Exception:
+            pass
+
+    def _show_error(self, msg):
+        self._clear_results()
+        err = QLabel(msg)
+        err.setAlignment(Qt.AlignCenter)
+        err.setStyleSheet("color: #E81123; font-size: 13px; padding: 60px;")
+        self.results_layout.addWidget(err)
+        self.results_layout.addStretch()
+
+    # ============ 详情页 ============
+    def _show_loading(self, text="加载中..."):
+        """科技感加载态：自绘旋转弧线 + 扫描条 + 骨架列表"""
+        self._clear_results()
+
+        load_widget = QWidget()
+        load_widget.setObjectName("loadWidget")
+        lw = QVBoxLayout(load_widget)
+        lw.setContentsMargins(0, 24, 0, 0)
+        lw.setAlignment(Qt.AlignTop)
+        lw.setSpacing(12)
+
+        # 顶部：旋转弧线 + 文案（水平排布，比居中大图标更克制）
+        head = QWidget()
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(16, 0, 16, 0)
+        hl.setSpacing(12)
+        hl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+
+        spinner = _ArcSpinner(head, size=22)
+        hl.addWidget(spinner)
+
+        tip = QLabel(text)
+        tip.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px; font-family: {FONT_UI};")
+        hl.addWidget(tip)
+        hl.addStretch()
+        lw.addWidget(head)
+
+        # 骨架行：模拟真实卡片布局，加载完成后被真实内容替换
+        skeleton = []
+        for _ in range(6):
+            sk = SkeletonRow(load_widget)
+            lw.addWidget(sk)
+            skeleton.append(sk)
+        load_widget._skeletons = skeleton
+        load_widget._spinner = spinner
+
+        self.results_layout.addWidget(load_widget)
+        self.results_layout.addStretch()
+        return load_widget
+
+    def _stop_loading_anim(self):
+        """停止骨架屏与旋转动画的定时器，避免切页后仍在后台刷新。"""
+        try:
+            for i in range(self.results_layout.count()):
+                item = self.results_layout.itemAt(i)
+                w = item.widget() if item else None
+                if w is None:
+                    continue
+                for sk in getattr(w, "_skeletons", []) or []:
+                    try:
+                        sk.stop()
+                    except Exception:
+                        pass
+                sp = getattr(w, "_spinner", None)
+                if sp is not None:
+                    try:
+                        sp.stop()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def _fade_in(self, widget=None):
+        """切页过渡：自然淡入 + 轻微上移（带首屏/尺寸保护，避免首次进入空白）"""
+        from PySide6.QtCore import QPropertyAnimation, QParallelAnimationGroup, QTimer
+        host = getattr(self, "_fx_host", None) or self.results_container
+
+        if getattr(self, "_fx_anim", None) is not None:
+            try:
+                self._fx_anim.stop()
+            except Exception:
+                pass
+            self._fx_anim = None
+        if getattr(self, "_fx_timer", None) is not None:
+            try:
+                self._fx_timer.stop()
+            except Exception:
+                pass
+            self._fx_timer = None
+
+        # 关键保护：窗口尚未显示或布局未完成时不挂动效，
+        # 否则特效会以 0 透明度/0 尺寸渲染出空白画面（首次进入白屏的根因）
+        try:
+            if not host.isVisible() or host.width() <= 2 or host.height() <= 2:
+                if host.graphicsEffect() is not None:
+                    host.setGraphicsEffect(None)
+                return
+        except Exception:
+            return
+
+        old = host.graphicsEffect()
+        if old is not None:
+            try:
+                host.setGraphicsEffect(None)
+            except Exception:
+                pass
+
+        eff = PageFadeEffect(host)
+        eff._opacity = 0.0
+        eff._dy = 10.0
+        eff._scale = 0.985
+        host.setGraphicsEffect(eff)
+
+        oanim = QPropertyAnimation(eff, b"opacity", self)
+        oanim.setDuration(DUR_NORMAL)
+        oanim.setStartValue(0.0)
+        oanim.setEndValue(1.0)
+        oanim.setEasingCurve(easing_curve(EASE_STD))
+
+        yanima = QPropertyAnimation(eff, b"dy", self)
+        yanima.setDuration(DUR_NORMAL)
+        yanima.setStartValue(10.0)
+        yanima.setEndValue(0.0)
+        yanima.setEasingCurve(easing_curve(EASE_STD))
+
+        sanim = QPropertyAnimation(eff, b"scale", self)
+        sanim.setDuration(DUR_NORMAL)
+        sanim.setStartValue(0.985)
+        sanim.setEndValue(1.0)
+        sanim.setEasingCurve(easing_curve(EASE_STD))
+
+        def _done():
+            # 动画结束必须移除特效，恢复原始渲染，防止残留半透明/缩放
+            if getattr(self, "_closing", False):
+                return
+            try:
+                if host.graphicsEffect() is eff:
+                    host.setGraphicsEffect(None)
+            except Exception:
+                pass
+
+        group = QParallelAnimationGroup(self)
+        group.addAnimation(oanim)
+        group.addAnimation(yanima)
+        group.addAnimation(sanim)
+        group.finished.connect(_done)
+        group.start()
+        self._fx_anim = group
+        # 兜底：即便动画异常中断，也要保证画面正常显示
+        fx_timer = QTimer(self)
+        fx_timer.setSingleShot(True)
+        fx_timer.timeout.connect(_done)
+        fx_timer.start(700)
+        self._fx_timer = fx_timer
+
+    def _clear_fx_effects(self, *effects):
+        for e in effects:
+            try:
+                e.deleteLater()
+            except Exception:
+                pass
+
+    def _on_icon_bytes(self, pid, data, target, size=0):
+        """在 GUI 线程把图标字节转成 QPixmap（避免在子线程创建 QPixmap 导致崩溃）"""
+        try:
+            pm = QPixmap()
+            if not pm.loadFromData(data):
+                return
+            if size:
+                pm = pm.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self._safe_set_icon(target, pm)
+        except Exception:
+            pass
+
+    def _safe_set_icon(self, target, pm):
+        """安全设置图标：目标控件可能已被删除（兼容 ResourceCard 与 QLabel）"""
+        try:
+            if target is None:
+                return
+            if hasattr(target, "set_icon"):
+                target.set_icon(pm)
+            else:
+                target.setPixmap(pm)
+        except Exception:
+            pass
+
+    def _clean_icon_thread(self, t):
+        """图标加载线程完成后从列表移除，避免内存泄漏"""
+        if t in self._detail_icon_threads:
+            try:
+                self._detail_icon_threads.remove(t)
+            except ValueError:
+                pass
+        if t in self.icon_threads:
+            try:
+                self.icon_threads.remove(t)
+            except ValueError:
+                pass
+
+    def _open_detail(self, hit):
+        project_id = hit.get("project_id") or hit.get("slug")
+        if not project_id:
+            QMessageBox.warning(self, "错误", "无法获取项目信息")
+            return
+        self._prev_query = self.search_input.text().strip()
+
+        # 快路径：本次运行内已打开过的项目直接复用数据，秒开
+        cached = DETAIL_CACHE.get(project_id)
+        if cached:
+            try:
+                self._show_detail(*cached)
+                self.download_status_label.setText("详情页来自缓存")
+            except Exception:
+                pass
+            return
+
+        self._show_loading(f"正在加载 {hit.get('title', '')} 详情...")
+        self._fade_in()
+
+        self._stop_thread("detail_thread")
+        self._detail_seq = getattr(self, "_detail_seq", 0) + 1
+        seq = self._detail_seq
+        self.detail_thread = ProjectDetailThread(project_id)
+        self.detail_thread.loaded.connect(
+            lambda p, v, s=seq, pid=project_id: self._on_detail_loaded(pid, p, v, s))
+        self.detail_thread.error.connect(lambda e, s=seq: self._on_detail_error(e, s))
+        self.detail_thread.start()
+
+    def _on_detail_error(self, msg, seq=None):
+        if getattr(self, "_closing", False):
+            return
+        if seq is not None and seq != getattr(self, "_detail_seq", 0):
+            return
+        self._show_error(f"加载详情失败: {msg}")
+
+    def _on_detail_loaded(self, project_id, project, versions, seq=None):
+        """详情数据回主线程：先写缓存，再渲染"""
+        if getattr(self, "_closing", False):
+            return
+        if seq is not None and seq != getattr(self, "_detail_seq", 0):
+            return
+        try:
+            DETAIL_CACHE[project_id] = (project, versions)
+        except Exception:
+            pass
+        self._show_detail(project, versions)
+
+    def _show_detail(self, project, versions):
+        self._clear_results()
+
+        page = QWidget()
+        page.setObjectName("detailPage")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(12)
+
+        # 返回栏
+        top = QHBoxLayout()
+        back_btn = QPushButton("← 返回")
+        back_btn.setFixedHeight(30)
+        back_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        back_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {card_surface_bg()}; color: {PRIMARY_COLOR};
+                border: 1px solid {PRIMARY_COLOR}; border-radius: 8px;
+                padding: 0 14px; font-size: 12px; font-weight: 600;
+            }}
+            QPushButton:hover {{ background: {NAV_SELECTED}; }}
+        """)
+        back_btn.clicked.connect(self._back_to_list)
+        top.addWidget(back_btn)
+        top.addStretch()
+
+        # 标题 + 打开官网链接
+        pid = project.get("id", "")
+        open_btn = QPushButton("打开官网页面")
+        open_btn.setFixedHeight(30)
+        open_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        open_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {card_surface_bg()}; color: {TEXT_SECONDARY};
+                border: 1px solid {BORDER_COLOR}; border-radius: 8px;
+                padding: 0 12px; font-size: 11px;
+            }}
+            QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; color: {PRIMARY_COLOR}; }}
+        """)
+        open_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(f"https://modrinth.com/{project.get('project_type','mod')}/{pid}")))
+        top.addWidget(open_btn)
+        layout.addLayout(top)
+
+        # 头部信息
+        header = QHBoxLayout()
+        header.setSpacing(16)
+
+        icon_label = QLabel()
+        icon_label.setFixedSize(88, 88)
+        icon_label.setStyleSheet(f"background: {card_surface_bg()}; border-radius: {RADIUS_MD}px;")
+        icon_label.setAlignment(Qt.AlignCenter)
+        icon_label.setText("?")
+        icon_url = project.get("icon_url")
+        if icon_url:
+            tl = IconLoader(pid, icon_url)
+            tl.loaded.connect(lambda p, data, lab=icon_label: self._on_icon_bytes(p, data, lab, 88))
+            tl.finished.connect(lambda t=tl: self._clean_icon_thread(t))
+            self._detail_icon_threads.append(tl)
+            tl.start()
+        header.addWidget(icon_label)
+
+        info = QVBoxLayout()
+        info.setSpacing(6)
+        title = QLabel(project.get("title", "未知"))
+        title.setStyleSheet(f"font-size: 20px; font-weight: bold; color: {TEXT_PRIMARY};")
+        info.addWidget(title)
+
+        author = project.get("author") or "未知"
+        meta = QLabel(f"作者：{author}")
+        meta.setStyleSheet(f"font-size: 12px; color: {TEXT_SECONDARY};")
+        info.addWidget(meta)
+
+        dl = project.get("downloads", 0)
+        fl = project.get("follows", 0)
+        pt = project.get("project_type", "mod")
+        pt_cn = {"mod": "MOD", "modpack": "整合包", "resourcepack": "材质包",
+                 "shader": "光影", "plugin": "插件", "datapack": "数据包"}.get(pt, pt)
+        stats = QLabel(f"{dl:,} 下载 · {fl:,} 收藏 · 类型：{pt_cn}")
+        stats.setStyleSheet(f"font-size: 12px; color: {TEXT_SECONDARY};")
+        info.addWidget(stats)
+
+        # 类型标签
+        tags = project.get("categories") or []
+        tags_str = "  ".join(CATEGORY_NAMES.get(c, c) for c in tags[:8])
+        tag_label = QLabel(tags_str)
+        tag_label.setStyleSheet(f"color: {PRIMARY_COLOR}; font-size: 11px;")
+        info.addWidget(tag_label)
+        info.addStretch()
+        header.addLayout(info, 1)
+        layout.addLayout(header)
+
+        # 分隔线
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setStyleSheet(f"background: {BORDER_COLOR}; border: none;")
+        sep.setFixedHeight(1)
+        layout.addWidget(sep)
+
+        # 简介
+        desc_title = QLabel("简介")
+        desc_title.setStyleSheet(f"font-size: 14px; font-weight: bold; color: {TEXT_PRIMARY};")
+        layout.addWidget(desc_title)
+
+        body = md_to_plain(project.get("body", ""))
+        if not body:
+            body = project.get("description", "暂无简介")
+        desc_label = QLabel(body)
+        desc_label.setWordWrap(True)
+        desc_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        desc_label.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY}; line-height: 1.6;")
+        layout.addWidget(desc_label)
+
+        # 分隔线
+        sep2 = QFrame()
+        sep2.setFrameShape(QFrame.HLine)
+        sep2.setStyleSheet(f"background: {BORDER_COLOR}; border: none;")
+        sep2.setFixedHeight(1)
+        layout.addWidget(sep2)
+
+        # 版本选择
+        ver_title = QLabel("选择版本")
+        ver_title.setStyleSheet(f"font-size: 14px; font-weight: bold; color: {TEXT_PRIMARY};")
+        layout.addWidget(ver_title)
+
+        from PySide6.QtWidgets import QListWidget, QListWidgetItem, QAbstractItemView
+        self.detail_ver_list = QListWidget()
+        self.detail_ver_list.setStyleSheet(f"""
+            QListWidget {{
+                border: 1px solid {BORDER_COLOR}; border-radius: 6px;
+                background: {overlay_surface_bg()}; font-size: 12px;
+                outline: none;
+            }}
+            QListWidget::item {{
+                padding: 8px 10px;
+                border-bottom: 1px solid {BG_COLOR};
+            }}
+            QListWidget::item:selected {{
+                background: {NAV_SELECTED};
+                color: {PRIMARY_COLOR};
+                font-weight: bold;
+            }}
+            QListWidget::item:hover {{ background: {NAV_HOVER}; }}
+        """)
+        self.detail_ver_list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self._detail_versions = versions
+        self._detail_ver_all = versions
+        self._detail_ver_shown = 0
+        # 惰性填充：先放前 60 条，滚到底部再追加（258 条全建 item 会明显拖慢首屏）
+        self._append_detail_versions()
+        try:
+            self.detail_ver_list.verticalScrollBar().valueChanged.connect(self._on_detail_ver_scroll)
+        except Exception:
+            pass
+        self.detail_ver_list.currentRowChanged.connect(self._on_version_selected)
+        layout.addWidget(self.detail_ver_list)
+
+        # 下载 + 依赖区
+        self.detail_dl_btn = QPushButton("下载所选版本")
+        self.detail_dl_btn.setFixedHeight(36)
+        self.detail_dl_btn.setEnabled(False)
+        self.detail_dl_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.detail_dl_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR}); color: white; border: none;
+                border-radius: 8px; font-size: 13px; font-weight: 600;
+            }}
+            QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
+            QPushButton:disabled {{ background: {DISABLED_BTN}; color: {TEXT_SECONDARY}; }}
+        """)
+        self.detail_dl_btn.clicked.connect(lambda: self._on_detail_download())
+        layout.addWidget(self.detail_dl_btn)
+
+        # 依赖区（选中版本后填充）
+        self.dep_title = QLabel("前置依赖")
+        self.dep_title.setStyleSheet(f"font-size: 14px; font-weight: bold; color: {TEXT_PRIMARY};")
+        self.dep_title.hide()
+        layout.addWidget(self.dep_title)
+        self.dep_container = QWidget()
+        self.dep_layout = QVBoxLayout(self.dep_container)
+        self.dep_layout.setContentsMargins(0, 0, 0, 0)
+        self.dep_layout.setSpacing(6)
+        layout.addWidget(self.dep_container)
+
+        layout.addStretch()
+        self.results_layout.addWidget(page)
+        self.results_layout.addStretch()
+        self._fade_in()
+
+        # 若没有版本可选，提示
+        if not versions:
+            self.detail_dl_btn.setText("暂无可用版本")
+        else:
+            self.detail_ver_list.setCurrentRow(0)
+
+    DETAIL_VER_PAGE = 60
+
+    def _append_detail_versions(self):
+        """详情页版本列表分页填充（每页 60 条）"""
+        try:
+            from PySide6.QtWidgets import QListWidgetItem
+            all_v = getattr(self, "_detail_ver_all", [])
+            start = getattr(self, "_detail_ver_shown", 0)
+            end = min(start + self.DETAIL_VER_PAGE, len(all_v))
+            if start >= end:
+                return
+            lst = self.detail_ver_list
+            lst.setUpdatesEnabled(False)
+            for v in all_v[start:end]:
+                gv = ", ".join(v.get("game_versions", [])[:5])
+                ld = ", ".join(LOADER_NAMES.get(x, x) for x in v.get("loaders", [])[:4])
+                vnum = v.get("version_number", "")
+                date = (v.get("date_published", "") or "")[:10]
+                item = QListWidgetItem(f"v{vnum}    {gv}    [{ld}]    {date}")
+                item.setData(Qt.UserRole, v)
+                lst.addItem(item)
+            lst.setUpdatesEnabled(True)
+            self._detail_ver_shown = end
+        except Exception:
+            pass
+
+    def _on_detail_ver_scroll(self, value):
+        try:
+            bar = self.detail_ver_list.verticalScrollBar()
+            if value >= bar.maximum() - 40:
+                if getattr(self, "_detail_ver_shown", 0) < len(getattr(self, "_detail_ver_all", [])):
+                    self._append_detail_versions()
+                    # 保持滚动条位置稳定，避免跳回顶部
+                    bar.setValue(max(0, bar.maximum() - 200))
+        except Exception:
+            pass
+
+    def _on_version_selected(self, row):
+        if row < 0 or row >= len(self._detail_versions):
+            return
+        ver = self._detail_versions[row]
+        self._current_detail_version = ver
+        self.detail_dl_btn.setEnabled(True)
+        self.detail_dl_btn.setText(f"下载 v{ver.get('version_number', '')}")
+
+        # 渲染依赖
+        self._render_dependencies(ver)
+
+    def _render_dependencies(self, version):
+        # 清空依赖容器
+        while self.dep_layout.count():
+            item = self.dep_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        deps = version.get("dependencies") or []
+        req_deps = [d for d in deps if d.get("dependency_type") == "required"]
+        opt_deps = [d for d in deps if d.get("dependency_type") == "optional"]
+        all_dep_ids = [d.get("project_id") for d in deps if d.get("project_id")]
+
+        if not all_dep_ids:
+            self.dep_title.hide()
+            return
+        self.dep_title.show()
+
+        # 标题栏
+        hdr = QHBoxLayout()
+        label = QLabel(f"前置依赖（{len(req_deps)} 必需 / {len(opt_deps)} 可选）")
+        label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px;")
+        hdr.addWidget(label)
+        hdr.addStretch()
+        hw = QWidget()
+        hw.setLayout(hdr)
+        self.dep_layout.addWidget(hw)
+
+        # 为每个依赖项目拉取信息并显示占位
+        self._dep_placeholders = {}
+        self._dep_threads = []
+        for d in deps:
+            if not d.get("project_id"):
+                continue
+            dtype = d.get("dependency_type", "required")
+            pid = d["project_id"]
+            # 占位行
+            row = self._make_dep_row(pid, dtype, "加载中...")
+            self.dep_layout.addWidget(row)
+            self._dep_placeholders[pid] = row
+            # 拉取信息
+            t = DependencyInfoThread(pid)
+            t.loaded.connect(self._on_dep_info)
+            self._dep_threads.append(t)
+            t.start()
+
+    def _make_dep_row(self, pid, dtype, title_text, icon_url=None):
+        row = QFrame()
+        row.setStyleSheet(f"""
+            QFrame {{ background: {card_surface_bg()}; border-radius: {RADIUS_SM}px; border: 1px solid {BORDER_COLOR}; }}
+        """)
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(10, 6, 10, 6)
+        rl.setSpacing(10)
+
+        icon = QLabel()
+        icon.setFixedSize(36, 36)
+        icon.setStyleSheet(f"background: {card_surface_bg()}; border-radius: 4px;")
+        icon.setAlignment(Qt.AlignCenter)
+        icon.setText("?")
+        if icon_url:
+            tl = IconLoader(pid, icon_url)
+            tl.loaded.connect(lambda p, data, lab=icon: self._on_icon_bytes(p, data, lab, 36))
+            tl.finished.connect(lambda t=tl: self._clean_icon_thread(t))
+            self._detail_icon_threads.append(tl)
+            tl.start()
+        rl.addWidget(icon)
+
+        txt = QLabel(title_text)
+        txt.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 12px; font-weight: bold;")
+        rl.addWidget(txt, 1)
+
+        color = "#2E7D32" if dtype == "required" else "#E65100"
+        tag = QLabel(DEP_TYPE_NAMES.get(dtype, dtype))
+        tag.setStyleSheet(f"""
+            background: {color}15; color: {color}; border-radius: 3px;
+            padding: 2px 6px; font-size: 10px;
+        """)
+        rl.addWidget(tag)
+
+        dl_btn = QPushButton("下载")
+        dl_btn.setFixedSize(56, 26)
+        dl_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        dl_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR}); color: white; border: none;
+                border-radius: 8px; font-size: 11px; font-weight: 600;
+            }}
+            QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
+        """)
+        dl_btn.clicked.connect(lambda: self._download_dependency(pid, dtype))
+        rl.addWidget(dl_btn)
+        row._txt = txt
+        return row
+
+    def _on_dep_info(self, dep_id, info):
+        if getattr(self, "_closing", False):
+            return
+        row = self._dep_placeholders.get(dep_id)
+        if row and hasattr(row, "_txt"):
+            row._txt.setText(info.get("title", dep_id))
+
+    def _download_dependency(self, dep_id, dtype):
+        # 直接下载前置项目的最新版本（匹配顶部 MC 版本 + 加载器偏好）
+        self._on_download({"project_id": dep_id, "slug": dep_id})
+
+    def _on_detail_download(self):
+        ver = getattr(self, "_current_detail_version", None)
+        if not ver:
+            return
+        self.detail_dl_btn.setEnabled(False)
+        self.detail_dl_btn.setText("下载中...")
+        files = ver.get("files", [])
+        if not files:
+            QMessageBox.warning(self, "提示", "该版本没有可下载文件")
+            self.detail_dl_btn.setEnabled(True)
+            self.detail_dl_btn.setText("下载所选版本")
+            return
+        primary = next((f for f in files if f.get("primary")), files[0])
+        url = primary.get("url")
+        filename = primary.get("filename", "download.jar")
+
+        save_dir = self._get_download_dir()
+        save_path = str(Path(save_dir) / filename)
+        self.download_status_label.setText(f"下载中: {filename}")
+        self.download_progress_bar.setValue(0)
+        self._stop_thread("download_thread")
+        self.download_thread = DownloadThread(url, save_path)
+        self.download_thread.progress.connect(self._on_download_progress)
+        self.download_thread.finished.connect(self._on_download_finished)
+        self.download_thread.start()
+
+    def _back_to_list(self):
+        # 返回列表，重新搜索
+        self._do_search()
+
+    def _get_download_dir(self):
+        """根据当前选择的版本和资源类型，返回下载目录"""
+        version = self.version_combo.currentData()  # "" 表示全局
+        subdir = RESOURCE_DIRS.get(self.current_page, "mods")
+
+        if version:
+            # 版本隔离：versions/{version}/{subdir}
+            return str(Path(self.minecraft_dir) / "versions" / version / subdir)
+        else:
+            # 全局：.minecraft/{subdir}
+            return str(Path(self.minecraft_dir) / subdir)
+
+    def _on_download(self, hit):
+        project_id = hit.get("project_id") or hit.get("slug")
+        if not project_id:
+            QMessageBox.warning(self, "错误", "无法获取项目信息")
+            return
+
+        mc_ver = self.mc_version_combo.currentData() or ""
+        loader = self.loader_combo.currentData() or ""
+
+        self.download_status_label.setText("获取下载链接...")
+        self.download_progress_bar.setValue(0)
+        self._stop_thread("resolve_thread")
+        self.resolve_thread = DownloadResolveThread(project_id, mc_ver, loader, self.current_page)
+        self.resolve_thread.resolved.connect(self._start_resolved_download)
+        self.resolve_thread.failed.connect(self._on_resolve_failed)
+        self.resolve_thread.start()
+
+    def _start_resolved_download(self, download_url, filename):
+        if getattr(self, "_closing", False):
+            return
+        save_dir = self._get_download_dir()
+        save_path = str(Path(save_dir) / filename)
+
+        self.download_status_label.setText(f"下载中: {filename}")
+        self._stop_thread("download_thread")
+        self.download_thread = DownloadThread(download_url, save_path)
+        self.download_thread.progress.connect(self._on_download_progress)
+        self.download_thread.finished.connect(self._on_download_finished)
+        self.download_thread.start()
+
+    def _on_resolve_failed(self, message):
+        if getattr(self, "_closing", False):
+            return
+        self.download_status_label.setText(f"✗ {message}")
+        QMessageBox.warning(self, "下载准备失败", message)
+
+    def _on_download_progress(self, pct, text):
+        if getattr(self, "_closing", False):
+            return
+        if pct >= 0:
+            self.download_progress_bar.setValue(pct)
+        self.download_status_label.setText(f"下载中... {text}")
+
+    def _on_download_finished(self, path, success, message):
+        if getattr(self, "_closing", False):
+            return
+        if success:
+            self.download_progress_bar.setValue(100)
+            self.download_status_label.setText(f"✓ {message}: {Path(path).name}")
+        else:
+            self.download_status_label.setText(f"✗ {message}")
+            QMessageBox.warning(self, "下载失败", message)
+
+    def _open_official_launcher(self):
+        """打开官方 Minecraft 启动器（按平台查找；找不到则打开官网下载页）"""
+        if IS_WIN:
+            candidates = [
+                Path(os.environ.get("APPDATA", "")) / ".minecraft" / "MinecraftLauncher.exe",
+                Path("C:/Program Files (x86)/Minecraft Launcher/MinecraftLauncher.exe"),
+                Path("C:/Program Files/Minecraft Launcher/MinecraftLauncher.exe"),
+            ]
+        elif IS_MAC:
+            candidates = [Path("/Applications/Minecraft.app")]
+        else:
+            candidates = [Path("/usr/bin/minecraft-launcher"), Path("/usr/games/minecraft-launcher")]
+        for c in candidates:
+            if c.exists():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(c)))
+                return
+        # Linux 再从 PATH 里找
+        if not IS_WIN:
+            for name in ("minecraft-launcher", "minecraft"):
+                found = shutil.which(name)
+                if found:
+                    QDesktopServices.openUrl(QUrl(found))
+                    return
+        QDesktopServices.openUrl(QUrl("https://www.minecraft.net/download"))
+        QMessageBox.information(self, "提示", "未检测到官方启动器，已打开下载页面")
+
+
+def _setup_error_log():
+    """全局异常兜底：任何未捕获异常写入日志文件，避免打包后静默闪退"""
+    import traceback
+    log_dir = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+    log_path = log_dir / "PCL下载器_error.log"
+
+    def hook(exc_type, exc_value, exc_tb):
+        try:
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write("=" * 60 + "\n")
+                f.write("".join(traceback.format_exception(exc_type, exc_value, exc_tb)) + "\n")
+        except Exception:
+            pass
+
+    sys.excepthook = hook
+    # Qt slot 中的异常也会走到 excepthook
+    try:
+        from PySide6.QtCore import qInstallMessageHandler
+    except Exception:
+        pass
+
+
+def _pick_font_family(candidates):
+    """从候选字体名中挑第一个系统已安装的，避免 Qt 回退到难看的默认字体。"""
+    try:
+        from PySide6.QtGui import QFontDatabase
+        installed = set(QFontDatabase.families())
+        for name in candidates:
+            if name in installed:
+                return name
+    except Exception:
+        pass
+    return candidates[-1] if candidates else ""
+
+
+def main():
+    _setup_error_log()
+    load_config()
+    apply_theme()
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+
+    # 全局字体：优先几何风格中文字体，依次回退，最后兜底系统无衬线
+    family = _pick_font_family([
+        "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei UI",
+        "Microsoft YaHei", "PingFang SC", "Segoe UI",
+    ])
+    font = QFont(family, 10)
+    try:
+        font.setHintingPreference(QFont.PreferFullHinting)
+        font.setStyleStrategy(QFont.PreferAntialias)
+    except Exception:
+        pass
+    app.setFont(font)
+
+    # 全局样式：提示弹窗卡片 + 全站基础控件统一材质/圆角/状态
+    app.setStyleSheet(MSG_BOX_QSS + "\n" + build_global_qss())
+
+    # 全局窗口图标：优先 ICO，缺失或 Qt 无法解析时回退 256 PNG
+    app_icon, _ = _app_icon()
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
+
+    window = PCLDownloader()
+    window.show()
+    exit_code = app.exec()
+    # 事件循环退出后直接进程级退出；窗口关闭流程已在 closeEvent 中完成，
+    # 避免后台 QThread/daemon 线程和连接池在 Python/Qt 析构阶段被强制回收。
+    os._exit(int(exit_code) if exit_code else 0)
+
+
+if __name__ == "__main__":
+    main()
