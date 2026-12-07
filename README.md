@@ -25,6 +25,18 @@ pip install -r requirements.txt
 python main.py
 ```
 
+## GitHub Actions 构建
+
+PySide6 / Python 应用**不能在 Linux 上交叉编译出 Windows EXE**：PyInstaller 不是交叉编译器，Qt 库、shiboken6 绑定、Python 运行时都是平台专属二进制。因此 `.github/workflows/build.yml` 在三个**原生 runner** 上分别打包：
+
+| Job | Runner | 产物 artifact |
+| --- | --- | --- |
+| `windows` | `windows-latest` | `PCLDownloader-windows`（`.exe`） |
+| `linux` | `ubuntu-latest` | `PCLDownloader-linux` |
+| `macos` | `macos-latest` | `PCLDownloader-macos`（`.app`） |
+
+推送 `main` 或在 Actions 页手动触发即可。**流水线跑通的前提**：仓库根目录已包含 `main.py` 与 `SUCL.ico` / `SUCL.png`。
+
 ## 目录
 
 - `main.py` 主程序（三平台同源，各发行版仅锁定对应平台常量）
@@ -35,7 +47,7 @@ python main.py
 
 ## 当前源码入库状态
 
-> 主程序 `main.py` 与图标二进制暂未通过当前在线连接器纳入仓库（连接器仅支持内联文本，无本地文件 / 二进制上传通道）。当前仓库已包含依赖清单、三平台打包脚本与分平台说明。
+> 主程序 `main.py` 与图标二进制暂未通过当前在线连接器纳入仓库（连接器仅支持内联文本，无本地文件 / 二进制上传通道）。当前仓库已包含依赖清单、三平台打包脚本、分平台说明与三平台 CI 流水线。
 >
 > 补齐主程序与图标的可选方式：
 > 1. 在本机配置勾选 `repo` 权限的 Personal Access Token 后用 `git push` 推送；
