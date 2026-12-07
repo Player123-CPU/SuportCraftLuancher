@@ -151,7 +151,7 @@ jobs:
         # 所以这里用 --onedir，产出 dist/PCLDownloader.app
         run: |
           pyinstaller --noconfirm --onedir --windowed \
-            --icon SUCL.png --name PCLDownloader \
+            --icon SUCL.icns --name PCLDownloader \
             --add-data "SUCL.png:." \
             --add-data "SUCL.ico:." \
             --hidden-import shiboken6 \
