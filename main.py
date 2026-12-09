@@ -27,7 +27,8 @@ from PySide6.QtWidgets import (
     QButtonGroup, QGraphicsEffect,
     QCheckBox, QRadioButton, QTableWidget, QTableWidgetItem,
     QSpinBox, QListWidget, QListWidgetItem, QInputDialog, QHeaderView,
-    QDialog, QGridLayout, QDialogButtonBox, QMenu, QToolTip, QSizeGrip
+    QDialog, QGridLayout, QDialogButtonBox, QMenu, QToolTip, QSizeGrip,
+    QPlainTextEdit
 )
 from PySide6.QtCore import (
     Qt, QThread, Signal, QSize, QPoint, QTimer, QUrl, Property, QRect, QRectF, QEasingCurve
@@ -39,7 +40,7 @@ from PySide6.QtGui import (
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.26.7"
+APP_VERSION = "1.26.8"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -4779,6 +4780,311 @@ class ItemEditDialog(QDialog):
         }
 
 
+# ============ 游戏日志 / 崩溃报告诊断 ============
+def collect_game_logs(minecraft_dir):
+    """收集可供查看的关键日志：各版本 launcher.log、latest/debug 日志、崩溃报告。
+
+    返回 [(Path, 显示名)]，按修改时间倒序。只收集存在且非空的文件。
+    """
+    root = Path(minecraft_dir)
+    items = []
+
+    def _add(path, label):
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                items.append((path, label))
+        except OSError:
+            pass
+
+    versions = root / "versions"
+    if versions.is_dir():
+        for vd in versions.iterdir():
+            if vd.is_dir():
+                _add(vd / "launcher.log", f"启动日志 · {vd.name}")
+
+    logs_dir = root / "logs"
+    if logs_dir.is_dir():
+        _add(logs_dir / "latest.log", "游戏日志 · latest.log")
+        _add(logs_dir / "debug.log", "游戏日志 · debug.log")
+
+    crash_dir = root / "crash-reports"
+    if crash_dir.is_dir():
+        try:
+            crashes = sorted(crash_dir.glob("*.txt"),
+                             key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:
+            crashes = []
+        for cf in crashes:
+            _add(cf, f"崩溃报告 · {cf.name}")
+
+    try:
+        items.sort(key=lambda x: x[0].stat().st_mtime, reverse=True)
+    except OSError:
+        pass
+    return items
+
+
+def collect_game_log_cleanup_files(minecraft_dir):
+    """收集可安全清理的日志类文件：logs/ 与 crash-reports/ 内全部文件、各版本 launcher.log。
+
+    只删文件、保留目录；不触碰 mods/saves/资源包等用户数据。
+    """
+    root = Path(minecraft_dir)
+    files = []
+
+    def _walk_files(d):
+        if not d.is_dir():
+            return
+        try:
+            for p in d.rglob("*"):
+                if p.is_file():
+                    files.append(p)
+        except OSError:
+            pass
+
+    _walk_files(root / "logs")
+    _walk_files(root / "crash-reports")
+    versions = root / "versions"
+    if versions.is_dir():
+        for vd in versions.iterdir():
+            if vd.is_dir():
+                lp = vd / "launcher.log"
+                if lp.is_file():
+                    files.append(lp)
+    # 去重（同一文件可能被多个规则命中）
+    seen = set()
+    uniq = []
+    for f in files:
+        try:
+            key = str(f.resolve())
+        except OSError:
+            key = str(f)
+        if key not in seen:
+            seen.add(key)
+            uniq.append(f)
+    return uniq
+
+
+class GameLogDialog(QDialog):
+    """游戏日志 / 崩溃报告查看器：搜索过滤、复制、导出、打开目录、自动刷新。"""
+
+    MAX_READ_BYTES = 2 * 1024 * 1024  # 单文件最多读取尾部 2MB，避免大日志卡顿
+
+    def __init__(self, minecraft_dir, parent=None):
+        super().__init__(parent)
+        self.root = Path(minecraft_dir)
+        self.files = []
+        self.current_path = None
+        self.current_label = ""
+        self._full_text = ""
+        self._timer = QTimer(self)
+        self._timer.setInterval(1500)
+        self._timer.timeout.connect(self._auto_refresh)
+        self.setWindowTitle("游戏日志与崩溃报告")
+        self.resize(980, 660)
+        self._build_ui()
+        self._scan()
+
+    def _build_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        top = QHBoxLayout()
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("输入关键词过滤当前日志（如 ERROR、Exception、mod 名）…")
+        self.search_edit.textChanged.connect(self._apply_filter)
+        top.addWidget(self.search_edit, 1)
+        self.auto_chk = QCheckBox("自动刷新")
+        self.auto_chk.toggled.connect(self._toggle_auto)
+        top.addWidget(self.auto_chk)
+        layout.addLayout(top)
+
+        body = QHBoxLayout()
+        body.setSpacing(10)
+        self.file_list = QListWidget()
+        self.file_list.setFixedWidth(290)
+        self.file_list.currentRowChanged.connect(self._on_select)
+        body.addWidget(self.file_list)
+
+        right = QVBoxLayout()
+        right.setSpacing(8)
+        self.meta_label = QLabel("选择左侧文件查看")
+        self.meta_label.setWordWrap(True)
+        self.meta_label.setStyleSheet(
+            f"font-size:12px; color:{TEXT_SECONDARY}; line-height:1.4;")
+        right.addWidget(self.meta_label)
+
+        self.text_view = QPlainTextEdit()
+        self.text_view.setReadOnly(True)
+        self.text_view.setStyleSheet(
+            f"QPlainTextEdit {{ background:{CARD_BG}; color:{TEXT_PRIMARY}; "
+            f"border:1px solid {BORDER_COLOR}; border-radius:8px; padding:8px; "
+            f"font-family:Consolas,'Courier New',monospace; font-size:12px; }}")
+        right.addWidget(self.text_view, 1)
+
+        btn_row = QHBoxLayout()
+        self.copy_btn = QPushButton("复制当前内容")
+        self.export_btn = QPushButton("导出为文件")
+        self.dir_btn = QPushButton("打开所在文件夹")
+        self.refresh_btn = QPushButton("刷新列表")
+        for b in (self.copy_btn, self.export_btn, self.dir_btn, self.refresh_btn):
+            b.setFixedHeight(32)
+            b.setCursor(QCursor(Qt.PointingHandCursor))
+            b.setStyleSheet(
+                f"QPushButton {{ background:{CARD_BG}; color:{PRIMARY_COLOR}; "
+                f"border:1px solid {PRIMARY_COLOR}; border-radius:6px; padding:0 14px; font-size:12px; }}"
+                f"QPushButton:hover {{ background:{NAV_SELECTED}; }}")
+            btn_row.addWidget(b)
+        btn_row.addStretch()
+        right.addLayout(btn_row)
+
+        self.copy_btn.clicked.connect(self._copy)
+        self.export_btn.clicked.connect(self._export)
+        self.dir_btn.clicked.connect(self._open_dir)
+        self.refresh_btn.clicked.connect(self._scan)
+
+        body.addLayout(right, 1)
+        layout.addLayout(body, 1)
+
+        bottom = QHBoxLayout()
+        bottom.addStretch()
+        close_btn = QPushButton("关闭")
+        close_btn.setFixedHeight(32)
+        close_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        close_btn.setStyleSheet(
+            f"QPushButton {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+            f"stop:0 {PRIMARY_HOVER},stop:1 {PRIMARY_COLOR}); color:white; border:none; "
+            f"border-radius:6px; padding:0 22px; font-size:12px; }}")
+        close_btn.clicked.connect(self.accept)
+        bottom.addWidget(close_btn)
+        layout.addLayout(bottom)
+
+        self.finished.connect(self._stop_timer)
+
+    def _scan(self):
+        """重新扫描文件列表；尽量保持当前选中文件。"""
+        prev = self.current_path
+        self.files = collect_game_logs(self.root)
+        self.file_list.blockSignals(True)
+        self.file_list.clear()
+        select_row = 0
+        for idx, (path, label) in enumerate(self.files):
+            try:
+                size = human_size(path.stat().st_size)
+                mtime = time.strftime("%m-%d %H:%M", time.localtime(path.stat().st_mtime))
+            except OSError:
+                size, mtime = "", ""
+            self.file_list.addItem(f"{label}\n{mtime}  {size}")
+            if prev is not None and str(path) == str(prev):
+                select_row = idx
+        self.file_list.blockSignals(False)
+        if self.files:
+            self.file_list.setCurrentRow(select_row)
+        else:
+            self.current_path = None
+            self._full_text = ""
+            self.meta_label.setText("未找到游戏日志或崩溃报告。\n启动一次游戏后，日志与崩溃报告将出现在这里。")
+            self.text_view.setPlainText("")
+
+    def _on_select(self, row):
+        if row < 0 or row >= len(self.files):
+            return
+        self.current_path, self.current_label = self.files[row]
+        self._load_current()
+
+    def _read_tail(self, path):
+        try:
+            size = path.stat().st_size
+            with open(path, "rb") as f:
+                if size > self.MAX_READ_BYTES:
+                    f.seek(size - self.MAX_READ_BYTES)
+                    data = f.read()
+                    nl = data.find(b"\n")
+                    if 0 <= nl < 4096:
+                        data = data[nl + 1:]
+                    prefix = "（文件较大，仅显示末尾约 2MB；完整内容请导出查看）\n\n"
+                else:
+                    data = f.read()
+                    prefix = ""
+            return prefix + data.decode("utf-8", "replace")
+        except Exception as e:
+            return f"读取日志失败：{e}"
+
+    def _load_current(self):
+        if not self.current_path:
+            return
+        try:
+            self._last_size = self.current_path.stat().st_size
+        except OSError:
+            self._last_size = -1
+        self._full_text = self._read_tail(self.current_path)
+        self._meta_base = f"{self.current_label}　·　{self.current_path}"
+        self._apply_filter()
+
+    def _apply_filter(self):
+        if not self.current_path:
+            return
+        kw = self.search_edit.text().strip().lower()
+        if not kw:
+            self.text_view.setPlainText(self._full_text)
+            self.meta_label.setText(self._meta_base)
+            return
+        matched = [ln for ln in self._full_text.splitlines() if kw in ln.lower()]
+        self.text_view.setPlainText("\n".join(matched))
+        self.meta_label.setText(
+            f"{self._meta_base}\n筛选「{self.search_edit.text().strip()}」命中 {len(matched)} 行")
+
+    def _toggle_auto(self, checked):
+        if checked:
+            self._timer.start()
+        else:
+            self._timer.stop()
+
+    def _stop_timer(self):
+        try:
+            self._timer.stop()
+        except Exception:
+            pass
+
+    def _auto_refresh(self):
+        if not self.current_path or not self.current_path.exists():
+            return
+        try:
+            if self.current_path.stat().st_size == getattr(self, "_last_size", -1):
+                return
+        except OSError:
+            return
+        self._load_current()
+
+    def _copy(self):
+        if not self.text_view.toPlainText():
+            QMessageBox.information(self, "复制", "当前没有可复制的内容。")
+            return
+        QApplication.clipboard().setText(self.text_view.toPlainText())
+        QMessageBox.information(self, "复制", "已复制当前显示内容到剪贴板。")
+
+    def _export(self):
+        if not self.current_path or not self.text_view.toPlainText():
+            QMessageBox.information(self, "导出", "当前没有可导出的内容。")
+            return
+        default_name = self.current_path.name
+        out, _ = QFileDialog.getSaveFileName(
+            self, "导出日志", default_name, "文本文件 (*.txt *.log)")
+        if not out:
+            return
+        try:
+            with open(out, "w", encoding="utf-8") as f:
+                f.write(self.text_view.toPlainText())
+            QMessageBox.information(self, "导出", f"已导出到：\n{out}")
+        except Exception as e:
+            QMessageBox.warning(self, "导出失败", str(e))
+
+    def _open_dir(self):
+        if not self.current_path:
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.current_path.parent)))
+
+
 # ============ 可视化区块地图 ============
 class RegionMapWidget(QWidget):
     """参考 MCA Selector 的区块地图：32×32 区块粒度预览，左键/拖拽选择区块。"""
@@ -8886,6 +9192,21 @@ class PCLDownloader(QMainWindow):
         auto_btn.setCursor(QCursor(Qt.PointingHandCursor))
         auto_btn.clicked.connect(self._auto_detect)
         btn_row.addWidget(auto_btn)
+
+        open_dir_btn = QPushButton("打开目录")
+        open_dir_btn.setFixedHeight(32)
+        open_dir_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        open_dir_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {card_surface_bg()}; color: {PRIMARY_COLOR};
+                border: 1px solid {PRIMARY_COLOR};
+                border-radius: 4px; padding: 0 16px; font-size: 12px;
+            }}
+            QPushButton:hover {{ background: {NAV_SELECTED}; }}
+        """)
+        open_dir_btn.clicked.connect(self._open_minecraft_dir)
+        btn_row.addWidget(open_dir_btn)
+
         btn_row.addStretch()
         cl3.addLayout(btn_row)
 
@@ -8930,8 +9251,14 @@ class PCLDownloader(QMainWindow):
         tmp_btn.setCursor(QCursor(Qt.PointingHandCursor))
         tmp_btn.setStyleSheet(outline_btn)
         tmp_btn.clicked.connect(self._clean_tmp_files)
+        log_clean_btn = QPushButton("清理游戏日志/崩溃报告")
+        log_clean_btn.setFixedHeight(32)
+        log_clean_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        log_clean_btn.setStyleSheet(outline_btn)
+        log_clean_btn.clicked.connect(self._clean_game_logs)
         cache_row.addWidget(clear_btn)
         cache_row.addWidget(tmp_btn)
+        cache_row.addWidget(log_clean_btn)
         cache_row.addStretch()
         cl4.addLayout(cache_row)
         layout.addWidget(card4)
@@ -8962,6 +9289,19 @@ class PCLDownloader(QMainWindow):
         """)
         log_btn.clicked.connect(self._open_launcher_log)
         log_row.addWidget(log_btn)
+
+        diag_btn = QPushButton("日志与崩溃报告")
+        diag_btn.setFixedHeight(32)
+        diag_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        diag_btn.setStyleSheet(f"""
+            QPushButton {{ background: {card_surface_bg()}; color: {PRIMARY_COLOR};
+                border: 1px solid {BORDER_COLOR}; border-radius: 4px;
+                padding: 0 16px; font-size: 12px; }}
+            QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; }}
+        """)
+        diag_btn.clicked.connect(self._show_game_logs)
+        log_row.addWidget(diag_btn)
+
         log_row.addStretch()
         cl_u.addLayout(log_row)
 
@@ -9134,6 +9474,17 @@ class PCLDownloader(QMainWindow):
         parts["图标缓存"] = dir_size(ICON_CACHE_DIR) if ICON_CACHE_DIR.exists() else 0
         _files, tmp_size = self._tmp_files()
         parts["未完成下载临时文件"] = tmp_size
+        try:
+            log_files = collect_game_log_cleanup_files(root)
+            log_size = 0
+            for f in log_files:
+                try:
+                    log_size += f.stat().st_size
+                except OSError:
+                    pass
+            parts["游戏日志/崩溃报告"] = log_size
+        except Exception:
+            pass
         return parts
 
     def _refresh_space_overview(self):
@@ -9197,6 +9548,60 @@ class PCLDownloader(QMainWindow):
             QMessageBox.information(self, "日志", "暂时还没有启动日志，启动一次游戏后即可生成。")
         except Exception as e:
             QMessageBox.warning(self, "日志", f"无法打开日志：{e}")
+
+    def _show_game_logs(self):
+        """打开游戏日志 / 崩溃报告诊断中心。"""
+        try:
+            dlg = GameLogDialog(self.minecraft_dir, self)
+            dlg.exec()
+        except Exception as e:
+            QMessageBox.warning(self, "游戏日志", f"无法打开日志中心：{e}")
+
+    def _clean_game_logs(self):
+        """清理 logs、crash-reports 与各版本 launcher.log（仅日志文件，不动存档/模组）。"""
+        try:
+            files = collect_game_log_cleanup_files(self.minecraft_dir)
+            if not files:
+                QMessageBox.information(self, "清理日志", "没有可清理的游戏日志或崩溃报告。")
+                return
+            size = 0
+            for f in files:
+                try:
+                    size += f.stat().st_size
+                except OSError:
+                    pass
+            ans = QMessageBox.question(
+                self, "清理游戏日志",
+                f"发现 {len(files)} 个日志 / 崩溃报告文件（共 {human_size(size)}）。\n"
+                "将删除 logs、crash-reports 内文件以及各版本 launcher.log，\n"
+                "不影响存档、MOD、资源包与游戏本体。确定清理吗？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ans != QMessageBox.Yes:
+                return
+            removed = 0
+            for f in files:
+                try:
+                    f.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+            self._refresh_space_overview()
+            QMessageBox.information(
+                self, "清理日志", f"已清理 {removed} 个日志文件，释放 {human_size(size)}。")
+        except Exception as e:
+            QMessageBox.warning(self, "清理日志", f"清理失败：{e}")
+
+    def _open_minecraft_dir(self):
+        """在系统文件管理器中打开当前 .minecraft 目录。"""
+        try:
+            p = Path(self.minecraft_dir)
+            if not p.exists():
+                QMessageBox.information(
+                    self, "游戏目录", "目录尚不存在，请先选择或自动检测 .minecraft 目录。")
+                return
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+        except Exception as e:
+            QMessageBox.warning(self, "打开目录", f"无法打开目录：{e}")
 
     def _clear_results(self):
         self._stop_loading_anim()
