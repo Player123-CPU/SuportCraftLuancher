@@ -849,7 +849,7 @@ def container_bg():
         return "transparent"
     if CONFIG.get("aurora_bg", True):
         # 半透明压暗层：既让极光透出，又保证卡片外的纯文字可读
-        return "rgba(9,13,19,0.74)" if _is_dark_theme() else "rgba(242,243,245,0.82)"
+        return "rgba(9,13,19,0.68)" if _is_dark_theme() else "rgba(242,243,245,0.76)"
     return BG_COLOR
 
 
@@ -5331,9 +5331,9 @@ class _BgWidget(QWidget):
             return
         dark = _is_dark_theme()
         if dark:
-            colors = [(PRIMARY_COLOR, 150), ("#7C5CFF", 120), ("#22D3EE", 100)]
+            colors = [(PRIMARY_COLOR, 178), ("#7C5CFF", 148), ("#22D3EE", 122)]
         else:
-            colors = [(PRIMARY_COLOR, 58), ("#7C5CFF", 46), ("#14B8D4", 42)]
+            colors = [(PRIMARY_COLOR, 84), ("#7C5CFF", 68), ("#14B8D4", 62)]
         # (中心x比例, 中心y比例, 半径比例, 相位, 漂移速度)
         blobs = [
             (0.20, 0.16, 0.62, 0.0, 0.05),
@@ -5959,6 +5959,9 @@ class ResourceCard(QFrame):
 class PCLDownloader(QMainWindow):
     def __init__(self):
         super().__init__()
+        # 兜底：确保全局主题色在构建任何控件前已按 CONFIG 初始化
+        # （main() 也会先调用一次；此处幂等，避免直接实例化窗口时配色未生效）
+        apply_theme()
         # 目录优先级：用户设置 > 自动检测
         saved_dir = (CONFIG.get("minecraft_dir") or "").strip()
         if saved_dir and Path(saved_dir).exists():
@@ -6301,9 +6304,9 @@ class PCLDownloader(QMainWindow):
                     f"QScrollArea {{ border: none; background: {ct_bg}; }} "
                     f"QScrollArea > QWidget > QWidget {{ background: transparent; }}")
             if getattr(self, "_fx_host", None) is not None:
-                self._fx_host.setStyleSheet(f"background: {ct_bg};")
+                self._fx_host.setStyleSheet("background: transparent;")
             if getattr(self, "results_container", None) is not None:
-                self.results_container.setStyleSheet(f"background: {ct_bg};")
+                self.results_container.setStyleSheet("background: transparent;")
             # 已存在的卡片按新背景/主题重刷底色
             host = getattr(self, "results_container", None)
             if host is not None:
@@ -6568,15 +6571,17 @@ class PCLDownloader(QMainWindow):
             QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
         """)
 
-        # 动画宿主层：承载页面淡入与轻微上移过渡
+        # 动画宿主层：承载页面淡入与轻微上移过渡。
+        # 内层布局容器保持透明，底色/压暗只由 scroll_area 一层承担，
+        # 避免多层半透明叠加把极光或自定义背景盖死。
         self._fx_host = QWidget()
-        self._fx_host.setStyleSheet(f"background: {container_bg()};")
+        self._fx_host.setStyleSheet("background: transparent;")
         fx_layout = QVBoxLayout(self._fx_host)
         fx_layout.setContentsMargins(0, 0, 0, 0)
         fx_layout.setSpacing(0)
 
         self.results_container = QWidget()
-        self.results_container.setStyleSheet(f"background: {container_bg()};")
+        self.results_container.setStyleSheet("background: transparent;")
         self.results_layout = QVBoxLayout(self.results_container)
         self.results_layout.setContentsMargins(16, 16, 16, 16)
         self.results_layout.setSpacing(12)
