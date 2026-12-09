@@ -37,7 +37,8 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QFont, QColor, QPixmap, QIcon, QCursor, QPainter, QPainterPath,
-    QDesktopServices, QBrush, QPen, QLinearGradient, QRadialGradient, QRegion, QImage
+    QDesktopServices, QBrush, QPen, QLinearGradient, QRadialGradient, QRegion, QImage,
+    QShortcut, QKeySequence
 )
 
 # ============ 全局配置 ============
@@ -5523,13 +5524,20 @@ class PageFadeEffect(QGraphicsEffect):
 
 # ============ 高级动效组件（均不使用 QGraphicsEffect，避免与页面过渡冲突） ============
 class _TechTitleBar(QFrame):
-    """磨砂玻璃标题栏：半透明分层底色 + 顶部高光 + 底部细分割线。
+    """悬浮磨砂玻璃标题栏：圆角半透明分层底色 + 顶部高光 + 细描边。
 
-    不做扫光动画，保证标题栏安静、耐看，与纯色/磨砂面板整体契合。
+    非最大化时是一条左右留白的圆角玻璃浮条；最大化时贴边、去圆角，
+    还原为传统标题栏，避免屏幕边缘露出缝隙。不做扫光，保持安静耐看。
     """
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._floating = True
+        self._radius = 14
+
+    def set_floating(self, floating):
+        self._floating = bool(floating)
+        self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -5537,28 +5545,245 @@ class _TechTitleBar(QFrame):
         w, h = self.width(), self.height()
         dark = _is_dark_theme()
         try:
-            grad = QLinearGradient(0, 0, 0, h)
-            if dark:
-                grad.setColorAt(0.0, QColor(40, 42, 47, 190))
-                grad.setColorAt(1.0, QColor(28, 30, 34, 168))
+            if self._floating:
+                # 圆角玻璃路径
+                path = QPainterPath()
+                path.addRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1),
+                                    self._radius, self._radius)
+                painter.save()
+                painter.setClipPath(path)
+
+                grad = QLinearGradient(0, 0, 0, h)
+                if dark:
+                    grad.setColorAt(0.0, QColor(46, 52, 66, 214))
+                    grad.setColorAt(0.55, QColor(30, 35, 47, 200))
+                    grad.setColorAt(1.0, QColor(22, 26, 36, 190))
+                else:
+                    grad.setColorAt(0.0, QColor(255, 255, 255, 224))
+                    grad.setColorAt(0.55, QColor(247, 250, 253, 210))
+                    grad.setColorAt(1.0, QColor(238, 243, 248, 200))
+                painter.fillRect(self.rect(), grad)
+
+                # 顶部内高光：玻璃上缘的一道亮线
+                hl = QColor(255, 255, 255, 70 if dark else 160)
+                pen = QPen(hl, 1)
+                painter.setPen(pen)
+                painter.drawLine(int(self._radius), 1, w - int(self._radius), 1)
+                painter.restore()
+
+                # 细描边（圆角），强化玻璃轮廓
+                edge = QColor(BORDER_COLOR)
+                edge.setAlpha(150 if dark else 200)
+                painter.setPen(QPen(edge, 1))
+                painter.drawPath(path)
             else:
-                grad.setColorAt(0.0, QColor(255, 255, 255, 198))
-                grad.setColorAt(1.0, QColor(243, 246, 249, 172))
-            painter.fillRect(self.rect(), grad)
-
-            # 顶部 1px 高光，模拟玻璃上缘反光
-            hl = QColor(255, 255, 255, 55 if dark else 120)
-            painter.setPen(QPen(hl, 1))
-            painter.drawLine(0, 0, w, 0)
-
-            # 底部细分割线，把标题栏与内容层轻轻分开
-            edge = QColor(BORDER_COLOR)
-            edge.setAlpha(110)
-            painter.setPen(QPen(edge, 1))
-            painter.drawLine(0, h - 1, w, h - 1)
+                grad = QLinearGradient(0, 0, 0, h)
+                if dark:
+                    grad.setColorAt(0.0, QColor(40, 42, 47, 210))
+                    grad.setColorAt(1.0, QColor(28, 30, 34, 190))
+                else:
+                    grad.setColorAt(0.0, QColor(255, 255, 255, 220))
+                    grad.setColorAt(1.0, QColor(243, 246, 249, 200))
+                painter.fillRect(self.rect(), grad)
+                hl = QColor(255, 255, 255, 55 if dark else 120)
+                painter.setPen(QPen(hl, 1))
+                painter.drawLine(0, 0, w, 0)
+                edge = QColor(BORDER_COLOR)
+                edge.setAlpha(110)
+                painter.setPen(QPen(edge, 1))
+                painter.drawLine(0, h - 1, w, h - 1)
         except Exception:
             pass
         painter.end()
+
+
+class _CommandPill(QFrame):
+    """标题栏里的命令面板入口：仿搜索框的胶囊，点击唤起 Ctrl+K 命令面板。"""
+
+    clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("cmdPill")
+        self.setFixedHeight(32)
+        self.setMinimumWidth(218)
+        self.setCursor(QCursor(Qt.PointingHandCursor))
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 0, 8, 0)
+        lay.setSpacing(8)
+
+        hint = QLabel("搜索功能、页面与设置")
+        hint.setStyleSheet(
+            f"color: {TEXT_SECONDARY}; font-size: 12px; background: transparent; border: none;")
+        lay.addWidget(hint)
+        lay.addStretch()
+
+        kbd = QLabel("Ctrl K")
+        kbd.setStyleSheet(
+            f"color: {TEXT_SECONDARY}; font-size: 10px; font-family: {FONT_MONO};"
+            f"background: rgba(128,128,128,0.14); border: 1px solid {BORDER_COLOR};"
+            f"border-radius: 6px; padding: 1px 6px;")
+        lay.addWidget(kbd)
+
+        self.setStyleSheet(f"""
+            QFrame#cmdPill {{
+                background: rgba(128,128,128,0.10);
+                border: 1px solid {BORDER_COLOR};
+                border-radius: 16px;
+            }}
+            QFrame#cmdPill:hover {{
+                background: {NAV_HOVER};
+                border: 1px solid {PRIMARY_COLOR};
+            }}
+        """)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+
+class _CommandPalette(QDialog):
+    """Ctrl+K 命令面板：模糊搜索页面、主题、工具动作，键盘可达。"""
+
+    def __init__(self, parent, actions):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setModal(True)
+        self.resize(600, 430)
+        self._all = actions
+        self._chosen = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        card = QFrame()
+        card.setObjectName("cmdCard")
+        card.setStyleSheet(f"""
+            QFrame#cmdCard {{
+                background: {card_surface_bg()};
+                border: 1px solid {BORDER_COLOR};
+                border-radius: 16px;
+            }}
+        """)
+        shadow = QGraphicsDropShadowEffect(card)
+        shadow.setBlurRadius(34)
+        shadow.setOffset(0, 10)
+        shadow.setColor(QColor(0, 0, 0, 110 if _is_dark_theme() else 46))
+        card.setGraphicsEffect(shadow)
+
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(14, 14, 14, 12)
+        cv.setSpacing(10)
+
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索功能、页面、设置…")
+        self.search.setFixedHeight(38)
+        self.search.setStyleSheet(f"""
+            QLineEdit {{
+                background: {NAV_HOVER};
+                border: 1px solid {BORDER_COLOR};
+                border-radius: 10px;
+                color: {TEXT_PRIMARY};
+                font-size: 14px;
+                padding: 0 12px;
+                selection-background-color: {PRIMARY_COLOR};
+            }}
+            QLineEdit:focus {{ border: 1px solid {PRIMARY_COLOR}; }}
+        """)
+        cv.addWidget(self.search)
+
+        self.list = QListWidget()
+        self.list.setFrameShape(QFrame.NoFrame)
+        self.list.setUniformItemSizes(True)
+        self.list.setSpacing(2)
+        self.list.setStyleSheet(f"""
+            QListWidget {{ background: transparent; border: none; outline: 0; }}
+            QListWidget::item {{
+                color: {TEXT_PRIMARY};
+                border-radius: 9px;
+                padding: 0 12px;
+                height: 38px;
+            }}
+            QListWidget::item:hover {{ background: {NAV_HOVER}; }}
+            QListWidget::item:selected {{
+                background: {NAV_SELECTED};
+                color: {PRIMARY_COLOR};
+                font-weight: 600;
+            }}
+            QScrollBar:vertical {{
+                width: 10px; background: transparent; margin: 2px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {SCROLL_HANDLE}; border-radius: 5px; min-height: 30px;
+            }}
+            QScrollBar::handle:vertical:hover {{ background: {PRIMARY_COLOR}; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+        """)
+        cv.addWidget(self.list, 1)
+
+        footer = QLabel("↑↓ 选择    Enter 执行    Esc 关闭")
+        footer.setStyleSheet(
+            f"color: {TEXT_SECONDARY}; font-size: 11px; background: transparent; border: none;")
+        cv.addWidget(footer)
+
+        outer.addWidget(card)
+
+        self.search.textChanged.connect(self._rebuild)
+        self.list.itemActivated.connect(self._activate_item)
+        self._rebuild("")
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        p = self.parent()
+        if p is not None:
+            try:
+                pg = p.frameGeometry()
+                self.move(pg.center().x() - self.width() // 2,
+                          pg.top() + int(pg.height() * 0.15))
+            except Exception:
+                pass
+        self.search.setFocus()
+        self.search.selectAll()
+
+    def _rebuild(self, text):
+        self.list.clear()
+        q = (text or "").strip().lower()
+        last_group = None
+        first_row = -1
+        for a in self._all:
+            hay = (a.get("title", "") + " " + a.get("keywords", "")).lower()
+            if q and q not in hay:
+                continue
+            if a["group"] != last_group:
+                h = QListWidgetItem(a["group"])
+                h.setFlags(Qt.NoItemFlags)
+                h.setData(Qt.UserRole, None)
+                h.setForeground(QColor(TEXT_SECONDARY))
+                self.list.addItem(h)
+                last_group = a["group"]
+            it = QListWidgetItem(a["title"])
+            it.setData(Qt.UserRole, a)
+            self.list.addItem(it)
+            if first_row < 0:
+                first_row = self.list.count() - 1
+        if first_row >= 0:
+            self.list.setCurrentRow(first_row)
+
+    def _activate_item(self, item):
+        a = item.data(Qt.UserRole) if item is not None else None
+        if a:
+            self._chosen = a
+            self.accept()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            item = self.list.currentItem()
+            if item is not None and item.data(Qt.UserRole):
+                self._activate_item(item)
+                return
+        super().keyPressEvent(event)
 
 
 class _ArcSpinner(QWidget):
@@ -6133,9 +6358,17 @@ class PCLDownloader(QMainWindow):
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
-        # 标题栏
+        # 标题栏（悬浮玻璃条：外层 holder 提供四周留白）
+        self._title_holder = QWidget()
+        self._title_holder.setObjectName("titleHolder")
+        title_holder_layout = QVBoxLayout(self._title_holder)
+        title_holder_layout.setContentsMargins(14, 12, 14, 8)
+        title_holder_layout.setSpacing(0)
         title_bar = self._create_title_bar()
-        main_layout.addWidget(title_bar)
+        self._title_bar = title_bar
+        title_holder_layout.addWidget(title_bar)
+        main_layout.addWidget(self._title_holder)
+
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
@@ -6159,15 +6392,27 @@ class PCLDownloader(QMainWindow):
         self._sync_toolbar(self.current_page)
         self._refresh_panel_style()
         self._center_window()
+        self._set_titlebar_floating(True)
         QTimer.singleShot(0, self._apply_window_mask)
+
+        # 全局命令面板快捷键
+        QShortcut(QKeySequence("Ctrl+K"), self, activated=self._open_command_palette)
+        QShortcut(QKeySequence("Ctrl+Shift+P"), self, activated=self._open_command_palette)
 
     def _create_title_bar(self):
         bar = _TechTitleBar()
-        bar.setFixedHeight(44)
+        bar.setFixedHeight(46)
         bar.setObjectName("titleBar")
+        # 柔和投影，强化悬浮玻璃条的层次（贴边最大化时关闭）
+        shadow = QGraphicsDropShadowEffect(bar)
+        shadow.setBlurRadius(22)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QColor(0, 0, 0, 90 if _is_dark_theme() else 38))
+        bar.setGraphicsEffect(shadow)
+        bar._shadow = shadow
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(14, 0, 6, 0)
-        layout.setSpacing(6)
+        layout.setContentsMargins(14, 0, 10, 0)
+        layout.setSpacing(8)
 
         # Logo：优先使用随程序打包的 SUCL 图标，缺失时回退为字符占位
         logo = QLabel("◆")
@@ -6192,9 +6437,15 @@ class PCLDownloader(QMainWindow):
 
         layout.addStretch()
 
+        # 命令面板入口胶囊
+        self._cmd_pill = _CommandPill()
+        self._cmd_pill.clicked.connect(self._open_command_palette)
+        layout.addWidget(self._cmd_pill)
+        layout.addSpacing(6)
+
         def _title_button(text, tooltip):
             btn = QPushButton(text)
-            btn.setFixedSize(46, 44)
+            btn.setFixedSize(32, 32)
             btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             btn.setAutoDefault(False)
             btn.setFlat(True)
@@ -6204,7 +6455,7 @@ class PCLDownloader(QMainWindow):
             return btn
 
         base_qss = (f"QPushButton {{ color: {TEXT_SECONDARY}; border: none; font-size: 13px;"
-                    f" background: transparent; border-radius: {RADIUS_MD}px; }}")
+                    f" background: transparent; border-radius: 16px; }}")
         # 最小化
         min_btn = _title_button("—", "最小化")
         min_btn.setStyleSheet(base_qss +
@@ -6251,6 +6502,23 @@ class PCLDownloader(QMainWindow):
 
         return bar
 
+    def _set_titlebar_floating(self, floating):
+        """非最大化：标题栏为四周留白的悬浮圆角玻璃条；最大化：贴边直角。"""
+        floating = bool(floating)
+        if getattr(self, "_title_floating", None) == floating:
+            return
+        self._title_floating = floating
+        holder = getattr(self, "_title_holder", None)
+        if holder is not None:
+            margins = (14, 12, 14, 8) if floating else (0, 0, 0, 0)
+            holder.layout().setContentsMargins(*margins)
+        bar = getattr(self, "_title_bar", None)
+        if bar is not None:
+            bar.set_floating(floating)
+            eff = getattr(bar, "_shadow", None)
+            if eff is not None:
+                eff.setEnabled(floating)
+
     def _toggle_maximize(self):
         if self.isMaximized():
             if self._normal_geometry is not None:
@@ -6262,6 +6530,7 @@ class PCLDownloader(QMainWindow):
             self.showMaximized()
             self.max_btn.setText("❐")
         self._apply_window_mask()
+        self._set_titlebar_floating(not self.isMaximized())
 
     def _round_rect_path(self, rect):
         path = QPainterPath()
@@ -6283,6 +6552,7 @@ class PCLDownloader(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._apply_window_mask()
+        self._set_titlebar_floating(not self.isMaximized())
 
     def _refresh_panel_style(self):
         """背景开关/主题变化后，重刷导航、工具栏、状态栏与内容层底色，让背景图透出。"""
@@ -9731,6 +10001,112 @@ class PCLDownloader(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
         except Exception as e:
             QMessageBox.warning(self, "打开目录", f"无法打开目录：{e}")
+
+    def _build_commands(self):
+        """Ctrl+K 命令面板的动作清单（页面 / 外观 / 工具）。"""
+        page_kw = {
+            "启动": "qidong home launch 首页",
+            "游戏版本": "version 版本 下载 安装 游戏",
+            "MOD": "mod 模组",
+            "光影": "shader 光影 着色器",
+            "材质包": "texture resourcepack 材质 资源包",
+            "整合包": "modpack 整合包",
+            "存档": "save 存档 世界 备份",
+            "截图": "screenshot 截图 相册",
+            "版本管理": "instance 实例 版本管理",
+            "账号": "account login 登录 微软 离线",
+            "设置": "settings 配置 外观 主题 背景",
+        }
+        pages = [
+            ("启动", "启动器"), ("游戏版本", "游戏版本"), ("MOD", "MOD"),
+            ("光影", "光影"), ("材质包", "材质包"), ("整合包", "整合包"),
+            ("存档", "存档管理"), ("截图", "截图管理"), ("版本管理", "版本管理"),
+            ("账号", "账号"), ("设置", "设置"),
+        ]
+        acts = []
+        for key, text in pages:
+            acts.append({
+                "group": "页面导航", "title": text,
+                "keywords": f"{key} {page_kw.get(key, '')}",
+                "cb": lambda k=key: self._switch_page(k),
+            })
+
+        for k, name in (("light", "浅色主题"), ("dark", "深色主题"),
+                        ("tech", "科技深空主题")):
+            acts.append({
+                "group": "外观", "title": name,
+                "keywords": f"theme 主题 配色 {k}",
+                "cb": lambda k=k: self._set_theme(k),
+            })
+        accent_names = {
+            "blue": "蔚蓝", "green": "翠绿", "purple": "紫罗兰",
+            "orange": "暖橙", "pink": "樱粉", "cyan": "科技青",
+        }
+        for k, name in accent_names.items():
+            acts.append({
+                "group": "外观", "title": f"强调色：{name}",
+                "keywords": f"accent 强调色 主题色 {k}",
+                "cb": lambda k=k: self._set_accent(k),
+            })
+
+        pinned = getattr(self, "_pinned", False)
+        acts.extend([
+            {"group": "工具",
+             "title": "取消窗口置顶" if pinned else "窗口置顶（始终在最前）",
+             "keywords": "pin topmost 置顶 悬浮 最前",
+             "cb": self._toggle_always_on_top},
+            {"group": "工具", "title": "打开游戏目录",
+             "keywords": "minecraft dir folder 目录 文件夹 .minecraft",
+             "cb": self._open_minecraft_dir},
+            {"group": "工具", "title": "游戏日志与崩溃诊断",
+             "keywords": "log crash 崩溃 日志 诊断 报错",
+             "cb": self._show_game_logs},
+            {"group": "工具", "title": "清理游戏日志与崩溃报告",
+             "keywords": "clean 清理 日志 崩溃报告 crash-reports",
+             "cb": self._clean_game_logs},
+            {"group": "工具", "title": "清理临时文件",
+             "keywords": "tmp temp 临时 缓存 清理",
+             "cb": self._clean_tmp_files},
+            {"group": "工具", "title": "检查更新",
+             "keywords": "update 升级 新版本",
+             "cb": lambda: self._check_updates(False)},
+            {"group": "工具", "title": "打开设置",
+             "keywords": "settings 配置 偏好",
+             "cb": self._show_settings},
+        ])
+        return acts
+
+    def _open_command_palette(self):
+        dlg = getattr(self, "_cmd_dlg", None)
+        if dlg is not None and dlg.isVisible():
+            dlg.raise_()
+            dlg.search.setFocus()
+            return
+        dlg = _CommandPalette(self, self._build_commands())
+        self._cmd_dlg = dlg
+
+        def _on_finished(code):
+            chosen = dlg._chosen
+            if code == QDialog.Accepted and chosen is not None:
+                cb = chosen.get("cb")
+                if cb:
+                    QTimer.singleShot(0, cb)
+
+        dlg.finished.connect(_on_finished)
+        dlg.open()
+
+    def _toggle_always_on_top(self):
+        """切换窗口置顶；setWindowFlag 会隐藏窗口，需重新 show 并恢复最大化。"""
+        self._pinned = not getattr(self, "_pinned", False)
+        was_max = self.isMaximized()
+        try:
+            self.setWindowFlag(Qt.WindowStaysOnTopHint, self._pinned)
+            self.show()
+            if was_max:
+                self.showMaximized()
+            QTimer.singleShot(0, self._apply_window_mask)
+        except Exception:
+            pass
 
     def _clear_results(self):
         self._stop_loading_anim()
