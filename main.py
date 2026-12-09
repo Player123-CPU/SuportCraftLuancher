@@ -8,6 +8,7 @@ import os
 import json
 import time
 import re
+import math
 import threading
 import shutil
 import shlex
@@ -24,18 +25,19 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QLineEdit, QComboBox, QScrollArea,
     QFrame, QSizePolicy, QProgressBar, QFileDialog, QMessageBox,
-    QButtonGroup, QGraphicsEffect,
+    QButtonGroup, QGraphicsEffect, QGraphicsDropShadowEffect,
     QCheckBox, QRadioButton, QTableWidget, QTableWidgetItem,
     QSpinBox, QListWidget, QListWidgetItem, QInputDialog, QHeaderView,
     QDialog, QGridLayout, QDialogButtonBox, QMenu, QToolTip, QSizeGrip,
     QPlainTextEdit
 )
 from PySide6.QtCore import (
-    Qt, QThread, Signal, QSize, QPoint, QTimer, QUrl, Property, QRect, QRectF, QEasingCurve
+    Qt, QThread, Signal, QSize, QPoint, QTimer, QUrl, Property, QRect, QRectF,
+    QEasingCurve, QPropertyAnimation, QParallelAnimationGroup
 )
 from PySide6.QtGui import (
     QFont, QColor, QPixmap, QIcon, QCursor, QPainter, QPainterPath,
-    QDesktopServices, QBrush, QPen, QLinearGradient, QRegion, QImage
+    QDesktopServices, QBrush, QPen, QLinearGradient, QRadialGradient, QRegion, QImage
 )
 
 # ============ 全局配置 ============
@@ -281,6 +283,8 @@ CONFIG = {
     "bg_opacity": 0.35,         # 背景图不透明度 0.1–1.0
     "bg_mode": "cover",         # 填充方式：cover 封面裁切 / contain 完整适应 / stretch 拉伸填满
     "bg_scrim": 0.25,           # 背景压暗强度 0–0.6，保证文字可读
+    "aurora_bg": True,          # 无自定义背景图时的动态极光流动背景
+    "launch_glow": True,        # 首页主启动按钮的呼吸能量光效
     "update_repo": "Player123-CPU/SuportCraftLuancher",  # GitHub 更新仓库 owner/name，留空不检查更新
 }
 
@@ -840,8 +844,13 @@ def _rgba(r, g, b, a):
 
 
 def container_bg():
-    """内容大容器底色：启用背景时透明，让底层背景图透出；否则用主题底色。"""
-    return "transparent" if _bg_on() else BG_COLOR
+    """内容大容器底色：启用自定义背景或极光时半透明，让底层氛围透出；否则用主题底色。"""
+    if _bg_on():
+        return "transparent"
+    if CONFIG.get("aurora_bg", True):
+        # 半透明压暗层：既让极光透出，又保证卡片外的纯文字可读
+        return "rgba(9,13,19,0.74)" if _is_dark_theme() else "rgba(242,243,245,0.82)"
+    return BG_COLOR
 
 
 def soft_surface_bg():
@@ -5272,6 +5281,10 @@ class _BgWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._pix = QPixmap()
+        self._t = 0.0
+        self._aurora_timer = QTimer(self)
+        self._aurora_timer.setInterval(50)
+        self._aurora_timer.timeout.connect(self._tick)
         self._reload()
 
     def _reload(self):
@@ -5284,9 +5297,61 @@ class _BgWidget(QWidget):
         except Exception:
             self._pix = QPixmap()
         self.update()
+        self._sync_aurora()
 
     def refresh(self):
         self._reload()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_aurora()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._aurora_timer.stop()
+
+    def _tick(self):
+        self._t += 0.012
+        self.update()
+
+    def _sync_aurora(self):
+        """仅在无自定义背景图、开关开启且控件可见时运行极光动画，省电。"""
+        active = (self._pix.isNull()
+                  and CONFIG.get("aurora_bg", True)
+                  and self.isVisible())
+        if active and not self._aurora_timer.isActive():
+            self._aurora_timer.start()
+        elif not active and self._aurora_timer.isActive():
+            self._aurora_timer.stop()
+
+    def _paint_aurora(self, painter):
+        """三团缓慢漂移的径向极光，浅色主题更淡，避免干扰文字可读性。"""
+        w, h = self.width(), self.height()
+        if w <= 1 or h <= 1:
+            return
+        dark = _is_dark_theme()
+        if dark:
+            colors = [(PRIMARY_COLOR, 150), ("#7C5CFF", 120), ("#22D3EE", 100)]
+        else:
+            colors = [(PRIMARY_COLOR, 58), ("#7C5CFF", 46), ("#14B8D4", 42)]
+        # (中心x比例, 中心y比例, 半径比例, 相位, 漂移速度)
+        blobs = [
+            (0.20, 0.16, 0.62, 0.0, 0.05),
+            (0.82, 0.28, 0.58, 2.1, 0.04),
+            (0.55, 0.95, 0.68, 4.2, 0.035),
+        ]
+        for (cx0, cy0, r, phase, spd), (hexcol, alpha) in zip(blobs, colors):
+            cx = w * (cx0 + 0.05 * math.sin(self._t * spd * 10 + phase))
+            cy = h * (cy0 + 0.04 * math.cos(self._t * spd * 10 + phase * 1.3))
+            rad = max(w, h) * r
+            center = QColor(hexcol)
+            center.setAlpha(alpha)
+            edge = QColor(hexcol)
+            edge.setAlpha(0)
+            grad = QRadialGradient(cx, cy, rad)
+            grad.setColorAt(0.0, center)
+            grad.setColorAt(1.0, edge)
+            painter.fillRect(self.rect(), grad)
 
     def _luminance(self):
         """采样背景图平均亮度（0–255），用于自适应遮罩：亮图压黑、暗图压白。"""
@@ -5344,6 +5409,9 @@ class _BgWidget(QWidget):
             scrim = max(0.0, min(0.6, scrim))
             if scrim > 0:
                 painter.fillRect(self.rect(), QColor(0, 0, 0, int(255 * scrim)))
+        # 无自定义背景图时叠加缓慢流动的极光（在圆角裁剪内、磨砂卡片之下）
+        if self._pix.isNull() and CONFIG.get("aurora_bg", True):
+            self._paint_aurora(painter)
         painter.restore()
 
         # 外壳一圈细描边，让圆角边界更清晰
@@ -5354,6 +5422,48 @@ class _BgWidget(QWidget):
         painter.setPen(pen)
         painter.drawPath(shell)
         painter.end()
+
+
+def apply_breathing_glow(btn):
+    """给主启动按钮加循环呼吸外发光（模糊半径+颜色透明度同步起伏）。
+
+    动画组与特效挂在按钮属性上防止被 GC；失败时静默降级为普通按钮。
+    """
+    try:
+        eff = QGraphicsDropShadowEffect(btn)
+        eff.setBlurRadius(16)
+        c0 = QColor(PRIMARY_COLOR)
+        c0.setAlpha(110)
+        eff.setColor(c0)
+        btn.setGraphicsEffect(eff)
+
+        a_blur = QPropertyAnimation(eff, b"blurRadius", btn)
+        a_blur.setStartValue(14)
+        a_blur.setEndValue(30)
+        a_blur.setDuration(1500)
+        a_blur.setLoopCount(-1)
+        a_blur.setEasingCurve(QEasingCurve.InOutSine)
+
+        a_col = QPropertyAnimation(eff, b"color", btn)
+        c1 = QColor(PRIMARY_COLOR)
+        c1.setAlpha(80)
+        c2 = QColor(PRIMARY_COLOR)
+        c2.setAlpha(170)
+        a_col.setStartValue(c1)
+        a_col.setEndValue(c2)
+        a_col.setDuration(1500)
+        a_col.setLoopCount(-1)
+        a_col.setEasingCurve(QEasingCurve.InOutSine)
+
+        group = QParallelAnimationGroup(btn)
+        group.addAnimation(a_blur)
+        group.addAnimation(a_col)
+        group.start()
+        btn._glow_group = group
+        btn._glow_eff = eff
+        return group
+    except Exception:
+        return None
 
 
 # ============ 自然淡入过渡效果 ============
@@ -7615,6 +7725,9 @@ class PCLDownloader(QMainWindow):
             QPushButton:pressed {{ background: {PRIMARY_DARK}; }}
         """)
         launch_btn.clicked.connect(self._launch_from_home)
+        # 仅在可点击（已安装版本）时呼吸发光，禁用态保持安静
+        if CONFIG.get("launch_glow", True) and launch_btn.isEnabled():
+            apply_breathing_glow(launch_btn)
         action_row.addWidget(launch_btn)
         hl.addLayout(action_row)
         root.addWidget(hero)
@@ -8904,6 +9017,17 @@ class PCLDownloader(QMainWindow):
         accent_row.addStretch()
         row2.addLayout(accent_row)
         cl.addLayout(row2)
+
+        aurora_cb = self._settings_check(
+            cl, "动态极光背景（未使用自定义背景图时显示）",
+            CONFIG.get("aurora_bg", True), "aurora_bg")
+        aurora_cb.setToolTip("关闭后重启启动器恢复纯色背景")
+        aurora_cb.toggled.connect(
+            lambda _v: self._bg_widget._sync_aurora() if hasattr(self, "_bg_widget") else None)
+        glow_cb = self._settings_check(
+            cl, "首页启动按钮呼吸光效",
+            CONFIG.get("launch_glow", True), "launch_glow")
+        glow_cb.setToolTip("关闭后切回首页即生效")
 
         tip = QLabel("切换主题会重新载入界面（下载中的任务会中断，建议空闲时切换）")
         tip.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
