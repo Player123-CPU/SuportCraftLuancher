@@ -43,7 +43,7 @@ from PySide6.QtGui import (
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.26.8"
+APP_VERSION = "1.26.9"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
