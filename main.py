@@ -43,7 +43,7 @@ from PySide6.QtGui import (
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.27.0"
+APP_VERSION = "1.27.1"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -1807,18 +1807,45 @@ SEARCH_ALIASES = [
 ]
 
 
+def _to_halfwidth(text: str) -> str:
+    """全角字母/数字/空格转半角，避免“ＭＯＤ”“１．２０”这类输入匹配不到。"""
+    out = []
+    for ch in str(text):
+        code = ord(ch)
+        if code == 0x3000:
+            code = 0x20
+        elif 0xFF01 <= code <= 0xFF5E:
+            code -= 0xFEE0
+        out.append(chr(code))
+    return "".join(out)
+
+
 def normalize_search_query(query: str) -> str:
-    """把中文关键词映射成 Modrinth 可识别的英文词；英文原词保持不变。"""
+    """统一搜索词：全角转半角、小写、压缩空白；中文关键词映射成 Modrinth 英文同义词。
+
+    - 纯英文/数字：规范化后原样发送（Modrinth 不区分大小写）。
+    - 含中文：命中 SEARCH_ALIASES 则追加英文同义词；若环境装有 pypinyin，
+      额外把中文转拼音，便于按拼音检索；都没有则保留原中文。
+    """
     if not query:
         return ""
-    text = query.strip()
+    text = re.sub(r"\s+", " ", _to_halfwidth(query).strip().lower())
     if not re.search(r"[\u4e00-\u9fff]", text):
         return text
-    english_tokens = re.findall(r"[A-Za-z0-9_]+", text)
+    english_tokens = re.findall(r"[a-z0-9_]+", text)
     mapped = []
     for zh, en in SEARCH_ALIASES:
         if zh in text:
             mapped.extend(en.split())
+    if not mapped:
+        # 可选依赖：pypinyin 存在时把整句转拼音（不强制安装，缺失则静默跳过）
+        try:
+            from pypinyin import lazy_pinyin
+            py = lazy_pinyin(text)
+            if py:
+                mapped = [p for p in py if p]
+        except Exception:
+            mapped = []
     if not mapped:
         return text
     return " ".join(dict.fromkeys(english_tokens + mapped))
@@ -1935,7 +1962,7 @@ class DownloadResolveThread(QThread):
                 return
             self.resolved.emit(download_url, filename)
         except Exception as e:
-            self.failed.emit(f"获取下载信息失败: {e}")
+            self.failed.emit(friendly_error(e, "获取下载信息失败"))
 
 
 # ============ 搜索线程 ============
@@ -2871,7 +2898,7 @@ class SearchThread(QThread):
             self.results.emit(fetch_search_hits(self.query, self.res_type,
                                                 self.mc_version, self.loader))
         except Exception as e:
-            self.error.emit(str(e))
+            self.error.emit(friendly_error(e))
 
 
 # ============ MC 版本列表线程 ============
@@ -2887,7 +2914,7 @@ class MCVersionListThread(QThread):
                 return
             self.list_loaded.emit(versions)
         except Exception as e:
-            self.error.emit(str(e))
+            self.error.emit(friendly_error(e))
 
 
 # ============ MC 版本下载线程 ============
@@ -4302,7 +4329,7 @@ class JavaSetupThread(QThread):
                 return
             self.failed.emit("解压后未在 runtime 目录找到 Java 可执行文件")
         except Exception as e:
-            self.failed.emit("Java 自动下载失败：" + str(e)[:160])
+            self.failed.emit(friendly_error(e, "Java 自动下载失败"))
 
 
 def _parse_version(v):
@@ -4317,6 +4344,79 @@ def _parse_version(v):
     while len(nums) < 3:
         nums.append(0)
     return tuple(nums[:3])
+
+
+# 常见异常/英文报错 -> 中文说明。命中关键词即返回；本身已是中文的消息原样保留。
+_ERROR_RULES = [
+    (("timed out", "timeout", "read timed out", "connect timeout", "超时"),
+     "网络请求超时：服务器响应太慢或当前网络不稳定，请检查网络后重试；也可在设置里切换下载源/镜像。"),
+    (("connection reset", "connection aborted", "connection refused", "failed to establish",
+      "could not connect", "network is unreachable", "name or service not known",
+      "temporary failure in name resolution", "dns", "无法连接", "连接失败", "连接被重置"),
+     "无法连接到服务器：可能是网络断开、防火墙/代理拦截，或域名解析失败。请检查网络、代理设置或稍后重试。"),
+    (("proxy", "代理"),
+     "代理连接失败：请检查系统/启动器的代理设置是否正确，或暂时关闭代理后重试。"),
+    (("ssl", "certificate", "cert verify", "证书"),
+     "HTTPS 证书校验失败：可能是网络代理/抓包工具篡改了证书，或系统时间不正确。请关闭可疑代理、校准系统时间后重试。"),
+    (("403", "forbidden", "rate limit", "api rate limit", "too many requests", "429"),
+     "访问被拒绝或请求过于频繁（GitHub 接口限流）：请稍后再试，或在设置中切换下载源；若使用了代理，可更换节点。"),
+    (("404", "not found", "does not exist", "no such file", "找不到", "不存在"),
+     "资源不存在（404）：可能是版本/模组已下架、链接失效，或所选版本与加载器不匹配。请刷新版本列表或更换版本。"),
+    (("500", "502", "503", "504", "bad gateway", "service unavailable", "gateway timeout"),
+     "服务器暂时不可用（5xx）：这是远端服务的问题，请稍后重试，或切换到镜像源。"),
+    (("permission denied", "errno 13", "access is denied", "拒绝访问", "权限"),
+     "没有文件读写权限：请检查目标目录是否被占用、是否需要管理员权限，或更换游戏目录/备份目录。"),
+    (("no space left", "errno 28", "disk full", "磁盘空间"),
+     "磁盘空间不足：请清理磁盘或在设置中清理临时文件/旧版本后重试。"),
+    (("errno 2", "no such file or directory", "cannot find the path", "系统找不到指定的路径"),
+     "找不到所需文件或目录：可能已被移动/删除，或游戏目录设置不正确。请在设置中重新选择正确的 .minecraft 目录。"),
+    (("sha256", "checksum", "hash mismatch", "校验失败", "完整性"),
+     "文件完整性校验失败：下载可能被中断或损坏，已自动删除损坏文件，请重新下载；若反复失败请切换网络/下载源。"),
+    (("java", "jre", "jdk", "无法找到 java", "java 版本"),
+     "Java 运行环境异常：请在设置中重新自动下载/选择正确的 Java 版本（不同 MC 版本需要的 Java 版本不同）。"),
+    (("microsoft", "ms login", "device code", "oauth", "授权", "登录失败"),
+     "微软登录失败：请确认网络可访问微软登录服务、账号密码正确，并按提示完成设备码授权；若反复失败可改用离线账号。"),
+    (("json", "decode", "parse", "invalid json", "解析"),
+     "数据解析失败：服务器返回内容异常或版本文件损坏，请刷新列表/重新下载该版本。"),
+    (("unzip", "zipfile", "bad zip", "not a zip", "压缩包"),
+     "压缩包损坏或不是有效的 ZIP：下载不完整，请重新下载；若为源码包则不能直接作为程序运行。"),
+    (("keyerror", "indexerror", "typeerror", "attributeerror", "valueerror"),
+     "程序内部数据异常：请尝试刷新版本/资源列表或重启启动器；若仍复现，请在「游戏日志与崩溃诊断」中导出日志反馈。"),
+]
+
+
+def friendly_error(ex, context=""):
+    """把异常对象或英文错误文本转成中文说明。
+
+    - 已是中文（含 CJK 且没有明显英文异常前缀）的消息原样返回，避免重复翻译；
+    - 命中规则表返回对应中文；未命中时保留原始信息，避免吞掉排查线索。
+    context 非空时作为前缀（如“下载失败”）。
+    """
+    if ex is None:
+        msg = ""
+    elif isinstance(ex, BaseException):
+        msg = f"{type(ex).__name__}: {ex}" if str(ex) else type(ex).__name__
+    else:
+        msg = str(ex)
+    raw = msg.strip()
+    low = raw.lower()
+    zh = ""
+    for keys, text in _ERROR_RULES:
+        if any(k in low for k in keys):
+            zh = text
+            break
+    if not zh:
+        # 本身主要是中文，直接保留；否则给一个通用兜底并附上原始摘要
+        if re.search(r"[\u4e00-\u9fff]", raw):
+            zh = raw
+        else:
+            zh = "操作失败，请检查网络、磁盘空间与游戏目录设置后重试。"
+            if raw:
+                zh += f"（原始信息：{raw[:160]}）"
+    # 原文已是中文且本身带场景词（如“下载失败：…”）时不再重复加前缀
+    if context and zh and not (re.search(r"[\u4e00-\u9fff]", raw) and context[:2] in raw):
+        return f"{context}：{zh}"
+    return zh
 
 
 class UpdateCheckThread(QThread):
@@ -4360,9 +4460,9 @@ class UpdateCheckThread(QThread):
             else:
                 self.up_to_date.emit()
         except requests.exceptions.RequestException as e:
-            self.failed.emit(f"网络错误：{str(e)[:100]}")
+            self.failed.emit(friendly_error(e, "检查更新失败"))
         except Exception as e:
-            self.failed.emit(f"检查更新失败：{str(e)[:120]}")
+            self.failed.emit(friendly_error(e, "检查更新失败"))
 
 
 class UpdateDownloadThread(QThread):
@@ -4445,7 +4545,7 @@ class UpdateDownloadThread(QThread):
                     return
             self.done.emit(str(dest))
         except Exception as e:
-            self.failed.emit("更新下载失败：" + str(e)[:160])
+            self.failed.emit(friendly_error(e, "更新下载失败"))
 
 
 class MSLoginThread(QThread):
@@ -4463,11 +4563,11 @@ class MSLoginThread(QThread):
             acc = ms_exchange_to_account(tok["access_token"], tok.get("refresh_token"))
             self.done.emit(acc)
         except AuthError as e:
-            self.failed.emit(str(e))
+            self.failed.emit(friendly_error(e))
         except requests.exceptions.RequestException as e:
-            self.failed.emit(f"网络错误：{str(e)[:100]}")
+            self.failed.emit(friendly_error(e, "微软登录失败"))
         except Exception as e:
-            self.failed.emit(f"登录失败：{str(e)[:100]}")
+            self.failed.emit(friendly_error(e, "微软登录失败"))
 
 
 class LaunchThread(QThread):
@@ -4514,9 +4614,9 @@ class LaunchThread(QThread):
             except OSError as e:
                 raise AuthError(f"进程启动失败：{str(e)[:100]}")
         except AuthError as e:
-            self.failed.emit(str(e))
+            self.failed.emit(friendly_error(e))
         except Exception as e:
-            self.failed.emit(f"启动失败：{str(e)[:120]}")
+            self.failed.emit(friendly_error(e, "启动游戏失败"))
 
 
 # ============ MC 风格物品槽与选择面板 ============
@@ -6169,7 +6269,7 @@ class ProjectDetailThread(QThread):
             versions = vr.json()
             self.loaded.emit(project, versions)
         except Exception as e:
-            self.error.emit(str(e))
+            self.error.emit(friendly_error(e))
 
 
 # ============ 依赖项目信息线程 ============
@@ -6639,8 +6739,8 @@ class BackupWorker(QThread):
             else:
                 raise ValueError(f"未知备份任务：{self.kind}")
             self.done.emit(result)
-        except Exception:
-            self.failed.emit(traceback.format_exc())
+        except Exception as e:
+            self.failed.emit(friendly_error(e, "备份操作失败"))
 
 
 # ============ 主窗口 ============
