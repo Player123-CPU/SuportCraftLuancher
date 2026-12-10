@@ -287,6 +287,7 @@ CONFIG = {
     "aurora_bg": True,          # 无自定义背景图时的动态极光流动背景
     "launch_glow": True,        # 首页主启动按钮的呼吸能量光效
     "update_repo": "Player123-CPU/SuportCraftLuancher",  # GitHub 更新仓库 owner/name，留空不检查更新
+    "backup_full": False,       # 实例备份是否默认完整备份（含版本配置）
 }
 
 
@@ -6314,6 +6315,334 @@ class ResourceCard(QFrame):
         self.icon_label.setPixmap(scaled)
 
 
+# ===================== 实例时间机器（增量快照 / 恢复 / 迁移） =====================
+import zipfile  # 模块级可用；旧代码在函数内另有局部 import，互不影响
+
+# 标准备份默认纳入的实例用户数据目录（版本隔离下位于 versions/<id>/）
+BACKUP_USER_DIRS = (
+    "mods", "config", "saves", "resourcepacks", "shaderpacks",
+    "texturepacks", "screenshots", "crash-reports", "logs",
+    "kubejs", "datapacks", "global_packs", "scripts", "defaultconfigs",
+    "fancymenu_data", "journeymap", "ftbbackups", "worlds",
+)
+BACKUP_USER_FILES = (
+    "options.txt", "optionsof.txt", "servers.dat", "usercache.json",
+    "usernamecache.json", "realms", "server-resource-packs", "icon.png",
+)
+# 完整备份时仍可重新下载、体积巨大的目录，默认排除
+BACKUP_EXCLUDE_DIRS = {
+    "assets", "libraries", "bin", "natives", "cache", ".cache",
+    "webcache", "screenshots_cache",
+}
+BACKUP_MANIFEST = "manifest.json"
+
+
+def _backup_safe_name(name):
+    return re.sub(r'[\\/:*?"<>|\s]+', "_", str(name or "instance")).strip("_") or "instance"
+
+
+def _backup_safe_label(label):
+    return re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", str(label or "")).strip("_")[:40]
+
+
+def backup_root(vid):
+    return Path(CONFIG_DIR) / "instance_backups" / _backup_safe_name(vid)
+
+
+def _backup_iter_files(base, rel_dirs=None, exclude_dirs=None):
+    """生成 (相对路径, 绝对路径)。rel_dirs 给定则只遍历这些顶层目录 + 顶层用户文件；
+    否则完整遍历并跳过 exclude_dirs 中的可重建大目录。"""
+    base = Path(base)
+    if rel_dirs is not None:
+        for d in rel_dirs:
+            top = base / d
+            if top.is_dir():
+                for p in top.rglob("*"):
+                    if p.is_file() and not p.is_symlink():
+                        try:
+                            yield p.relative_to(base), p
+                        except ValueError:
+                            continue
+        for f in BACKUP_USER_FILES:
+            fp = base / f
+            if fp.is_file():
+                yield Path(f), fp
+        return
+    for root, dirs, files in os.walk(base):
+        if exclude_dirs:
+            dirs[:] = [d for d in dirs if d not in exclude_dirs]
+        for fn in files:
+            p = Path(root) / fn
+            if p.is_file() and not p.is_symlink():
+                try:
+                    yield p.relative_to(base), p
+                except ValueError:
+                    continue
+
+
+def _backup_collect(vdir, full):
+    rels, total = [], 0
+    if full:
+        gen = _backup_iter_files(vdir, exclude_dirs=BACKUP_EXCLUDE_DIRS)
+    else:
+        gen = _backup_iter_files(vdir, rel_dirs=BACKUP_USER_DIRS)
+    for rel, src in gen:
+        try:
+            size = src.stat().st_size
+        except OSError:
+            continue
+        rels.append((rel, src, size))
+        total += size
+    return rels, total
+
+
+def _backup_disk_usage(path):
+    """按 inode 去重统计实际占用字节（硬链接只算一次）。"""
+    seen, blocks = set(), 0
+    for p in Path(path).rglob("*"):
+        try:
+            st = p.stat()
+            if p.is_file():
+                key = (st.st_dev, st.st_ino)
+                if key not in seen:
+                    seen.add(key)
+                    blocks += st.st_blocks
+        except OSError:
+            continue
+    return blocks * 512
+
+
+def _backup_detect_mc(vdir):
+    try:
+        jf = Path(vdir) / f"{Path(vdir).name}.json"
+        if jf.exists():
+            return str(json.loads(jf.read_text(encoding="utf-8")).get("id", ""))
+    except Exception:
+        pass
+    return ""
+
+
+def list_snapshots(vid):
+    root = backup_root(vid)
+    out = []
+    if not root.is_dir():
+        return out
+    for d in sorted(root.iterdir(), reverse=True):
+        if not d.is_dir():
+            continue
+        mf = d / BACKUP_MANIFEST
+        manifest = {}
+        if mf.exists():
+            try:
+                manifest = json.loads(mf.read_text(encoding="utf-8"))
+            except Exception:
+                manifest = {}
+        out.append({"dir": d.name, "path": str(d), "manifest": manifest})
+    return out
+
+
+def create_snapshot(vdir, vid, label="", full=False, progress=None):
+    """创建增量快照：未变化文件用硬链接复用父快照，变化/新增文件复制。"""
+    vdir = Path(vdir)
+    root = backup_root(vid)
+    root.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    base_name = f"{ts}_{_backup_safe_label(label) or 'snapshot'}"
+    snap = root / base_name
+    i = 1
+    while snap.exists():
+        snap = root / f"{base_name}_{i}"
+        i += 1
+
+    # 父快照必须在创建当前目录之前选取，否则会把尚未写入的自己当成增量基准
+    parent = None
+    snaps = list_snapshots(vid)
+    if snaps:
+        parent = Path(snaps[0]["path"])
+
+    snap.mkdir(parents=True)
+
+    files, total = _backup_collect(vdir, full)
+    n = len(files)
+    for idx, (rel, src, size) in enumerate(files):
+        dst = snap / rel
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            continue
+        linked = False
+        if parent is not None:
+            psrc = parent / rel
+            try:
+                if psrc.is_file() and psrc.stat().st_size == size \
+                        and psrc.stat().st_mtime_ns == src.stat().st_mtime_ns:
+                    os.link(psrc, dst)
+                    linked = True
+            except OSError:
+                linked = False
+        if not linked:
+            try:
+                shutil.copy2(src, dst)
+            except OSError:
+                continue
+        if progress and (idx % 200 == 0 or idx == n - 1):
+            progress(int((idx + 1) / max(n, 1) * 100), f"备份文件 {idx + 1}/{n}")
+
+    manifest = {
+        "vid": vid,
+        "label": label or "手动快照",
+        "created": time.time(),
+        "created_str": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "full": bool(full),
+        "files": n,
+        "logical_bytes": total,
+        "disk_bytes": _backup_disk_usage(snap),
+        "parent": parent.name if parent else None,
+        "mc_version": _backup_detect_mc(vdir),
+    }
+    (snap / BACKUP_MANIFEST).write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"path": str(snap), "manifest": manifest}
+
+
+def restore_snapshot(vdir, snap_dir, progress=None, delete_extra=False):
+    """恢复：先自动建一个恢复前安全快照，再把快照文件覆盖回实例。
+    默认不删除快照之外的新增文件（避免误删）；delete_extra=True 时仅在
+    标准用户数据目录内清理快照中不存在的文件。"""
+    vdir = Path(vdir)
+    snap = Path(snap_dir)
+    safety = create_snapshot(vdir, vdir.name, "恢复前自动备份",
+                             full=False, progress=progress)
+    files = [p for p in snap.rglob("*")
+             if p.is_file() and p.name != BACKUP_MANIFEST]
+    n = len(files)
+    for i, src in enumerate(files):
+        rel = src.relative_to(snap)
+        dst = vdir / rel
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        except OSError:
+            continue
+        if progress and (i % 200 == 0 or i == n - 1):
+            progress(int((i + 1) / max(n, 1) * 100), f"恢复文件 {i + 1}/{n}")
+
+    removed = 0
+    if delete_extra:
+        for d in BACKUP_USER_DIRS:
+            top = vdir / d
+            if not top.is_dir():
+                continue
+            for p in list(top.rglob("*")):
+                if p.is_file():
+                    rel = p.relative_to(vdir)
+                    if not (snap / rel).exists():
+                        try:
+                            p.unlink()
+                            removed += 1
+                        except OSError:
+                            pass
+    return {"safety": safety, "restored": n, "removed": removed}
+
+
+def export_snapshot_zip(snap_dir, out_zip, progress=None):
+    snap = Path(snap_dir)
+    out = Path(out_zip)
+    files = [p for p in snap.rglob("*") if p.is_file()]
+    n = len(files)
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+        for i, p in enumerate(files):
+            zf.write(p, arcname=str(Path(snap.name) / p.relative_to(snap)))
+            if progress and (i % 200 == 0 or i == n - 1):
+                progress(int((i + 1) / max(n, 1) * 100), f"打包 {i + 1}/{n}")
+    return {"zip": str(out), "files": n, "bytes": out.stat().st_size}
+
+
+def export_instance_zip(vdir, out_zip, full=False, progress=None):
+    vdir = Path(vdir)
+    out = Path(out_zip)
+    files, _total = _backup_collect(vdir, full)
+    n = len(files)
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+        for i, (rel, src, _size) in enumerate(files):
+            zf.write(src, arcname=str(Path(vdir.name) / rel))
+            if progress and (i % 200 == 0 or i == n - 1):
+                progress(int((i + 1) / max(n, 1) * 100), f"打包 {i + 1}/{n}")
+    return {"zip": str(out), "files": n, "bytes": out.stat().st_size}
+
+
+def import_snapshot_zip(zip_path, vid, progress=None):
+    """导入备份 zip：校验路径穿越，解压到该实例的备份目录；
+    若 zip 内有一层顶层目录则自动展平，确保 manifest 位于快照根。"""
+    root = backup_root(vid)
+    root.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    target = root / f"{ts}_imported"
+    i = 1
+    while target.exists():
+        target = root / f"{ts}_imported_{i}"
+        i += 1
+    target.mkdir(parents=True)
+    target_resolved = target.resolve()
+    with zipfile.ZipFile(zip_path) as zf:
+        for info in zf.infolist():
+            dest = (target / info.filename).resolve()
+            if not str(dest).startswith(str(target_resolved)):
+                raise ValueError(f"备份包包含非法路径：{info.filename}")
+        zf.extractall(target)
+
+    if not (target / BACKUP_MANIFEST).exists():
+        subs = [d for d in target.iterdir() if d.is_dir()]
+        if len(subs) == 1 and (subs[0] / BACKUP_MANIFEST).exists():
+            inner = subs[0]
+            for item in list(inner.iterdir()):
+                shutil.move(str(item), str(target / item.name))
+            try:
+                inner.rmdir()
+            except OSError:
+                pass
+    if not (target / BACKUP_MANIFEST).exists():
+        (target / BACKUP_MANIFEST).write_text(json.dumps({
+            "vid": vid, "label": "导入的实例数据", "created": time.time(),
+            "created_str": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "full": False, "files": sum(1 for p in target.rglob("*") if p.is_file()),
+            "logical_bytes": 0, "disk_bytes": 0, "parent": None,
+            "mc_version": _backup_detect_mc(target),
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"path": str(target)}
+
+
+class BackupWorker(QThread):
+    progress = Signal(int, str)
+    done = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, kind, **kwargs):
+        super().__init__()
+        self.kind = kind
+        self.kw = kwargs
+
+    def run(self):
+        try:
+            import traceback
+            cb = lambda p, m: self.progress.emit(int(p), str(m))
+            if self.kind == "create":
+                result = create_snapshot(progress=cb, **self.kw)
+            elif self.kind == "restore":
+                result = restore_snapshot(progress=cb, **self.kw)
+            elif self.kind == "export_snap":
+                result = export_snapshot_zip(progress=cb, **self.kw)
+            elif self.kind == "export_instance":
+                result = export_instance_zip(progress=cb, **self.kw)
+            elif self.kind == "import":
+                result = import_snapshot_zip(progress=cb, **self.kw)
+            else:
+                raise ValueError(f"未知备份任务：{self.kind}")
+            self.done.emit(result)
+        except Exception:
+            self.failed.emit(traceback.format_exc())
+
+
 # ============ 主窗口 ============
 class PCLDownloader(QMainWindow):
     def __init__(self):
@@ -6749,6 +7078,7 @@ class PCLDownloader(QMainWindow):
             ("材质包", "材质包"),
             ("整合包", "整合包"),
             ("存档", "存档管理"),
+            ("备份", "实例备份"),
             ("截图", "截图管理"),
             ("版本管理", "版本管理"),
             ("账号", "账号"),
@@ -7362,6 +7692,11 @@ class PCLDownloader(QMainWindow):
         # 存档管理页
         if page == "存档":
             self._show_saves()
+            return
+
+        # 实例备份 / 时间机器
+        if page == "备份":
+            self._show_backups()
             return
 
         # 截图管理页
@@ -8634,6 +8969,371 @@ class PCLDownloader(QMainWindow):
             self._show_version_manager()
         except Exception as e:
             QMessageBox.warning(self, "删除失败", f"无法删除：{e}")
+
+    # ===================== 实例时间机器（UI） =====================
+    def _backup_current_vid(self):
+        try:
+            return self._backup_vid_combo.currentText().strip()
+        except Exception:
+            return ""
+
+    def _backup_set_busy(self, busy):
+        try:
+            for b in getattr(self, "_backup_buttons", []):
+                b.setEnabled(not busy)
+            self._backup_progress.setVisible(busy)
+            if not busy:
+                self._backup_progress.setValue(0)
+        except Exception:
+            pass
+
+    def _backup_refresh_instances(self):
+        combo = getattr(self, "_backup_vid_combo", None)
+        if combo is None:
+            return
+        cur = combo.currentText()
+        vids = self._installed_instances()
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItems(vids)
+        if cur in vids:
+            combo.setCurrentText(cur)
+        combo.blockSignals(False)
+        self._backup_refresh_list()
+
+    def _backup_refresh_list(self):
+        layout = getattr(self, "_backup_list", None)
+        if layout is None:
+            return
+        while layout.count():
+            item = layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        vid = self._backup_current_vid()
+        if not vid:
+            empty = QLabel("本机还没有已下载的游戏实例。请先在「游戏版本」下载版本，再创建快照。")
+            empty.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px; padding: 30px 0;")
+            layout.addWidget(empty)
+            return
+        snaps = list_snapshots(vid)
+        if not snaps:
+            empty = QLabel("还没有快照。建议在安装大型 MOD 整合、升级版本或改动存档前创建一个。")
+            empty.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px; padding: 30px 0;")
+            layout.addWidget(empty)
+            return
+        for info in snaps:
+            m = info.get("manifest") or {}
+            card = QFrame()
+            card.setObjectName("settingsCard")
+            card.setStyleSheet(self._shot_card_style())
+            cl = QVBoxLayout(card)
+            cl.setSpacing(8)
+            top = QHBoxLayout()
+            title = QLabel(
+                f"{m.get('created_str', '')}　{m.get('label', '手动快照')}"
+                + ("　<span style='color:%s'>[完整]</span>" % PRIMARY_COLOR if m.get("full") else "")
+            )
+            title.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {TEXT_PRIMARY};")
+            title.setTextFormat(Qt.RichText)
+            top.addWidget(title, 1)
+            size_lb = QLabel(
+                f"{m.get('files', 0)} 个文件 · 逻辑 {human_size(m.get('logical_bytes', 0))}"
+                f" · 实际 {human_size(m.get('disk_bytes', 0))}"
+            )
+            size_lb.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+            top.addWidget(size_lb)
+            cl.addLayout(top)
+            if m.get("parent"):
+                inc = QLabel(f"增量快照，未变化文件硬链接自：{m.get('parent')}")
+                inc.setStyleSheet(f"font-size: 10px; color: {TEXT_SECONDARY};")
+                cl.addWidget(inc)
+            btns = QHBoxLayout()
+            restore_b = self._save_btn("恢复此快照", lambda _=False, i=info: self._backup_restore(i))
+            export_b = self._save_btn("导出 ZIP", lambda _=False, i=info: self._backup_export_snap(i))
+            del_b = self._save_btn("删除", lambda _=False, i=info: self._backup_delete(i))
+            btns.addWidget(restore_b)
+            btns.addWidget(export_b)
+            btns.addWidget(del_b)
+            btns.addStretch()
+            cl.addLayout(btns)
+            layout.addWidget(card)
+
+    def _backup_start(self, worker, action):
+        self._backup_worker = worker
+        worker.progress.connect(self._backup_on_progress)
+        worker.done.connect(lambda r: self._backup_on_done(r, action))
+        worker.failed.connect(lambda e: self._backup_on_failed(e, action))
+        worker.start()
+
+    def _backup_on_progress(self, pct, msg):
+        try:
+            self._backup_progress.setValue(pct)
+            self._backup_status.setText(msg)
+        except Exception:
+            pass
+
+    def _backup_on_done(self, result, action):
+        self._backup_set_busy(False)
+        try:
+            self._backup_status.setText("操作完成")
+        except Exception:
+            pass
+        w = getattr(self, "_backup_worker", None)
+        if w is not None:
+            try:
+                w.deleteLater()
+            except Exception:
+                pass
+            self._backup_worker = None
+        try:
+            if action == "create":
+                m = result.get("manifest", {})
+                QMessageBox.information(
+                    self, "快照已创建",
+                    f"已保存快照「{m.get('label', '')}」\n"
+                    f"{m.get('files', 0)} 个文件，实际占用 {human_size(m.get('disk_bytes', 0))}。")
+            elif action == "restore":
+                QMessageBox.information(
+                    self, "恢复完成",
+                    f"已恢复 {result.get('restored', 0)} 个文件。\n"
+                    f"恢复前的安全快照已自动创建，可在时间线中找回。")
+            elif action in ("export_snap", "export_instance"):
+                QMessageBox.information(
+                    self, "导出完成",
+                    f"已导出 {result.get('files', 0)} 个文件到：\n{result.get('zip', '')}")
+            elif action == "import":
+                QMessageBox.information(self, "导入完成", "备份包已导入，可在时间线中查看并恢复。")
+            self._backup_refresh_list()
+        except Exception:
+            pass
+
+    def _backup_on_failed(self, err, action):
+        self._backup_set_busy(False)
+        try:
+            self._backup_status.setText("操作失败")
+        except Exception:
+            pass
+        w = getattr(self, "_backup_worker", None)
+        if w is not None:
+            try:
+                w.deleteLater()
+            except Exception:
+                pass
+            self._backup_worker = None
+        try:
+            QMessageBox.critical(self, "备份操作失败", f"{action} 失败：\n\n{err[-1200:]}")
+        except Exception:
+            pass
+
+    def _backup_create(self):
+        vid = self._backup_current_vid()
+        if not vid:
+            QMessageBox.information(self, "无法创建快照", "请先选择一个已安装的游戏实例。")
+            return
+        vdir = Path(self.minecraft_dir) / "versions" / vid
+        if not vdir.is_dir():
+            QMessageBox.warning(self, "实例不存在", f"找不到实例目录：\n{vdir}")
+            return
+        label = self._backup_label_edit.text().strip()
+        full = self._backup_full_chk.isChecked()
+        CONFIG["backup_full"] = full
+        save_config()
+        self._backup_set_busy(True)
+        self._backup_status.setText("正在创建快照…")
+        self._backup_start(
+            BackupWorker("create", vdir=str(vdir), vid=vid, label=label, full=full),
+            "create")
+
+    def _backup_restore(self, info):
+        vid = self._backup_current_vid()
+        if not vid:
+            return
+        vdir = Path(self.minecraft_dir) / "versions" / vid
+        purge = self._backup_purge_chk.isChecked()
+        m = info.get("manifest") or {}
+        extra = ("\n\n将删除快照中不存在的 MOD/存档等用户文件（仅在用户数据目录内）。"
+                 if purge else "\n\n快照之外新增的 MOD、存档会保留，不会被删除。")
+        ans = QMessageBox.warning(
+            self, "恢复快照",
+            f"确定把实例「{vid}」恢复到 {m.get('created_str', '该快照')} 吗？\n"
+            f"恢复前会自动创建一个安全快照，当前文件不会丢失。{extra}",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ans != QMessageBox.Yes:
+            return
+        self._backup_set_busy(True)
+        self._backup_status.setText("正在恢复（含恢复前自动备份）…")
+        self._backup_start(
+            BackupWorker("restore", vdir=str(vdir), snap_dir=info["path"],
+                          delete_extra=purge),
+            "restore")
+
+    def _backup_delete(self, info):
+        m = info.get("manifest") or {}
+        ans = QMessageBox.warning(
+            self, "删除快照",
+            f"确定删除快照「{m.get('created_str', '')} {m.get('label', '')}」吗？\n"
+            "删除后不可恢复（不影响当前游戏文件）。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ans != QMessageBox.Yes:
+            return
+        try:
+            shutil.rmtree(info["path"], ignore_errors=True)
+        except Exception as e:
+            QMessageBox.warning(self, "删除失败", str(e))
+        self._backup_refresh_list()
+
+    def _backup_export_snap(self, info):
+        vid = self._backup_current_vid()
+        default = f"PCL备份_{vid}_{time.strftime('%Y%m%d-%H%M%S')}.zip"
+        path, _ = QFileDialog.getSaveFileName(self, "导出快照 ZIP", default, "ZIP 压缩包 (*.zip)")
+        if not path:
+            return
+        self._backup_set_busy(True)
+        self._backup_status.setText("正在打包快照…")
+        self._backup_start(
+            BackupWorker("export_snap", snap_dir=info["path"], out_zip=path),
+            "export_snap")
+
+    def _backup_export_instance(self):
+        vid = self._backup_current_vid()
+        if not vid:
+            QMessageBox.information(self, "无法导出", "请先选择一个游戏实例。")
+            return
+        vdir = Path(self.minecraft_dir) / "versions" / vid
+        default = f"PCL实例数据_{vid}_{time.strftime('%Y%m%d-%H%M%S')}.zip"
+        path, _ = QFileDialog.getSaveFileName(self, "导出当前实例数据", default, "ZIP 压缩包 (*.zip)")
+        if not path:
+            return
+        full = self._backup_full_chk.isChecked()
+        self._backup_set_busy(True)
+        self._backup_status.setText("正在打包实例数据…")
+        self._backup_start(
+            BackupWorker("export_instance", vdir=str(vdir), out_zip=path, full=full),
+            "export_instance")
+
+    def _backup_import(self):
+        vid = self._backup_current_vid()
+        if not vid:
+            QMessageBox.information(self, "无法导入", "请先选择要导入到的目标实例。")
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "选择备份 ZIP", "", "备份包 (*.zip)")
+        if not path:
+            return
+        self._backup_set_busy(True)
+        self._backup_status.setText("正在导入备份包…")
+        self._backup_start(
+            BackupWorker("import", zip_path=path, vid=vid), "import")
+
+    def _backup_open_dir(self):
+        vid = self._backup_current_vid()
+        target = backup_root(vid) if vid else Path(CONFIG_DIR)
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        except Exception:
+            pass
+
+    def _show_backups(self):
+        self._clear_results()
+        page = QWidget()
+        page.setStyleSheet(f"background: {container_bg()};")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(14)
+
+        title = QLabel("实例备份 · 时间机器")
+        title.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {TEXT_PRIMARY};")
+        layout.addWidget(title)
+        tip = QLabel(
+            "为每个实例的 MOD、配置、存档、资源包、截图等创建增量快照；未改动的文件通过硬链接去重，"
+            "节省磁盘空间。恢复前会自动再备份一次，可随时回滚。完整备份额外包含版本配置，"
+            "但不含可重新下载的 assets/libraries 等大目录。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+        layout.addWidget(tip)
+
+        card = QFrame()
+        card.setObjectName("settingsCard")
+        card.setStyleSheet(self._shot_card_style())
+        cl = QVBoxLayout(card)
+        cl.setSpacing(10)
+
+        row1 = QHBoxLayout()
+        row1.addWidget(QLabel("实例："))
+        self._backup_vid_combo = QComboBox()
+        self._backup_vid_combo.setFixedHeight(30)
+        self._backup_vid_combo.setMinimumWidth(200)
+        self._backup_vid_combo.setStyleSheet(f"""
+            QComboBox {{ border: 1px solid {BORDER_COLOR}; border-radius: 8px;
+                padding: 2px 8px; background: {card_surface_bg()}; color: {TEXT_PRIMARY}; font-size: 12px; }}
+            QComboBox:hover {{ border: 1px solid {PRIMARY_COLOR}; }}
+            QComboBox QAbstractItemView {{ background: {overlay_surface_bg()};
+                color: {TEXT_PRIMARY}; selection-background-color: {PRIMARY_COLOR};
+                border: 1px solid {BORDER_COLOR}; border-radius: 6px; }}
+        """)
+        row1.addWidget(self._backup_vid_combo, 1)
+        refresh_b = self._save_btn("刷新", self._backup_refresh_instances)
+        row1.addWidget(refresh_b)
+        self._backup_full_chk = QCheckBox("完整备份（含版本配置，体积更大）")
+        self._backup_full_chk.setChecked(bool(CONFIG.get("backup_full", False)))
+        self._backup_full_chk.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 12px;")
+        row1.addWidget(self._backup_full_chk)
+        cl.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("备注："))
+        self._backup_label_edit = QLineEdit()
+        self._backup_label_edit.setFixedHeight(30)
+        self._backup_label_edit.setPlaceholderText("例如：装完光影前 / 升级 MC 前")
+        self._backup_label_edit.setStyleSheet(f"""
+            QLineEdit {{ border: 1px solid {BORDER_COLOR}; border-radius: 8px;
+                padding: 0 12px; font-size: 12px; color: {TEXT_PRIMARY};
+                background: {card_surface_bg()}; }}
+            QLineEdit:focus {{ border: 1px solid {PRIMARY_COLOR}; }}
+        """)
+        row2.addWidget(self._backup_label_edit, 1)
+        self._backup_buttons = []
+        for text, handler in (
+            ("创建快照", self._backup_create),
+            ("导入备份包", self._backup_import),
+            ("导出当前实例", self._backup_export_instance),
+            ("打开备份目录", self._backup_open_dir),
+        ):
+            b = self._save_btn(text, handler)
+            self._backup_buttons.append(b)
+            row2.addWidget(b)
+        cl.addLayout(row2)
+
+        row3 = QHBoxLayout()
+        self._backup_purge_chk = QCheckBox("恢复时删除快照中不存在的文件（谨慎，仅清理用户数据目录）")
+        self._backup_purge_chk.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px;")
+        row3.addWidget(self._backup_purge_chk)
+        row3.addStretch()
+        cl.addLayout(row3)
+        layout.addWidget(card)
+
+        self._backup_progress = QProgressBar()
+        self._backup_progress.setRange(0, 100)
+        self._backup_progress.setVisible(False)
+        layout.addWidget(self._backup_progress)
+        self._backup_status = QLabel("")
+        self._backup_status.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+        layout.addWidget(self._backup_status)
+
+        list_title = QLabel("快照时间线")
+        list_title.setStyleSheet(f"font-size: 14px; font-weight: 600; color: {TEXT_PRIMARY};")
+        layout.addWidget(list_title)
+        self._backup_list = QVBoxLayout()
+        self._backup_list.setSpacing(10)
+        list_holder = QWidget()
+        list_holder.setLayout(self._backup_list)
+        layout.addWidget(list_holder)
+        layout.addStretch()
+
+        self.results_layout.addWidget(page)
+        self._backup_vid_combo.currentIndexChanged.connect(
+            lambda *_: self._backup_refresh_list())
+        self._backup_refresh_instances()
 
     def _show_saves(self):
         self._clear_results()
@@ -10148,6 +10848,7 @@ class PCLDownloader(QMainWindow):
             "材质包": "texture resourcepack 材质 资源包",
             "整合包": "modpack 整合包",
             "存档": "save 存档 世界 备份",
+            "备份": "backup snapshot 备份 快照 恢复 回滚 迁移 时间机器",
             "截图": "screenshot 截图 相册",
             "版本管理": "instance 实例 版本管理",
             "账号": "account login 登录 微软 离线",
@@ -10156,7 +10857,7 @@ class PCLDownloader(QMainWindow):
         pages = [
             ("启动", "启动器"), ("游戏版本", "游戏版本"), ("MOD", "MOD"),
             ("光影", "光影"), ("材质包", "材质包"), ("整合包", "整合包"),
-            ("存档", "存档管理"), ("截图", "截图管理"), ("版本管理", "版本管理"),
+            ("存档", "存档管理"), ("备份", "实例备份"), ("截图", "截图管理"), ("版本管理", "版本管理"),
             ("账号", "账号"), ("设置", "设置"),
         ]
         acts = []
@@ -10194,6 +10895,9 @@ class PCLDownloader(QMainWindow):
             {"group": "工具", "title": "打开游戏目录",
              "keywords": "minecraft dir folder 目录 文件夹 .minecraft",
              "cb": self._open_minecraft_dir},
+            {"group": "工具", "title": "实例备份与恢复（时间机器）",
+             "keywords": "backup snapshot 备份 快照 恢复 回滚 迁移 存档",
+             "cb": lambda: self._switch_page("备份")},
             {"group": "工具", "title": "游戏日志与崩溃诊断",
              "keywords": "log crash 崩溃 日志 诊断 报错",
              "cb": self._show_game_logs},
@@ -10248,18 +10952,25 @@ class PCLDownloader(QMainWindow):
         self._stop_loading_anim()
         while self.results_layout.count():
             item = self.results_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+            w = item.widget()
+            if w:
+                # takeAt 只把控件移出布局，deleteLater 要等事件循环；
+                # 立即 hide 可避免快速切页/截图时旧页面残留在原位形成叠影。
+                try:
+                    w.hide()
+                except Exception:
+                    pass
+                w.deleteLater()
 
     def _on_filter_changed(self):
         """筛选条件变化后自动重新搜索，避免用户还需要手动点搜索按钮。"""
-        if self.current_page in ("启动", "游戏版本", "账号", "存档", "设置", "截图", "版本管理"):
+        if self.current_page in ("启动", "游戏版本", "账号", "存档", "备份", "设置", "截图", "版本管理"):
             return
         self._do_search()
 
     def _do_search(self):
         query = self.search_input.text().strip()
-        if self.current_page in ("启动", "游戏版本", "账号", "存档", "设置", "截图", "版本管理"):
+        if self.current_page in ("启动", "游戏版本", "账号", "存档", "备份", "设置", "截图", "版本管理"):
             return
 
         res_type = RESOURCE_TYPES.get(self.current_page, "mod")
