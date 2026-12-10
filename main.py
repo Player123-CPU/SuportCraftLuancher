@@ -840,6 +840,144 @@ def _is_dark_theme():
     return str(CONFIG.get("theme", "tech")) in ("dark", "tech")
 
 
+# 当前自定义背景的平均亮度（0–255），由 _BgWidget 加载图片时写入；None 表示无背景图。
+_BG_LUM = None
+
+
+def _effective_dark():
+    """按钮/文字对比度应按“实际承载面”明暗决定：
+    有自定义背景图时按图片平均亮度，否则按当前主题。"""
+    if _bg_on() and _BG_LUM is not None:
+        return _BG_LUM < 128
+    return _is_dark_theme()
+
+
+def _mix_hex(hex_color, target=(255, 255, 255), ratio=0.0):
+    """把 hex 颜色向 target 混合 ratio（0=原色，1=target），返回 rgb 三元组。"""
+    r, g, b = _hex_to_rgb(hex_color)
+    tr, tg, tb = target
+    return (int(r + (tr - r) * ratio),
+            int(g + (tg - g) * ratio),
+            int(b + (tb - b) * ratio))
+
+
+def _rgba_hex(hex_color, alpha):
+    r, g, b = _hex_to_rgb(hex_color)
+    return f"rgba({r},{g},{b},{alpha})"
+
+
+def glass_text():
+    """玻璃按钮上的主文字色（随背景明暗）。"""
+    return "#EAF1FB" if _effective_dark() else "#16202E"
+
+
+def glass_btn_bg():
+    """普通玻璃按钮的纵向渐变：顶部受光略亮、底部略暗，模拟玻璃厚度与反光。"""
+    if _effective_dark():
+        return ("qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+                "stop:0 rgba(255,255,255,0.16),"
+                "stop:0.48 rgba(255,255,255,0.07),"
+                "stop:1 rgba(255,255,255,0.035))")
+    return ("qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+            "stop:0 rgba(255,255,255,0.78),"
+            "stop:0.5 rgba(255,255,255,0.52),"
+            "stop:1 rgba(255,255,255,0.38))")
+
+
+def glass_btn_hover_bg():
+    if _effective_dark():
+        return ("qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+                "stop:0 rgba(255,255,255,0.24),"
+                "stop:0.5 rgba(255,255,255,0.12),"
+                "stop:1 rgba(255,255,255,0.07))")
+    return ("qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+            "stop:0 rgba(255,255,255,0.92),"
+            "stop:0.5 rgba(255,255,255,0.68),"
+            "stop:1 rgba(255,255,255,0.52))")
+
+
+def glass_btn_pressed_bg():
+    if _effective_dark():
+        return "rgba(255,255,255,0.06)"
+    return "rgba(120,132,150,0.16)"
+
+
+def glass_btn_border():
+    """玻璃描边：暗面用白色低透明，亮面用中性灰，保证轮廓可见。"""
+    return "rgba(255,255,255,0.22)" if _effective_dark() else "rgba(120,132,150,0.30)"
+
+
+def glass_btn_hover_border():
+    return _rgba_hex(PRIMARY_COLOR, 0.75)
+
+
+def primary_glass_bg():
+    """主操作（CTA）玻璃：主色半透渐变 + 顶部高光，保留强调色识别度。"""
+    if _effective_dark():
+        return ("qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+                f"stop:0 {_rgba_hex(PRIMARY_HOVER, 0.96)},"
+                f"stop:0.55 {_rgba_hex(PRIMARY_COLOR, 0.92)},"
+                f"stop:1 {_rgba_hex(PRIMARY_DARK, 0.92)})")
+    return ("qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+            f"stop:0 {_rgba_hex(PRIMARY_HOVER, 0.92)},"
+            f"stop:0.55 {_rgba_hex(PRIMARY_COLOR, 0.88)},"
+            f"stop:1 {_rgba_hex(PRIMARY_DARK, 0.88)})")
+
+
+def primary_glass_border():
+    return "rgba(255,255,255,0.30)"
+
+
+def danger_glass_bg():
+    return ("qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+            "stop:0 rgba(232,17,35,0.92),stop:1 rgba(197,15,31,0.90))")
+
+
+def glass_button_qss(radius=RADIUS_BUTTON, padding="6px 14px",
+                     font_size=FS_BODY, variant="default", bold=False):
+    """生成一套完整的玻璃按钮 QSS（default/hover/pressed/disabled）。
+
+    variant: default 普通玻璃 / primary 主色玻璃 / danger 危险玻璃。
+    尺寸（padding/font_size/radius）由调用方按控件覆盖。
+    """
+    text = glass_text()
+    weight = "600" if bold else "500"
+    if variant == "primary":
+        bg, hover_bg, pressed_bg = primary_glass_bg(), primary_glass_bg(), _rgba_hex(PRIMARY_DARK, 0.95)
+        border, hover_border = primary_glass_border(), primary_glass_border()
+        color = "#FFFFFF"
+    elif variant == "danger":
+        bg, hover_bg, pressed_bg = danger_glass_bg(), danger_glass_bg(), "rgba(160,10,24,0.95)"
+        border, hover_border = "rgba(255,255,255,0.28)", "rgba(255,255,255,0.4)"
+        color = "#FFFFFF"
+    else:
+        bg, hover_bg, pressed_bg = glass_btn_bg(), glass_btn_hover_bg(), glass_btn_pressed_bg()
+        border, hover_border = glass_btn_border(), glass_btn_hover_border()
+        color = text
+    return f"""
+        QPushButton {{
+            background: {bg};
+            color: {color};
+            border: 1px solid {border};
+            border-radius: {radius}px;
+            padding: {padding};
+            font-size: {font_size}px;
+            font-weight: {weight};
+        }}
+        QPushButton:hover {{
+            background: {hover_bg};
+            border: 1px solid {hover_border};
+        }}
+        QPushButton:pressed {{ background: {pressed_bg}; }}
+        QPushButton:disabled {{
+            background: {DISABLED_BTN};
+            color: {TEXT_SECONDARY};
+            border: 1px solid transparent;
+        }}
+        QPushButton:focus {{ border: 1px solid {PRIMARY_COLOR}; }}
+    """
+
+
 def _rgba(r, g, b, a):
     return f"rgba({r},{g},{b},{a})"
 
@@ -916,21 +1054,11 @@ def build_global_qss():
     真实高斯模糊需要平台原生后端（Win11 Mica/Acrylic），当前未假装支持。
     各页面内联样式会覆盖对应控件，本 QSS 主要补齐原生类型的默认态、浮层与控件状态。
     """
+    btn_qss = glass_button_qss()
     return f"""
     * {{ outline: none; }}
 
-    QPushButton {{
-        background: {button_surface_bg()};
-        color: {TEXT_PRIMARY};
-        border: 1px solid {BORDER_COLOR};
-        border-radius: {RADIUS_BUTTON}px;
-        padding: 6px 14px;
-        font-size: {FS_BODY}px;
-    }}
-    QPushButton:hover {{ border: 1px solid {PRIMARY_HOVER}; background: {NAV_HOVER}; }}
-    QPushButton:pressed {{ background: {BORDER_COLOR}; }}
-    QPushButton:focus {{ border: 1px solid {PRIMARY_COLOR}; }}
-    QPushButton:disabled {{ background: {DISABLED_BTN}; color: {TEXT_SECONDARY}; border: 1px solid transparent; }}
+    {btn_qss}
 
     QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
         background: {input_surface_bg()};
@@ -4729,8 +4857,8 @@ class ItemPickerDialog(QDialog):
             btn.setFixedSize(60, 52)
             btn.setCursor(QCursor(Qt.PointingHandCursor))
             btn.setStyleSheet(f"""
-                QPushButton {{ background: {card_surface_bg()}; color: {TEXT_PRIMARY};
-                    border: 1px solid {BORDER_COLOR}; border-radius: 8px; font-size: 10px; }}
+                QPushButton {{ background: {glass_btn_bg()}; color: {TEXT_PRIMARY};
+                    border: 1px solid {glass_btn_border()}; border-radius: 8px; font-size: 10px; }}
                 QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; color: {PRIMARY_COLOR}; }}
             """)
             btn.clicked.connect(lambda _=False, v=iid: self._choose(v))
@@ -4963,7 +5091,7 @@ class GameLogDialog(QDialog):
         close_btn.setCursor(QCursor(Qt.PointingHandCursor))
         close_btn.setStyleSheet(
             f"QPushButton {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1,"
-            f"stop:0 {PRIMARY_HOVER},stop:1 {PRIMARY_COLOR}); color:white; border:none; "
+            f"stop:0 {PRIMARY_HOVER},stop:1 {PRIMARY_COLOR}); color:white; border: 1px solid {glass_btn_border()}; "
             f"border-radius:6px; padding:0 22px; font-size:12px; }}")
         close_btn.clicked.connect(self.accept)
         bottom.addWidget(close_btn)
@@ -5297,6 +5425,12 @@ class _BgWidget(QWidget):
                     self._pix = p
         except Exception:
             self._pix = QPixmap()
+        # 记录背景平均亮度，供按钮/文字对比度自适应（无图时置空，回退主题）
+        try:
+            global _BG_LUM
+            _BG_LUM = self._luminance() if not self._pix.isNull() else None
+        except Exception:
+            _BG_LUM = None
         self.update()
         self._sync_aurora()
 
@@ -6149,7 +6283,7 @@ class ResourceCard(QFrame):
             QPushButton {{
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR});
                 color: white;
-                border: none;
+                border: 1px solid {glass_btn_border()};
                 border-radius: 8px;
                 font-size: 12px;
                 font-weight: 600;
@@ -6783,7 +6917,7 @@ class PCLDownloader(QMainWindow):
             QPushButton {{
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR});
                 color: white;
-                border: none;
+                border: 1px solid {glass_btn_border()};
                 border-radius: 8px;
                 font-size: 12px;
                 font-weight: 600;
@@ -6799,8 +6933,8 @@ class PCLDownloader(QMainWindow):
         self.local_install_btn.setFixedSize(88, 30)
         self.local_install_btn.setCursor(QCursor(Qt.PointingHandCursor))
         self.local_install_btn.setStyleSheet(f"""
-            QPushButton {{ background: {card_surface_bg()}; color: {PRIMARY_COLOR};
-                border: 1px solid {BORDER_COLOR}; border-radius: 8px;
+            QPushButton {{ background: {glass_btn_bg()}; color: {PRIMARY_COLOR};
+                border: 1px solid {glass_btn_border()}; border-radius: 8px;
                 padding: 0 12px; font-size: 12px; }}
             QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; }}
         """)
@@ -6927,7 +7061,7 @@ class PCLDownloader(QMainWindow):
             QPushButton {{
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR});
                 color: white;
-                border: none;
+                border: 1px solid {glass_btn_border()};
                 border-radius: 8px;
                 padding: 0 12px;
                 font-size: 11px;
@@ -7512,7 +7646,7 @@ class PCLDownloader(QMainWindow):
         launch_btn.setStyleSheet(f"""
             QPushButton {{
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #12B97A, stop:1 #00A467);
-                color: white; border: none; border-radius: 8px;
+                color: white; border: 1px solid {glass_btn_border()}; border-radius: 8px;
                 font-size: 12px; font-weight: 600;
             }}
             QPushButton:hover {{ background: #12B97A; }}
@@ -7527,7 +7661,7 @@ class PCLDownloader(QMainWindow):
         btn.setCursor(QCursor(Qt.PointingHandCursor))
         btn.setStyleSheet(f"""
             QPushButton {{
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR}); color: white; border: none;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR}); color: white; border: 1px solid {glass_btn_border()};
                 border-radius: 8px; font-size: 12px; font-weight: 600;
             }}
             QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
@@ -7934,7 +8068,7 @@ class PCLDownloader(QMainWindow):
         manage_acc.setFixedHeight(30)
         manage_acc.setCursor(QCursor(Qt.PointingHandCursor))
         manage_acc.setStyleSheet(f"""
-            QPushButton {{ background: {card_surface_bg()}; color: {PRIMARY_COLOR}; border: 1px solid {PRIMARY_COLOR};
+            QPushButton {{ background: {glass_btn_bg()}; color: {PRIMARY_COLOR}; border: 1px solid {PRIMARY_COLOR};
                 border-radius: 8px; padding: 0 14px; font-size: 12px; }}
             QPushButton:hover {{ background: {NAV_SELECTED}; }}
             QPushButton:pressed {{ background: {NAV_HOVER}; }}
@@ -7993,7 +8127,7 @@ class PCLDownloader(QMainWindow):
         launch_btn.setStyleSheet(f"""
             QPushButton {{
                 background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 {PRIMARY_HOVER},stop:1 {PRIMARY_DARK});
-                color: white; border: none; border-radius: 12px; padding: 0 28px;
+                color: white; border: 1px solid {glass_btn_border()}; border-radius: 12px; padding: 0 28px;
                 font-size: 15px; font-weight: 700;
             }}
             QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
@@ -8019,7 +8153,7 @@ class PCLDownloader(QMainWindow):
         go_dl.setFixedHeight(30)
         go_dl.setCursor(QCursor(Qt.PointingHandCursor))
         go_dl.setStyleSheet(f"""
-            QPushButton {{ background: {card_surface_bg()}; color: {PRIMARY_COLOR}; border: 1px solid {BORDER_COLOR};
+            QPushButton {{ background: {glass_btn_bg()}; color: {PRIMARY_COLOR}; border: 1px solid {glass_btn_border()};
                 border-radius: 8px; padding: 0 14px; font-size: 12px; }}
             QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; background: {NAV_SELECTED}; }}
             QPushButton:pressed {{ background: {NAV_HOVER}; }}
@@ -8129,7 +8263,7 @@ class PCLDownloader(QMainWindow):
             del_btn.setFixedHeight(28)
             del_btn.setCursor(QCursor(Qt.PointingHandCursor))
             del_btn.setStyleSheet(f"""
-                QPushButton {{ background: {card_surface_bg()}; color: #C50F1F; border: 1px solid #E8B4B8;
+                QPushButton {{ background: {glass_btn_bg()}; color: #C50F1F; border: 1px solid #E8B4B8;
                     border-radius: 6px; padding: 0 12px; font-size: 11px; }}
                 QPushButton:hover {{ background: #FCE7E7; }}
             """)
@@ -8155,7 +8289,7 @@ class PCLDownloader(QMainWindow):
         add_off_btn.setCursor(QCursor(Qt.PointingHandCursor))
         add_off_btn.setStyleSheet(f"""
             QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {PRIMARY_HOVER},stop:1 {PRIMARY_COLOR});
-                color: white; border: none; border-radius: 8px; padding: 0 16px; font-size: 12px; font-weight: 600; }}
+                color: white; border: 1px solid {glass_btn_border()}; border-radius: 8px; padding: 0 16px; font-size: 12px; font-weight: 600; }}
             QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
         """)
         add_off_btn.clicked.connect(self._add_offline_account)
@@ -8175,7 +8309,7 @@ class PCLDownloader(QMainWindow):
         ms_btn.setCursor(QCursor(Qt.PointingHandCursor))
         ms_btn.setStyleSheet(f"""
             QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 {PRIMARY_HOVER},stop:1 {PRIMARY_DARK});
-                color: white; border: none; border-radius: 8px; padding: 0 20px; font-size: 12px; font-weight: 600; }}
+                color: white; border: 1px solid {glass_btn_border()}; border-radius: 8px; padding: 0 20px; font-size: 12px; font-weight: 600; }}
             QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
         """)
         ms_btn.clicked.connect(self._open_ms_login)
@@ -8255,7 +8389,7 @@ class PCLDownloader(QMainWindow):
         open_btn.setEnabled(False)
         open_btn.setStyleSheet(f"""
             QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {PRIMARY_HOVER},stop:1 {PRIMARY_COLOR});
-                color: white; border: none; border-radius: 8px; font-size: 12px; font-weight: 600; }}
+                color: white; border: 1px solid {glass_btn_border()}; border-radius: 8px; font-size: 12px; font-weight: 600; }}
             QPushButton:disabled {{ background: {DISABLED_BTN}; }}
         """)
         dl.addWidget(open_btn)
@@ -8269,7 +8403,7 @@ class PCLDownloader(QMainWindow):
         cancel_btn = QPushButton("取消")
         cancel_btn.setFixedHeight(30)
         cancel_btn.setStyleSheet(f"""
-            QPushButton {{ background: {card_surface_bg()}; color: {TEXT_PRIMARY}; border: 1px solid {BORDER_COLOR};
+            QPushButton {{ background: {glass_btn_bg()}; color: {TEXT_PRIMARY}; border: 1px solid {glass_btn_border()};
                 border-radius: 8px; font-size: 12px; }}
         """)
 
@@ -8607,7 +8741,7 @@ class PCLDownloader(QMainWindow):
         apply_world_btn.setFixedHeight(32)
         apply_world_btn.setCursor(QCursor(Qt.PointingHandCursor))
         apply_world_btn.setStyleSheet(f"""
-            QPushButton {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR}); color: white; border: none;
+            QPushButton {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR}); color: white; border: 1px solid {glass_btn_border()};
                 border-radius: 8px; padding: 0 16px; font-size: 12px; font-weight: 600; }}
             QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
             QPushButton:pressed {{ background: {PRIMARY_DARK}; }}
@@ -8707,7 +8841,7 @@ class PCLDownloader(QMainWindow):
         apply_player_btn.setFixedHeight(32)
         apply_player_btn.setCursor(QCursor(Qt.PointingHandCursor))
         apply_player_btn.setStyleSheet(f"""
-            QPushButton {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR}); color: white; border: none;
+            QPushButton {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR}); color: white; border: 1px solid {glass_btn_border()};
                 border-radius: 8px; padding: 0 16px; font-size: 12px; font-weight: 600; }}
             QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
             QPushButton:pressed {{ background: {PRIMARY_DARK}; }}
@@ -9082,8 +9216,8 @@ class PCLDownloader(QMainWindow):
         b.setFixedHeight(32)
         b.setCursor(QCursor(Qt.PointingHandCursor))
         b.setStyleSheet(f"""
-            QPushButton {{ background: {card_surface_bg()}; color: {TEXT_PRIMARY};
-                border: 1px solid {BORDER_COLOR}; border-radius: 8px;
+            QPushButton {{ background: {glass_btn_bg()}; color: {TEXT_PRIMARY};
+                border: 1px solid {glass_btn_border()}; border-radius: 8px;
                 padding: 0 14px; font-size: 12px; }}
             QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; color: {PRIMARY_COLOR};
                 background: {NAV_SELECTED}; }}
@@ -9101,8 +9235,8 @@ class PCLDownloader(QMainWindow):
         b.setCursor(QCursor(Qt.PointingHandCursor))
         b.setStyleSheet(f"""
             QPushButton {{
-                background: {card_surface_bg()}; color: {TEXT_PRIMARY};
-                border: 1px solid {BORDER_COLOR}; border-radius: 6px;
+                background: {glass_btn_bg()}; color: {TEXT_PRIMARY};
+                border: 1px solid {glass_btn_border()}; border-radius: 6px;
                 padding: 0 14px; font-size: 12px;
             }}
             QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; color: {PRIMARY_COLOR}; }}
@@ -9343,6 +9477,8 @@ class PCLDownloader(QMainWindow):
                 if hasattr(self, "_bg_widget"):
                     self._bg_widget.refresh()
                 self._refresh_panel_style()
+                # 按钮/文字对比度随背景亮度变化，延迟重建窗口使全部 QSS 生效
+                QTimer.singleShot(220, self._restart_for_theme)
 
         def _clear_bg():
             CONFIG["bg_image"] = ""
@@ -9358,7 +9494,7 @@ class PCLDownloader(QMainWindow):
         choose_btn.setFixedHeight(30)
         choose_btn.setCursor(QCursor(Qt.PointingHandCursor))
         choose_btn.setStyleSheet(f"""
-            QPushButton {{ background: {card_surface_bg()}; color: {PRIMARY_COLOR}; border: 1px solid {BORDER_COLOR};
+            QPushButton {{ background: {glass_btn_bg()}; color: {PRIMARY_COLOR}; border: 1px solid {glass_btn_border()};
                 border-radius: 8px; padding: 0 14px; font-size: 12px; }}
             QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; }}
         """)
@@ -9367,7 +9503,7 @@ class PCLDownloader(QMainWindow):
         clear_btn.setFixedHeight(30)
         clear_btn.setCursor(QCursor(Qt.PointingHandCursor))
         clear_btn.setStyleSheet(f"""
-            QPushButton {{ background: {card_surface_bg()}; color: {TEXT_SECONDARY}; border: 1px solid {BORDER_COLOR};
+            QPushButton {{ background: {glass_btn_bg()}; color: {TEXT_SECONDARY}; border: 1px solid {glass_btn_border()};
                 border-radius: 8px; padding: 0 14px; font-size: 12px; }}
             QPushButton:hover {{ border: 1px solid {TEXT_SECONDARY}; }}
         """)
@@ -9569,7 +9705,7 @@ class PCLDownloader(QMainWindow):
         choose_btn.setFixedHeight(32)
         choose_btn.setStyleSheet(f"""
             QPushButton {{
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR}); color: white; border: none;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR}); color: white; border: 1px solid {glass_btn_border()};
                 border-radius: 8px; padding: 0 16px; font-size: 12px;
             }}
             QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
@@ -9582,7 +9718,7 @@ class PCLDownloader(QMainWindow):
         auto_btn.setFixedHeight(32)
         auto_btn.setStyleSheet(f"""
             QPushButton {{
-                background: {card_surface_bg()}; color: {PRIMARY_COLOR};
+                background: {glass_btn_bg()}; color: {PRIMARY_COLOR};
                 border: 1px solid {PRIMARY_COLOR};
                 border-radius: 4px; padding: 0 16px; font-size: 12px;
             }}
@@ -9597,7 +9733,7 @@ class PCLDownloader(QMainWindow):
         open_dir_btn.setCursor(QCursor(Qt.PointingHandCursor))
         open_dir_btn.setStyleSheet(f"""
             QPushButton {{
-                background: {card_surface_bg()}; color: {PRIMARY_COLOR};
+                background: {glass_btn_bg()}; color: {PRIMARY_COLOR};
                 border: 1px solid {PRIMARY_COLOR};
                 border-radius: 4px; padding: 0 16px; font-size: 12px;
             }}
@@ -9634,7 +9770,7 @@ class PCLDownloader(QMainWindow):
         cache_row = QHBoxLayout()
         outline_btn = f"""
             QPushButton {{
-                background: {card_surface_bg()}; color: {PRIMARY_COLOR};
+                background: {glass_btn_bg()}; color: {PRIMARY_COLOR};
                 border: 1px solid {PRIMARY_COLOR};
                 border-radius: 4px; padding: 0 16px; font-size: 12px;
             }}
@@ -9681,8 +9817,8 @@ class PCLDownloader(QMainWindow):
         log_btn.setFixedHeight(32)
         log_btn.setCursor(QCursor(Qt.PointingHandCursor))
         log_btn.setStyleSheet(f"""
-            QPushButton {{ background: {card_surface_bg()}; color: {PRIMARY_COLOR};
-                border: 1px solid {BORDER_COLOR}; border-radius: 4px;
+            QPushButton {{ background: {glass_btn_bg()}; color: {PRIMARY_COLOR};
+                border: 1px solid {glass_btn_border()}; border-radius: 4px;
                 padding: 0 16px; font-size: 12px; }}
             QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; }}
         """)
@@ -9693,8 +9829,8 @@ class PCLDownloader(QMainWindow):
         diag_btn.setFixedHeight(32)
         diag_btn.setCursor(QCursor(Qt.PointingHandCursor))
         diag_btn.setStyleSheet(f"""
-            QPushButton {{ background: {card_surface_bg()}; color: {PRIMARY_COLOR};
-                border: 1px solid {BORDER_COLOR}; border-radius: 4px;
+            QPushButton {{ background: {glass_btn_bg()}; color: {PRIMARY_COLOR};
+                border: 1px solid {glass_btn_border()}; border-radius: 4px;
                 padding: 0 16px; font-size: 12px; }}
             QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; }}
         """)
@@ -9717,7 +9853,7 @@ class PCLDownloader(QMainWindow):
         check_btn.setStyleSheet(f"""
             QPushButton {{
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR});
-                color: white; border: none; border-radius: 8px; padding: 0 16px; font-size: 12px;
+                color: white; border: 1px solid {glass_btn_border()}; border-radius: 8px; padding: 0 16px; font-size: 12px;
             }}
             QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
         """)
@@ -10532,7 +10668,7 @@ class PCLDownloader(QMainWindow):
         back_btn.setCursor(QCursor(Qt.PointingHandCursor))
         back_btn.setStyleSheet(f"""
             QPushButton {{
-                background: {card_surface_bg()}; color: {PRIMARY_COLOR};
+                background: {glass_btn_bg()}; color: {PRIMARY_COLOR};
                 border: 1px solid {PRIMARY_COLOR}; border-radius: 8px;
                 padding: 0 14px; font-size: 12px; font-weight: 600;
             }}
@@ -10549,8 +10685,8 @@ class PCLDownloader(QMainWindow):
         open_btn.setCursor(QCursor(Qt.PointingHandCursor))
         open_btn.setStyleSheet(f"""
             QPushButton {{
-                background: {card_surface_bg()}; color: {TEXT_SECONDARY};
-                border: 1px solid {BORDER_COLOR}; border-radius: 8px;
+                background: {glass_btn_bg()}; color: {TEXT_SECONDARY};
+                border: 1px solid {glass_btn_border()}; border-radius: 8px;
                 padding: 0 12px; font-size: 11px;
             }}
             QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; color: {PRIMARY_COLOR}; }}
@@ -10679,7 +10815,7 @@ class PCLDownloader(QMainWindow):
         self.detail_dl_btn.setCursor(QCursor(Qt.PointingHandCursor))
         self.detail_dl_btn.setStyleSheet(f"""
             QPushButton {{
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR}); color: white; border: none;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR}); color: white; border: 1px solid {glass_btn_border()};
                 border-radius: 8px; font-size: 13px; font-weight: 600;
             }}
             QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
@@ -10842,7 +10978,7 @@ class PCLDownloader(QMainWindow):
         dl_btn.setCursor(QCursor(Qt.PointingHandCursor))
         dl_btn.setStyleSheet(f"""
             QPushButton {{
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR}); color: white; border: none;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR}); color: white; border: 1px solid {glass_btn_border()};
                 border-radius: 8px; font-size: 11px; font-weight: 600;
             }}
             QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
