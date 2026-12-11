@@ -714,9 +714,9 @@ def ms_refresh_account(refresh_token):
 # ============ 主题 ============
 THEME_VALUES = {
     "light": {
-        "BG_COLOR": "#F2F3F5", "CARD_BG": "#FFFFFF", "TEXT_PRIMARY": "#1B1B1B",
-        "TEXT_SECONDARY": "#666666", "NAV_BG": "#FFFFFF", "NAV_HOVER": "#F0F5FA",
-        "BORDER_COLOR": "#E5E5E5", "SCROLL_HANDLE": "#C7CBD1", "DISABLED_BTN": "#C8CCD2",
+        "BG_COLOR": "#E9F1FA", "CARD_BG": "#FFFFFF", "TEXT_PRIMARY": "#16233A",
+        "TEXT_SECONDARY": "#5C6C84", "NAV_BG": "#F6FAFF", "NAV_HOVER": "#E6F0FB",
+        "BORDER_COLOR": "#CBD9EA", "SCROLL_HANDLE": "#B7C7DA", "DISABLED_BTN": "#C7D3E2",
     },
     "dark": {
         "BG_COLOR": "#1E1F22", "CARD_BG": "#2B2D31", "TEXT_PRIMARY": "#E9EAEC",
@@ -778,10 +778,10 @@ EASE_ENTER = "enter"        # 弹性进入 cubic-bezier(0.3, 1.6, 0.5, 1)
 # --- 磨砂材质层级（透明度档位；Qt 无 CSS backdrop-filter，用分层半透明填充等效磨砂） ---
 # 每组 (浅色主题 alpha, 深色主题 alpha)，按层级固定，不允许组件随手写不同数值
 MAT_ALPHA = {
-    "nav":      (30, 34),    # 高透磨砂：标题栏 / 侧边导航 / 顶部栏，明显透出背景
-    "panel":    (72, 84),    # 普通卡片 / 列表项 / 分区容器，中等磨砂
-    "overlay":  (150, 168),   # 弹窗 / 菜单 / tooltip / 输入框，更实以保证文字清晰
-    "button":   (40, 48),    # 按钮 / 开关 / 选中项等交互元素的半透明底
+    "nav":      (140, 34),    # 高透磨砂：标题栏 / 侧边导航 / 顶部栏，明显透出背景
+    "panel":    (168, 84),    # 普通卡片 / 列表项 / 分区容器，中等磨砂
+    "overlay":  (220, 168),   # 弹窗 / 菜单 / tooltip / 输入框，更实以保证文字清晰
+    "button":   (96, 48),     # 按钮 / 开关 / 选中项等交互元素的半透明底
 }
 
 # --- 柔和投影层级（QSS 不支持 box-shadow，预留阴影参数供自绘/后续原生实现使用） ---
@@ -973,21 +973,30 @@ def color_button_qss(kind="primary", radius=RADIUS_BUTTON, padding="6px 14px",
         color = PRIMARY_COLOR
     else:
         top, base, pressed, txt = BTN_SEMANTIC.get(kind, BTN_SEMANTIC["primary"])
-        if soft:
-            # 浅底彩字：深色主题用亮彩字+较高透明底，浅色主题用深彩字
-            txt = top if dark else base
-            bg = _rgba_hex(base, 0.20 if dark else 0.12)
-            hover_bg = _rgba_hex(base, 0.30 if dark else 0.20)
-            pressed_bg = _rgba_hex(base, 0.36 if dark else 0.26)
-            border = _rgba_hex(base, 0.42)
-            hover_border = _rgba_hex(base, 0.75)
+        # 浅色下 success/warning/info 默认走“彩色玻璃”，通透且不堆实心色块；
+        # primary/ai 主操作与 danger 危险操作保留实心强调，显式 soft 走软底。
+        glassy = (not dark) and (not soft) and kind in ("success", "warning", "info")
+        if soft or glassy:
+            if dark:
+                txt = top
+                a0, a1, ah0, ah1, ap, bd, hbd = 0.22, 0.12, 0.32, 0.20, 0.38, 0.42, 0.75
+            else:
+                txt = pressed  # 深彩字，保证浅底上的对比度
+                a0, a1, ah0, ah1, ap, bd, hbd = 0.17, 0.08, 0.26, 0.15, 0.30, 0.34, 0.62
+            bg = (f"qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+                  f"stop:0 {_rgba_hex(base, a0)},stop:1 {_rgba_hex(base, a1)})")
+            hover_bg = (f"qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+                        f"stop:0 {_rgba_hex(base, ah0)},stop:1 {_rgba_hex(base, ah1)})")
+            pressed_bg = _rgba_hex(base, ap)
+            border = _rgba_hex(base, bd)
+            hover_border = _rgba_hex(base, hbd)
         else:
             bg = _btn_gradient(top, base)
             hover_bg = _btn_gradient(_lighten_hex(top, 10), _lighten_hex(base, 8))
             pressed_bg = pressed
             border = "rgba(255,255,255,0.30)"
             hover_border = "rgba(255,255,255,0.55)"
-            color = txt
+        color = txt
 
     return f"""
         QPushButton {{
@@ -1061,8 +1070,8 @@ def container_bg():
     if _bg_on():
         return "transparent"
     if CONFIG.get("aurora_bg", True):
-        # 半透明压暗层：既让极光透出，又保证卡片外的纯文字可读
-        return "rgba(9,13,19,0.68)" if _is_dark_theme() else "rgba(242,243,245,0.76)"
+        # 浅色：低透蓝白压层，让淡彩极光透出又保证卡片外文字可读；深色保留压暗
+        return "rgba(9,13,19,0.68)" if _is_dark_theme() else "rgba(233,241,250,0.56)"
     return BG_COLOR
 
 
@@ -1092,8 +1101,8 @@ def easing_curve(key=EASE_STD):
 
 
 def _frost(level, light_rgb, dark_rgb, fallback):
-    """按材质层级返回半透明磨砂底色；未启用自定义背景时回退纯色 fallback。"""
-    if not _bg_on():
+    """按材质层级返回半透明磨砂底色；无背景图且关闭极光时回退纯色 fallback。"""
+    if not _bg_on() and not CONFIG.get("aurora_bg", True):
         return fallback
     light = not _is_dark_theme()
     rgb = light_rgb if light else dark_rgb
@@ -6094,7 +6103,7 @@ class _BgWidget(QWidget):
         if dark:
             colors = [(PRIMARY_COLOR, 178), ("#7C5CFF", 148), ("#22D3EE", 122)]
         else:
-            colors = [(PRIMARY_COLOR, 84), ("#7C5CFF", 68), ("#14B8D4", 62)]
+            colors = [(PRIMARY_COLOR, 70), ("#7C5CFF", 56), ("#14B8D4", 50)]
         # (中心x比例, 中心y比例, 半径比例, 相位, 漂移速度)
         blobs = [
             (0.20, 0.16, 0.62, 0.0, 0.05),
@@ -8042,9 +8051,9 @@ class AIAssistantPanel(QWidget):
         self.chat_view.setOpenExternalLinks(True)
         self.chat_view.setStyleSheet(f"""
             QTextBrowser {{
-                background:rgba(0,0,0,0.18); color:{TEXT_PRIMARY};
+                background:{input_surface_bg()}; color:{TEXT_PRIMARY};
                 border:1px solid {glass_btn_border()};
-                border-radius:12px; padding:10px; font-size:13px;
+                border-radius:14px; padding:12px; font-size:13px;
             }}
         """)
         root.addWidget(self.chat_view, 1)
@@ -8064,16 +8073,19 @@ class AIAssistantPanel(QWidget):
         self.input_edit.setFixedHeight(58)
         self.input_edit.setPlaceholderText("输入问题，回车发送，Shift+回车换行")
         self.input_edit.installEventFilter(self)
+        self.input_edit.setStyleSheet(f"""
+            QPlainTextEdit {{
+                background:{input_surface_bg()}; color:{TEXT_PRIMARY};
+                border:1px solid {glass_btn_border()}; border-radius:14px;
+                padding:10px 12px; selection-background-color:{PRIMARY_COLOR};
+                selection-color:#FFFFFF;
+            }}
+            QPlainTextEdit:focus {{ border:1px solid {PRIMARY_COLOR}; }}
+        """)
         input_row.addWidget(self.input_edit, 1)
         self.send_btn = QPushButton("发送  →")
-        self.send_btn.setFixedSize(72, 58)
-        self.send_btn.setStyleSheet(f"""
-            QPushButton {{
-                background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {PRIMARY_HOVER},stop:1 {PRIMARY_COLOR});
-                color:white;border:1px solid {primary_glass_border()};
-                border-radius:10px;font-weight:700;
-            }}
-        """)
+        self.send_btn.setFixedSize(76, 58)
+        apply_btn(self.send_btn, "ai", radius=14, padding="0 16px", font_size=13, bold=True)
         self.send_btn.clicked.connect(self._on_send_clicked)
         input_row.addWidget(self.send_btn)
         root.addLayout(input_row)
@@ -9870,9 +9882,9 @@ class PCLDownloader(QMainWindow):
                 QPushButton:disabled {{ color:{TEXT_SECONDARY}; border-color:{BORDER_COLOR}; }}
             """)
             tools.addWidget(b)
-        apply_btn(self._dl_pause_all_btn, "warning", radius=8, padding="0 14px", font_size=12)
-        apply_btn(self._dl_resume_all_btn, "success", radius=8, padding="0 14px", font_size=12)
-        apply_btn(self._dl_clear_btn, "danger", soft=True, radius=8, padding="0 14px", font_size=12)
+        apply_btn(self._dl_pause_all_btn, "warning", radius=999, padding="0 18px", font_size=12)
+        apply_btn(self._dl_resume_all_btn, "success", radius=999, padding="0 18px", font_size=12)
+        apply_btn(self._dl_clear_btn, "danger", soft=True, radius=999, padding="0 18px", font_size=12)
         tools.addStretch()
         outer.addLayout(tools)
         self._dl_pause_all_btn.clicked.connect(self._dl_pause_all)
