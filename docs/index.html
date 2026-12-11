@@ -847,6 +847,7 @@ function friendlyErr(e){
   if(/HTTP 429/.test(msg)) return "请求过多被限流(429)，请稍后再试";
   if(/HTTP 5\d\d/.test(msg)) return "服务器暂时异常";
   if(/RANGE_IGNORED/.test(msg)) return "该线路不支持断点分片";
+  if(/IDLE_TIMEOUT|timeout|timed out|长时间无/i.test(msg)) return "线路长时间无数据响应，已自动重试/切换";
   return msg;
 }
 
@@ -858,69 +859,118 @@ function saveBlob(blob, name){
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 
-/* 单连接流式下载，带实时速度 */
+/* 连续 IDLE_MS 收不到任何字节即判定线路卡死，abort 内部请求以触发换源/重试 */
+const IDLE_MS = 20000;
+function makeIdleSignal(external){
+  const idle = new AbortController();
+  let timer = null;
+  const reset = () => { clearTimeout(timer); timer = setTimeout(() => idle.abort(), IDLE_MS); };
+  const stop = () => clearTimeout(timer);
+  if(external){
+    if(external.aborted) idle.abort();
+    else external.addEventListener("abort", () => idle.abort(), {once:true});
+  }
+  return {signal:idle.signal, reset, stop};
+}
+function isUserAbort(ctrl, e){ return ctrl && ctrl.signal && ctrl.signal.aborted; }
+
+/* 单连接流式下载，带实时速度与空闲超时 */
 async function downloadStream(url, total, ctrl, onProgress){
-  const res = await fetch(url, {signal:ctrl.signal, redirect:"follow"});
-  if(!res.ok) throw new Error("HTTP " + res.status);
+  const idle = makeIdleSignal(ctrl.signal);
+  let res;
+  try{
+    idle.reset();
+    res = await fetch(url, {signal:idle.signal, redirect:"follow"});
+  }catch(e){
+    idle.stop();
+    if(isUserAbort(ctrl, e)) throw e;
+    const err = new Error("IDLE_TIMEOUT"); err.cause = e; throw err;
+  }
+  if(!res.ok){ idle.stop(); throw new Error("HTTP " + res.status); }
   const cl = Number(res.headers.get("content-length")) || total || 0;
   const reader = res.body.getReader();
   const chunks = [];
   let received = 0, lastT = performance.now(), lastB = 0;
-  while(true){
-    const {done, value} = await reader.read();
-    if(done) break;
-    chunks.push(value);
-    received += value.length;
-    const now = performance.now();
-    if(now - lastT >= 400){
-      onProgress(received, cl, (received-lastB)*1000/(now-lastT));
-      lastT = now; lastB = received;
-    }else{
-      onProgress(received, cl, 0);
+  try{
+    while(true){
+      idle.reset();
+      const {done, value} = await reader.read();
+      if(done) break;
+      chunks.push(value);
+      received += value.length;
+      const now = performance.now();
+      if(now - lastT >= 400){
+        onProgress(received, cl, (received-lastB)*1000/(now-lastT));
+        lastT = now; lastB = received;
+      }else{
+        onProgress(received, cl, 0);
+      }
     }
+  }catch(e){
+    idle.stop();
+    try{ reader.cancel(); }catch(_){}
+    if(isUserAbort(ctrl, e)) throw e;
+    const err = new Error("IDLE_TIMEOUT"); err.cause = e; throw err;
   }
+  idle.stop();
   return new Blob(chunks, {type:"application/octet-stream"});
 }
 
-async function fetchRange(url, start, end, ctrl, retries){
-  let lastErr;
-  for(let k=0; k<=retries; k++){
-    try{
-      const r = await fetch(url, {headers:{Range:`bytes=${start}-${end}`}, signal:ctrl.signal, redirect:"follow"});
-      if(r.status !== 206 && r.status !== 200) throw new Error("HTTP " + r.status);
-      const buf = await r.arrayBuffer();
-      // 服务器忽略 Range 直接回整文件时，不能当作分片，交由上层回退流式
-      if(r.status === 200 && buf.byteLength !== (end-start+1)) throw new Error("RANGE_IGNORED");
-      return buf;
-    }catch(e){
-      if(e.name === "AbortError") throw e;
-      lastErr = e;
-      await sleep(350*(k+1));
-    }
-  }
-  throw lastErr;
-}
-
-/* 多线程分片：4 路并发 Range，逐片重试，合并后严格校验总字节数 */
+/* 多线程分片：4 路并发 Range，片内按字节实时推进，单片空闲超时/失败自动重试，合并严格校验 */
 async function downloadSegments(url, total, ctrl, onProgress){
   const seg = Math.ceil(total / SEGMENT_COUNT);
   const parts = new Array(SEGMENT_COUNT);
-  let done = 0, lastT = performance.now(), lastB = 0;
-  const tick = () => {
+  const segBytes = new Array(SEGMENT_COUNT).fill(0);
+  let lastT = performance.now(), lastB = 0;
+  const report = () => {
+    const done = segBytes.reduce((a,b) => a+b, 0);
     const now = performance.now();
     const sp = now-lastT >= 400 ? (done-lastB)*1000/(now-lastT) : 0;
     if(now-lastT >= 400){ lastT = now; lastB = done; }
     onProgress(done, total, sp);
   };
-  await Promise.all(Array.from({length:SEGMENT_COUNT}, (_,i) => {
+  const fetchOne = async (i) => {
     const start = i*seg, end = Math.min(total-1, (i+1)*seg-1);
-    if(start > end){ parts[i] = new Uint8Array(0); return Promise.resolve(); }
-    return fetchRange(url, start, end, ctrl, 3).then(buf => {
-      parts[i] = new Uint8Array(buf);
-      done += buf.byteLength;
-      tick();
-    });
-  }));
+    if(start > end){ parts[i] = new Uint8Array(0); return; }
+    let lastErr;
+    for(let k=0; k<=3; k++){
+      if(ctrl.signal.aborted) throw new DOMException("Aborted", "AbortError");
+      const idle = makeIdleSignal(ctrl.signal);
+      try{
+        idle.reset();
+        const r = await fetch(url, {headers:{Range:`bytes=${start}-${end}`}, signal:idle.signal, redirect:"follow"});
+        if(r.status !== 206 && r.status !== 200) throw new Error("HTTP " + r.status);
+        const reader = r.body.getReader();
+        const chunks = [];
+        let len = 0;
+        while(true){
+          idle.reset();
+          const {done, value} = await reader.read();
+          if(done) break;
+          chunks.push(value);
+          len += value.length;
+          segBytes[i] = len;
+          report();
+        }
+        const buf = await new Blob(chunks).arrayBuffer();
+        // 服务器忽略 Range 直接回整文件时，不能当作分片，交由上层换源/回退
+        if(r.status === 200 && buf.byteLength !== (end-start+1)) throw new Error("RANGE_IGNORED");
+        parts[i] = new Uint8Array(buf);
+        segBytes[i] = buf.byteLength;
+        report();
+        return;
+      }catch(e){
+        idle.stop();
+        if(isUserAbort(ctrl, e)) throw e;
+        lastErr = e;
+        segBytes[i] = 0;  // 重试从头下载该片
+        if(e && e.message === "RANGE_IGNORED") throw e;  // 不重试，直接换源
+        await sleep(350*(k+1));
+      }
+    }
+    throw lastErr;
+  };
+  await Promise.all(Array.from({length:SEGMENT_COUNT}, (_,i) => fetchOne(i)));
   const blob = new Blob(parts, {type:"application/octet-stream"});
   if(blob.size !== total) throw new Error("分片合并大小校验失败");
   return blob;
