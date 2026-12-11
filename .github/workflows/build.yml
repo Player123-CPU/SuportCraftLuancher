@@ -204,18 +204,23 @@ jobs:
           cp artifacts/PCLDownloader-linux/PCLDownloader-linux "release/PCLDownloader-${VER}-linux"
           cp artifacts/PCLDownloader-macos/PCLDownloader-macos.zip "release/PCLDownloader-${VER}-macos.zip"
 
-          # Linux 规范分发包：解压后为独立目录（二进制 + 说明 + 图标）
-          STAGE="release/PCLDownloader-${VER}-linux"
+          # Linux 规范分发包：在临时目录组装，避免与同名裸二进制文件冲突
+          TMPD="$(mktemp -d)"
+          STAGE="$TMPD/PCLDownloader-${VER}-linux"
           mkdir -p "$STAGE"
           cp artifacts/PCLDownloader-linux/PCLDownloader-linux "$STAGE/PCLDownloader"
           [ -f README_LINUX.md ] && cp README_LINUX.md "$STAGE/README.md" || true
           [ -f SUCL.png ] && cp SUCL.png "$STAGE/" || true
           chmod +x "$STAGE/PCLDownloader"
-          tar -C release -czf "release/PCLDownloader-${VER}-linux.tar.gz" "PCLDownloader-${VER}-linux"
-          rm -rf "$STAGE"
+          tar -C "$TMPD" -czf "release/PCLDownloader-${VER}-linux.tar.gz" "PCLDownloader-${VER}-linux"
+          rm -rf "$TMPD"
 
-          # 全资产 SHA256 校验和（SHA256SUMS.txt 自身不纳入）
-          (cd release && sha256sum * > SHA256SUMS.txt)
+          # 全资产 SHA256 校验和（显式列出，不含 SHA256SUMS.txt 自身）
+          (cd release && sha256sum \
+            "PCLDownloader-${VER}-windows.exe" \
+            "PCLDownloader-${VER}-linux" \
+            "PCLDownloader-${VER}-macos.zip" \
+            "PCLDownloader-${VER}-linux.tar.gz" > SHA256SUMS.txt)
           ls -lh release/
           echo "--- SHA256SUMS ---"
           cat release/SHA256SUMS.txt
