@@ -58,7 +58,7 @@ if sys.platform == "win32":
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.34.4"
+APP_VERSION = "1.34.5"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -153,6 +153,14 @@ def _pick_release_asset(assets):
     返回 (download_url, sha256_hex) 或 ("", "")。
     """
     suffix_ok, suffix_weak = [], []
+    # 固定文件名资产优先：URL 与本地路径稳定，下载页/更新器都指向同名文件，
+    # 便于“下载到原目录直接覆盖”，也避免版本号资产并存时选到不确定的一个。
+    preferred_name = {
+        "win": "pcldownloader.exe",
+        "mac": "pcldownloader-macos.zip",
+        "linux": "pcldownloader-linux",
+    }.get("win" if IS_WIN else "mac" if IS_MAC else "linux", "")
+    preferred_item = ("", "")
     for a in assets or []:
         aname = str(a.get("name", "") or "")
         low = aname.lower()
@@ -171,10 +179,15 @@ def _pick_release_asset(assets):
         if not url:
             continue
         item = (url, sha)
+        if preferred_name and low == preferred_name and not preferred_item[0]:
+            preferred_item = item
         if any(low.endswith(s) for s in RELEASE_ASSET_SUFFIXES):
             suffix_ok.append(item)
         else:
             suffix_weak.append(item)
+    # 固定名资产最优先（内容与版本名资产一致，仅文件名不同）
+    if preferred_item[0]:
+        return preferred_item
     # 先选带校验的；都带校验则取第一个
     for bucket in (suffix_ok, suffix_weak):
         if not bucket:
@@ -11695,6 +11708,7 @@ class PCLDownloader(QMainWindow):
         bat = UPDATE_DIR / "apply_update.bat"
         log = UPDATE_DIR / "apply_update.log"
 
+        cur_dir = str(current.parent)
         # 批处理用 GBK 编码 + chcp 936：中文用户名/路径下最稳，
         # 避免 UTF-8 在无窗口 cmd 里被当成乱码导致路径失效。
         # 用 %ERRORLEVEL% 与 findstr 精确匹配 PID（tasklist 输出的 PID 是独立一列）。
@@ -11703,6 +11717,8 @@ class PCLDownloader(QMainWindow):
             "chcp 936 >nul\r\n"
             f"set \"NEW={new}\"\r\n"
             f"set \"CUR={current}\"\r\n"
+            f"set \"CURDIR={cur_dir}\"\r\n"
+            f"set \"CURNAME={current.name}\"\r\n"
             f"set \"LOG={log}\"\r\n"
             f"set \"PID={pid}\"\r\n"
             "echo [%date% %time%] 等待进程退出 >>\"%LOG%\"\r\n"
@@ -11722,12 +11738,25 @@ class PCLDownloader(QMainWindow):
             "    ping 127.0.0.1 -n 2 >nul\r\n"
             "    goto trycopy\r\n"
             ")\r\n"
-            "echo [%date% %time%] 替换失败（重试 %tries% 次），保留原程序 >>\"%LOG%\"\r\n"
-            "start \"\" \"%CUR%\"\r\n"
-            "goto cleanup\r\n"
+            # 直接覆盖持续失败（文件句柄/杀软占用）：Windows 允许重命名正在运行的 exe，
+            # 先把旧版改名挪开，再把新版放到原路径；失败则把旧名改回，保证程序不丢。
+            "echo [%date% %time%] 直接覆盖失败，尝试改名旧文件 >>\"%LOG%\"\r\n"
+            "if exist \"%CUR%.old\" del /F /Q \"%CUR%.old\" >nul 2>&1\r\n"
+            "ren \"%CUR%\" \"%CURNAME%.old\" >nul 2>&1\r\n"
+            "if errorlevel 1 goto fail\r\n"
+            "copy /Y \"%NEW%\" \"%CUR%\" >nul 2>&1\r\n"
+            "if errorlevel 1 (\r\n"
+            "    move /Y \"%CUR%.old\" \"%CUR%\" >nul 2>&1\r\n"
+            "    goto fail\r\n"
+            ")\r\n"
             ":ok\r\n"
             "echo [%date% %time%] 替换成功，启动新版本 >>\"%LOG%\"\r\n"
-            "start \"\" \"%CUR%\"\r\n"
+            "if exist \"%CUR%.old\" del /F /Q \"%CUR%.old\" >nul 2>&1\r\n"
+            "start \"\" /D \"%CURDIR%\" \"%CUR%\"\r\n"
+            "goto cleanup\r\n"
+            ":fail\r\n"
+            "echo [%date% %time%] 替换失败（重试 %tries% 次且改名兜底未成功），保留原程序 >>\"%LOG%\"\r\n"
+            "start \"\" /D \"%CURDIR%\" \"%CUR%\"\r\n"
             ":cleanup\r\n"
             "del /F /Q \"%NEW%\" >nul 2>&1\r\n"
             "ping 127.0.0.1 -n 2 >nul\r\n"

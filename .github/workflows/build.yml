@@ -206,9 +206,17 @@ jobs:
           set -euo pipefail
           VER="${{ github.ref_name }}"
           mkdir -p release
+          # 版本名资产（保留可追溯性）
           cp artifacts/PCLDownloader-windows/PCLDownloader.exe "release/PCLDownloader-${VER}-windows.exe"
           cp artifacts/PCLDownloader-linux/PCLDownloader-linux "release/PCLDownloader-${VER}-linux"
           cp artifacts/PCLDownloader-macos/PCLDownloader-macos.zip "release/PCLDownloader-${VER}-macos.zip"
+
+          # 固定文件名资产：网页下载 / 自动更新始终是同一路径名，
+          # 下载到原目录可直接覆盖旧版，不会因版本号不同而产生一堆副本。
+          # Windows 直接叫 PCLDownloader.exe，与程序实际文件名一致，便于同名覆盖。
+          cp artifacts/PCLDownloader-windows/PCLDownloader.exe "release/PCLDownloader.exe"
+          cp artifacts/PCLDownloader-linux/PCLDownloader-linux "release/PCLDownloader-linux"
+          cp artifacts/PCLDownloader-macos/PCLDownloader-macos.zip "release/PCLDownloader-macos.zip"
 
           # Linux 规范分发包：在临时目录组装，避免与同名裸二进制文件冲突
           TMPD="$(mktemp -d)"
@@ -221,12 +229,20 @@ jobs:
           tar -C "$TMPD" -czf "release/PCLDownloader-${VER}-linux.tar.gz" "PCLDownloader-${VER}-linux"
           rm -rf "$TMPD"
 
-          # 全资产 SHA256 校验和（显式列出，不含 SHA256SUMS.txt 自身）
-          (cd release && sha256sum \
-            "PCLDownloader-${VER}-windows.exe" \
-            "PCLDownloader-${VER}-linux" \
-            "PCLDownloader-${VER}-macos.zip" \
-            "PCLDownloader-${VER}-linux.tar.gz" > SHA256SUMS.txt)
+          # 固定名 Linux 分发包（解压后的顶层目录也不带版本号，路径保持一致）
+          TMPD2="$(mktemp -d)"
+          STAGE2="$TMPD2/PCLDownloader-linux"
+          mkdir -p "$STAGE2"
+          cp artifacts/PCLDownloader-linux/PCLDownloader-linux "$STAGE2/PCLDownloader"
+          [ -f README_LINUX.md ] && cp README_LINUX.md "$STAGE2/README.md" || true
+          [ -f SUCL.png ] && cp SUCL.png "$STAGE2/" || true
+          chmod +x "$STAGE2/PCLDownloader"
+          tar -C "$TMPD2" -czf "release/PCLDownloader-linux.tar.gz" "PCLDownloader-linux"
+          rm -rf "$TMPD2"
+
+          # 全资产 SHA256 校验和（release 目录内除 SHA256SUMS.txt 自身外的全部文件）
+          (cd release && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 \
+            | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
           ls -lh release/
           echo "--- SHA256SUMS ---"
           cat release/SHA256SUMS.txt
