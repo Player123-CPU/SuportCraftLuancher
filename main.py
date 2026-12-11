@@ -58,7 +58,7 @@ if sys.platform == "win32":
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.34.0"
+APP_VERSION = "1.34.1"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -1677,7 +1677,10 @@ def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=Non
             state["bytes"] += have
         hs = dict(headers or {})
         hs["Range"] = f"bytes={start + have}-{end}"
-        with HTTP_SESSION.get(url, stream=True, headers=hs, timeout=(8, timeout)) as r:
+        # 读间隔超时收敛到 30s：卡死的分片连接尽快释放，交给重试/换源，
+        # 避免一个慢连接长时间占满并发线程拖慢整体。
+        read_to = min(int(timeout or 60), 30)
+        with HTTP_SESSION.get(url, stream=True, headers=hs, timeout=(8, read_to)) as r:
             if r.status_code not in (206, 200):
                 raise IOError(f"range {r.status_code}")
             with open(pf, "ab") as f:
@@ -4342,15 +4345,31 @@ class MCVersionDownloadThread(QThread):
             return bool(ok and _is_jar_file(dest))
 
         workers = min(8, max(2, cfg_int("asset_threads", 24, 1, 32)))
-        failed = 0
+        failed_jobs = []
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            for i, ok in enumerate(ex.map(one, jobs), 1):
+            for i, (job, ok) in enumerate(zip(jobs, ex.map(one, jobs)), 1):
                 if not ok:
-                    failed += 1
+                    failed_jobs.append(job)
                 with lock:
                     state["done"] += 1
                 if i % 4 == 0 or i == total:
                     self.progress.emit(92, f"下载{label} {i}/{total}")
+
+        # 网络抖动 / CDN 限流导致的零星失败：退避后自动补下，重试轮降低并发，
+        # 已完成且校验通过的文件会被 one() 直接跳过，不会重复下载。
+        retry_workers = max(2, workers // 2)
+        for rnd in range(1, 3):
+            if not failed_jobs or self.isInterruptionRequested():
+                break
+            self.progress.emit(92, f"重试{label}失败文件 {len(failed_jobs)} 个（第{rnd}轮）")
+            time.sleep(1.5 * rnd)
+            still = []
+            with ThreadPoolExecutor(max_workers=retry_workers) as ex:
+                for job, ok in zip(failed_jobs, ex.map(one, failed_jobs)):
+                    if not ok:
+                        still.append(job)
+            failed_jobs = still
+        failed = len(failed_jobs)
         return failed
 
     def _download_assets(self, vjson):
@@ -4387,27 +4406,48 @@ class MCVersionDownloadThread(QThread):
         from concurrent.futures import ThreadPoolExecutor
         lock = _th.Lock()
 
-        def worker(item):
+        def worker(item, report=True):
             if self.isInterruptionRequested():
-                return
+                return False
             h, dest, asize = item
             urls = self._ordered_urls(
                 f"https://bmclapi2.bangbang93.com/assets/{h[:2]}/{h}",
                 f"https://resources.download.minecraft.net/{h[:2]}/{h}")
             ok = self._verified_download(urls, dest, sha1=h, timeout=60, size_hint=asize)
-            with lock:
-                if ok:
-                    state["done"] += 1
-                else:
-                    state["failed"] += 1
-                d = state["done"] + state["failed"]
-                if d % 25 == 0 or d == total:
-                    self._p(40 + d / total * 50, f"下载资源文件 {d}/{total}")
+            if report:
+                with lock:
+                    if ok:
+                        state["done"] += 1
+                    else:
+                        state["failed"] += 1
+                    d = state["done"] + state["failed"]
+                    if d % 25 == 0 or d == total:
+                        self._p(40 + d / total * 50, f"下载资源文件 {d}/{total}")
+            return bool(ok)
 
+        failed_items = []
         try:
             workers = cfg_int("asset_threads", 24, 1, 32)
             with ThreadPoolExecutor(max_workers=workers) as ex:
-                list(ex.map(worker, pending))
+                for item, ok in zip(pending, ex.map(worker, pending)):
+                    if not ok and not self.isInterruptionRequested():
+                        failed_items.append(item)
+            # 零星失败（超时/限流/连接重置）退避后自动补下，重试轮降低并发，
+            # 已存在且校验通过的对象会在 pending 构建阶段被跳过。
+            retry_workers = max(4, workers // 3)
+            for rnd in range(1, 3):
+                if not failed_items or self.isInterruptionRequested():
+                    break
+                self._p(89, f"重试资源文件 {len(failed_items)} 个（第{rnd}轮）")
+                time.sleep(1.5 * rnd)
+                still = []
+                with ThreadPoolExecutor(max_workers=retry_workers) as ex:
+                    for item, ok in zip(
+                            failed_items,
+                            ex.map(lambda it: worker(it, False), failed_items)):
+                        if not ok:
+                            still.append(item)
+                failed_items = still
         except Exception:
             pass
         # 1.6 及更早版本的虚拟资源目录
@@ -4427,7 +4467,8 @@ class MCVersionDownloadThread(QThread):
                         shutil.copy2(src, dst)
         except Exception:
             pass
-        return state["failed"]
+        # 仅统计补下后仍失败的文件数（首轮失败但重试成功的不再计入）
+        return len(failed_items)
 
     def _download_logging(self, vjson):
         """下载 log4j 配置"""
@@ -4454,7 +4495,13 @@ class MCVersionDownloadThread(QThread):
                 except Exception:
                     vjson = None
             if not vjson:
-                self.finished.emit(False, f"无法获取版本 {vid} 信息")
+                if self.isInterruptionRequested():
+                    self.finished.emit(False, "已取消")
+                else:
+                    self.finished.emit(
+                        False,
+                        f"无法获取版本 {vid} 信息：镜像与官方源均连接失败。\n"
+                        "请检查网络连接或代理设置后重试；若使用了代理，可尝试关闭代理或切换下载源。")
                 return
 
             vanilla_dir = Path(self.minecraft_dir) / "versions" / vid
@@ -4500,13 +4547,28 @@ class MCVersionDownloadThread(QThread):
                     else:
                         self._p(5, f"下载客户端 {self._fmt_size(got)} {sp}")
 
-                ok = self._verified_download(
-                    self._ordered_urls(
-                        f"https://bmclapi2.bangbang93.com/version/{vid}/client", client_url),
-                    jar_path, sha1=expected_jar_sha, timeout=300,
-                    on_progress=_jar_progress, size_hint=client_info.get("size"))
+                ok = False
+                for jtry in range(3):
+                    if self.isInterruptionRequested():
+                        return
+                    ok = self._verified_download(
+                        self._ordered_urls(
+                            f"https://bmclapi2.bangbang93.com/version/{vid}/client", client_url),
+                        jar_path, sha1=expected_jar_sha, timeout=300,
+                        on_progress=_jar_progress, size_hint=client_info.get("size"))
+                    if ok:
+                        break
+                    if jtry < 2:
+                        wait = 2 * (jtry + 1)
+                        self._p(5, f"客户端下载遇到网络波动，{wait} 秒后自动重试（{jtry + 1}/2）…")
+                        time.sleep(wait)
                 if not ok:
-                    self.finished.emit(False, "下载客户端失败（网络受限）")
+                    self.finished.emit(
+                        False,
+                        "下载客户端失败：镜像或官方源暂时无法稳定连接（可能是网络波动、"
+                        "运营商限速或并发过高）。\n\n"
+                        "已下载的分片会保留，再次点击「下载」可自动续传；"
+                        "若反复失败，可在设置中切换下载源（镜像/官方）或调低并发线程数后重试。")
                     return
                 self._p(10, "客户端下载完成")
 
@@ -4556,8 +4618,9 @@ class MCVersionDownloadThread(QThread):
             elif failed_assets < 0:
                 tail = "\n\n警告：资源索引(assetIndex)获取失败，游戏可能缺少音效/语言文件，可重试下载。"
             elif failed_libs or failed_assets:
-                tail = (f"\n\n提示：{failed_libs} 个库文件、{failed_assets} 个资源文件因网络问题未完成，"
-                        f"可再次点击\"下载\"重试（已下载的会自动跳过）。")
+                tail = (f"\n\n提示：{failed_libs} 个库文件、{failed_assets} 个资源文件在自动重试后仍未完成。"
+                        f"可再次点击\"下载\"续传（已下载且校验通过的文件会自动跳过）；"
+                        f"若反复失败，建议在设置中切换下载源（镜像/官方）或调低并发线程数。")
             self.finished.emit(
                 True,
                 f"✓ {msg}\n文件已完整保存到 {Path(self.minecraft_dir) / 'versions' / vid}\n"

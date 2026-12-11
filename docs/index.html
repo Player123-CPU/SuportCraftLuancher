@@ -599,6 +599,17 @@ body.light .cmdk-box{background:#fff}
     </div>
     <div id="logList" class="reveal">
       <div class="log-item">
+        <div class="log-v">v1.34.1<small>2026-12-11</small></div>
+        <div class="log-b">
+          <h4>下载提速与失败自动重试</h4>
+          <ul>
+            <li><span class="tag t-fix">修复</span>下载游戏版本时，少量库文件 / 资源文件因网络抖动或 CDN 限流失败，现在会在退避后自动补下两轮，重试轮自动降低并发，已下载且校验通过的文件不会重复下载。</li>
+            <li><span class="tag t-opt">优化</span>客户端 jar 下载增加最多 3 次自动重试与指数退避；卡死的分片连接读超时收敛到 30 秒，更快切换备用源，避免慢连接长期占满线程。</li>
+            <li><span class="tag t-fix">修复</span>版本清单、客户端下载失败时给出中文原因与可操作建议（续传、切换镜像/官方源、调低并发），不再只显示笼统的“网络受限”。</li>
+          </ul>
+        </div>
+      </div>
+      <div class="log-item">
         <div class="log-v">v1.34.0<small>2026-12-11</small></div>
         <div class="log-b">
           <h4>Minecraft 像素元素注入</h4>
