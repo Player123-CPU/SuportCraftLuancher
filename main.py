@@ -29,11 +29,11 @@ from PySide6.QtWidgets import (
     QCheckBox, QRadioButton, QTableWidget, QTableWidgetItem,
     QSpinBox, QListWidget, QListWidgetItem, QInputDialog, QHeaderView,
     QDialog, QGridLayout, QDialogButtonBox, QMenu, QToolTip, QSizeGrip,
-    QPlainTextEdit, QTextBrowser
+    QPlainTextEdit, QTextBrowser, QStyle, QStyleOptionButton
 )
 from PySide6.QtCore import (
     Qt, QThread, QObject, QEvent, Signal, QSize, QPoint, QTimer, QUrl, Property, QRect, QRectF,
-    QEasingCurve, QPropertyAnimation, QParallelAnimationGroup
+    QEasingCurve, QPropertyAnimation, QParallelAnimationGroup, QVariantAnimation
 )
 from PySide6.QtGui import (
     QFont, QColor, QPixmap, QIcon, QCursor, QPainter, QPainterPath,
@@ -6535,12 +6535,45 @@ class RippleButton(QPushButton):
         super().__init__(*args, **kwargs)
         self._ripples = []          # [(x, y, radius, alpha)]
         self._ripple_timer = None
+        self._jelly = 1.0           # 按压缩放（1=原始大小），由弹性动画驱动
+        self._jelly_anim = None
+        self._ripple_enabled = True  # 普通按钮关闭涟漪，避免不同圆角的裁剪差异
         self.setAttribute(Qt.WA_Hover, True)
+
+    def _animate_jelly(self, end, duration, easing):
+        """Q 弹果冻：按下快速收缩，松开用 OutBack 过冲回弹。"""
+        try:
+            if self._jelly_anim is not None:
+                self._jelly_anim.stop()
+            anim = QVariantAnimation(self)
+            anim.setDuration(duration)
+            anim.setStartValue(float(self._jelly))
+            anim.setEndValue(float(end))
+            anim.setEasingCurve(easing)
+            anim.valueChanged.connect(
+                lambda v: (setattr(self, "_jelly", float(v)), self.update()))
+            anim.start()
+            self._jelly_anim = anim
+        except Exception:
+            pass
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self._start_ripple(event.position().x(), event.position().y())
+            if self._ripple_enabled:
+                self._start_ripple(event.position().x(), event.position().y())
+            self._animate_jelly(0.93, 90, QEasingCurve.OutQuad)
         super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._animate_jelly(1.0, 340, QEasingCurve.OutBack)
+        super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event):
+        # 按住拖出控件时也回弹，避免停在缩小状态
+        if self._jelly < 0.999:
+            self._animate_jelly(1.0, 260, QEasingCurve.OutBack)
+        super().leaveEvent(event)
 
     def _start_ripple(self, x, y):
         # 半径取到能覆盖整个控件
@@ -6565,23 +6598,43 @@ class RippleButton(QPushButton):
         self.update()
 
     def paintEvent(self, event):
-        super().paintEvent(event)
-        if not self._ripples:
-            return
+        # 单 painter：先按果冻缩放做坐标变换，再用 QStyle 绘制（QSS 照常生效），
+        # 最后在同一坐标系画涟漪，避免两个 QPainter 状态不一致。
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
-        try:
-            path = QPainterPath()
-            path.addRoundedRect(0, 0, self.width(), self.height(), RADIUS_MD, RADIUS_MD)
-            painter.setClipPath(path)
-            for rp in self._ripples:
-                painter.setBrush(QColor(255, 255, 255, int(max(0, rp["a"]))))
-                painter.setPen(Qt.NoPen)
-                painter.drawEllipse(int(rp["x"] - rp["r"]), int(rp["y"] - rp["r"]),
-                                    int(rp["r"] * 2), int(rp["r"] * 2))
-        except Exception:
-            pass
+        s = self._jelly
+        if abs(s - 1.0) > 0.001:
+            painter.translate(self.width() / 2.0, self.height() / 2.0)
+            painter.scale(s, s)
+            painter.translate(-self.width() / 2.0, -self.height() / 2.0)
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        self.style().drawControl(QStyle.CE_PushButton, opt, painter, self)
+        if self._ripple_enabled and self._ripples:
+            try:
+                path = QPainterPath()
+                path.addRoundedRect(0, 0, self.width(), self.height(), RADIUS_MD, RADIUS_MD)
+                painter.setClipPath(path)
+                for rp in self._ripples:
+                    painter.setBrush(QColor(255, 255, 255, int(max(0, rp["a"]))))
+                    painter.setPen(Qt.NoPen)
+                    painter.drawEllipse(int(rp["x"] - rp["r"]), int(rp["y"] - rp["r"]),
+                                        int(rp["r"] * 2), int(rp["r"] * 2))
+            except Exception:
+                pass
         painter.end()
+
+
+class JellyButton(RippleButton):
+    """普通按钮：果冻按压回弹；不绘制导航专用的白色涟漪。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._ripple_enabled = False
+
+
+# 让文件内所有 QPushButton 统一获得 Q 弹按压反馈（QSS 类型选择器对派生类同样生效）。
+QPushButton = JellyButton
 
 
 class SkeletonRow(QFrame):
@@ -7732,11 +7785,15 @@ class _AIConnTest(QThread):
             self.fail.emit(friendly_error(e, "连接失败"))
 
 
-class AIAssistantDialog(QDialog):
-    """本地 AI 助手：小模型流式对话 + 离线工具路由，非模态悬浮窗口。"""
+class AIAssistantPanel(QWidget):
+    """本地 AI 助手：小模型流式对话 + 离线工具路由。
+    embedded=True 时作为左栏页面内嵌（隐藏窗口关闭按钮、背景透明）；
+    也可作为独立窗口使用。"""
 
-    def __init__(self, parent=None, mc_dir="", mc_version="", loader="", action_cb=None):
+    def __init__(self, parent=None, mc_dir="", mc_version="", loader="",
+                 action_cb=None, embedded=False):
         super().__init__(parent)
+        self.embedded = embedded
         self.setWindowTitle("本地 AI 助手")
         self.resize(780, 620)
         self.setMinimumSize(620, 480)
@@ -7754,8 +7811,10 @@ class AIAssistantDialog(QDialog):
         self._render()
 
     def _build_ui(self):
+        self.setObjectName("aiPanel")
+        panel_bg = "transparent" if self.embedded else soft_surface_bg()
         self.setStyleSheet(f"""
-            QDialog {{ background: {soft_surface_bg()}; }}
+            QWidget#aiPanel {{ background: {panel_bg}; }}
             QLabel {{ color: {TEXT_PRIMARY}; }}
             QPushButton {{
                 background:{glass_btn_bg()}; color:{TEXT_PRIMARY};
@@ -7794,7 +7853,9 @@ class AIAssistantDialog(QDialog):
         self.settings_btn.clicked.connect(self._toggle_settings)
         top.addWidget(self.settings_btn)
         close_btn = QPushButton("关闭")
-        close_btn.clicked.connect(self.reject)
+        close_btn.clicked.connect(self._close_panel)
+        if self.embedded:
+            close_btn.hide()
         top.addWidget(close_btn)
         root.addLayout(top)
 
@@ -7949,6 +8010,17 @@ class AIAssistantDialog(QDialog):
                 self._on_send_clicked()
                 return True
         return super().eventFilter(obj, event)
+
+    def _close_panel(self):
+        """独立窗口模式下关闭；内嵌模式关闭按钮已隐藏，这里仅作兜底。"""
+        try:
+            win = self.window()
+            if win is not self and win.isWindow():
+                win.close()
+            else:
+                self.hide()
+        except Exception:
+            pass
 
     def _toggle_settings(self):
         self.settings_box.setVisible(not self.settings_box.isVisible())
@@ -8660,15 +8732,38 @@ class PCLDownloader(QMainWindow):
         nav = QFrame()
         nav.setFixedWidth(196)
         nav.setStyleSheet(f"background: {nav_surface_bg()}; border-right: 1px solid {BORDER_COLOR};")
-        layout = QVBoxLayout(nav)
-        layout.setContentsMargins(10, 14, 10, 14)
-        layout.setSpacing(4)
+        outer = QVBoxLayout(nav)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # 导航项增多后允许滚动，避免小屏被裁切
+        scroll = QScrollArea(nav)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setStyleSheet(
+            "QScrollArea{background:transparent;border:none;}"
+            "QScrollBar:vertical{background:transparent;width:6px;margin:0;}"
+            "QScrollBar::handle:vertical{background:rgba(130,140,155,90);border-radius:3px;min-height:24px;}"
+            "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
+        )
+        content = QWidget()
+        content.setObjectName("navContent")
+        content.setStyleSheet("background:transparent;")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(10, 12, 10, 8)
+        layout.setSpacing(3)
+        scroll.setWidget(content)
+        outer.addWidget(scroll, 1)
+        self._nav_content = content
 
         self.nav_buttons = {}
+        self.nav_groups = {}
+        self._nav_collapsed = {}
 
         # 滑动选中胶囊：先于按钮创建，保证位于按钮下层（按钮文字/涟漪在上）。
         # 不加入布局，由 _move_nav_pill 按目标按钮几何绝对定位并做位移动画。
-        self._nav_pill = QFrame(nav)
+        self._nav_pill = QFrame(content)
         self._nav_pill.setObjectName("navPill")
         self._nav_pill.setStyleSheet(nav_pill_qss())
         self._nav_pill.hide()
@@ -8695,27 +8790,32 @@ class PCLDownloader(QMainWindow):
         # 避免旧版 hover 时 padding 变化导致文字左右抖动。
         hover_bg = _rgba_hex(PRIMARY_COLOR, 26)
         press_bg = _rgba_hex(PRIMARY_COLOR, 42)
-        for key, text in nav_items:
+
+        def make_nav_btn(key, text, indent, accent=False):
             btn = RippleButton(text)
-            btn.setFixedHeight(42)
+            btn.setFixedHeight(38)
             btn.setCursor(QCursor(Qt.PointingHandCursor))
             btn.setCheckable(True)
+            pad = 22 if indent else 16
+            idle_color = PRIMARY_COLOR if accent else TEXT_PRIMARY
+            weight = "700" if accent else "400"
             btn.setStyleSheet(f"""
                 QPushButton {{
                     text-align: left;
-                    padding-left: 16px;
+                    padding-left: {pad}px;
                     border: none;
                     border-left: 3px solid transparent;
                     background: transparent;
-                    color: {TEXT_PRIMARY};
+                    color: {idle_color};
                     font-size: 13px;
                     font-family: {FONT_UI};
+                    font-weight: {weight};
                     border-radius: {RADIUS_MD}px;
-                    margin: 2px 0px;
+                    margin: 1px 0px;
                 }}
                 QPushButton:hover {{
                     background: {hover_bg};
-                    color: {TEXT_PRIMARY};
+                    color: {PRIMARY_COLOR};
                 }}
                 QPushButton:pressed {{
                     background: {press_bg};
@@ -8731,17 +8831,76 @@ class PCLDownloader(QMainWindow):
                     color: {PRIMARY_COLOR};
                 }}
             """)
-            btn.clicked.connect(lambda checked, k=key: self._switch_page(k))
-            layout.addWidget(btn)
-            self.nav_buttons[key] = btn
+            btn.clicked.connect(lambda _checked, k=key: self._switch_page(k))
+            return btn
+
+        # 分组：高频项独立；资源类、版本/存档/截图/备份等收进可折叠组，精简左栏。
+        groups = [
+            (None, [("启动", "启动器")]),
+            ("资源", [
+                ("游戏版本", "游戏版本"), ("MOD", "MOD"), ("光影", "光影"),
+                ("材质包", "材质包"), ("整合包", "整合包"),
+            ]),
+            ("版本与存档", [
+                ("版本管理", "版本管理"), ("存档", "存档管理"),
+                ("备份", "实例备份"), ("截图", "截图管理"),
+            ]),
+            (None, [("下载", "下载中心")]),
+            (None, [("AI", "✦ AI 助手")]),
+            (None, [("账号", "账号")]),
+            (None, [("设置", "设置")]),
+        ]
+        # 次要分组默认折叠，需要时一键展开
+        default_collapsed = {"版本与存档": True}
+
+        for title, items in groups:
+            if title is None:
+                for key, text in items:
+                    btn = make_nav_btn(key, text, False, accent=(key == "AI"))
+                    layout.addWidget(btn)
+                    self.nav_buttons[key] = btn
+                continue
+
+            header = QPushButton()
+            header.setFixedHeight(26)
+            header.setCursor(QCursor(Qt.PointingHandCursor))
+            header.setStyleSheet(f"""
+                QPushButton {{
+                    text-align: left; padding-left: 8px; border: none;
+                    background: transparent; color: {TEXT_SECONDARY};
+                    font-size: 11px; font-weight: 700; border-radius: 8px;
+                    margin: 5px 0 1px;
+                }}
+                QPushButton:hover {{ color: {PRIMARY_COLOR}; background: {hover_bg}; }}
+            """)
+            body = QWidget()
+            body.setStyleSheet("background:transparent;")
+            bl = QVBoxLayout(body)
+            bl.setContentsMargins(0, 0, 0, 0)
+            bl.setSpacing(3)
+            layout.addWidget(header)
+            layout.addWidget(body)
+
+            keys = [k for k, _ in items]
+            self.nav_groups[title] = {"header": header, "body": body, "keys": keys}
+            collapsed = default_collapsed.get(title, False)
+            self._nav_collapsed[title] = collapsed
+            body.setVisible(not collapsed)
+            self._set_group_arrow(header, title, not collapsed)
+            header.clicked.connect(lambda _checked, t=title: self._toggle_nav_group(t))
+
+            for key, text in items:
+                btn = make_nav_btn(key, text, True)
+                bl.addWidget(btn)
+                self.nav_buttons[key] = btn
 
         layout.addStretch()
 
-        # 底部 PCL 兼容提示
+        # 底部 PCL 兼容提示（固定在滚动区外）
         tip = QLabel("兼容 PCL2 目录")
         tip.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 10px; padding: 8px;")
         tip.setAlignment(Qt.AlignCenter)
-        layout.addWidget(tip)
+        outer.addWidget(tip)
 
         # 默认选中 启动器
         self.nav_buttons["启动"].setChecked(True)
@@ -8750,16 +8909,64 @@ class PCLDownloader(QMainWindow):
         QTimer.singleShot(0, lambda: self._move_nav_pill(self.current_page, animate=False))
         return nav
 
+    def _set_group_arrow(self, header, title, expanded):
+        header.setText(("▾  " if expanded else "▸  ") + title)
+
+    def _toggle_nav_group(self, title):
+        g = self.nav_groups.get(title)
+        if not g:
+            return
+        will_collapse = g["body"].isVisible()
+        g["body"].setVisible(not will_collapse)
+        self._nav_collapsed[title] = will_collapse
+        self._set_group_arrow(g["header"], title, not will_collapse)
+        try:
+            self._nav_content.layout().activate()
+        except Exception:
+            pass
+        # 组展开/折叠会改变子项位置，布局稳定后直接落位（避免动画目标过期）
+        QTimer.singleShot(0, lambda: self._move_nav_pill(self.current_page, animate=False))
+        QTimer.singleShot(160, lambda: self._move_nav_pill(self.current_page, animate=False))
+
+    def _expand_group_for(self, key):
+        """切到某页时自动展开它所属的分组（不折叠其他组）。"""
+        changed = False
+        for title, g in self.nav_groups.items():
+            if key in g["keys"] and not g["body"].isVisible():
+                g["body"].setVisible(True)
+                self._nav_collapsed[title] = False
+                self._set_group_arrow(g["header"], title, True)
+                changed = True
+        if changed:
+            try:
+                self._nav_content.layout().activate()
+            except Exception:
+                pass
+
     def _move_nav_pill(self, key, animate=True):
         """把滑动选中胶囊移动到指定导航项；几何未就绪时只记录待定位项。"""
         pill = getattr(self, "_nav_pill", None)
         btn = self.nav_buttons.get(key) if hasattr(self, "nav_buttons") else None
         if pill is None or btn is None:
             return
-        g = btn.geometry()
-        if g.width() <= 2 or g.height() <= 2:
+        if btn.width() <= 2 or btn.height() <= 2:
             self._nav_pill_pending = key
             return
+        # 所属分组折叠时按钮不可见：隐藏胶囊并挂起，展开后再定位
+        if not btn.isVisible():
+            self._nav_pill_pending = key
+            try:
+                pill.hide()
+            except Exception:
+                pass
+            return
+        # 分组内按钮的父级是组容器 body，而胶囊挂在 content 上，
+        # 必须把按钮左上角映射到 content 坐标系，否则会少算组头高度。
+        try:
+            tl = btn.mapTo(self._nav_content, QPoint(0, 0))
+            g = QRect(tl, btn.size())
+        except Exception:
+            g = btn.geometry()
         self._nav_pill_pending = None
         # 首次定位：直接落到目标，不做动画，避免从左上角飞入的突兀感
         if not getattr(self, "_nav_pill_ready", False) or not animate:
@@ -9354,7 +9561,7 @@ class PCLDownloader(QMainWindow):
         try:
             if not hasattr(self, "toolbar"):
                 return
-            if page in ("设置", "存档", "账号", "启动", "截图", "版本管理", "备份", "下载"):
+            if page in ("设置", "存档", "账号", "启动", "截图", "版本管理", "备份", "下载", "AI"):
                 self.toolbar.hide()
                 return
             self.toolbar.show()
@@ -9411,17 +9618,31 @@ class PCLDownloader(QMainWindow):
             pass
 
     def _switch_page(self, page):
+        old_page = getattr(self, "current_page", None)
+        # 切离 AI 页前把内嵌面板移到持久容器，避免被 _clear_results 连带销毁
+        if old_page == "AI" and page != "AI":
+            self._park_ai_panel()
         self.current_page = page
+        # 若目标在折叠分组内，先展开，保证胶囊与按钮几何有效
+        try:
+            self._expand_group_for(page)
+        except Exception:
+            pass
         # 各页在本函数内同步构建；QSS 字体 polish 可能晚于首轮事件，故立即+延迟各扫一次
         QTimer.singleShot(0, self._apply_bg_text_outlines)
         QTimer.singleShot(180, self._apply_bg_text_outlines)
         self._sync_toolbar(page)
         for key, btn in self.nav_buttons.items():
             btn.setChecked(key == page)
-        # 滑动选中胶囊跟随到当前导航项（首次几何未就绪时内部自动延迟定位）
+        # 滑动选中胶囊跟随到当前导航项（展开分组时已同步激活布局，几何有效）
         self._move_nav_pill(page)
         # 切页即作废还没回来的详情页渲染，避免它晚到后覆盖新页面
         self._detail_seq = getattr(self, "_detail_seq", 0) + 1
+
+        # AI 助手（左栏内嵌页）
+        if page == "AI":
+            self._show_ai_page()
+            return
 
         # 设置页处理
         if page == "设置":
@@ -9874,19 +10095,64 @@ class PCLDownloader(QMainWindow):
             self._dl_url_edit.clear()
             self._dl_refresh_list()
 
-    def _open_ai_assistant(self):
-        """打开非模态本地 AI 助手（复用同一窗口）。"""
+    def _park_ai_panel(self):
+        """把 AI 面板移到持久隐藏容器，使其不随页面清空被 deleteLater。"""
+        panel = getattr(self, "_ai_panel", None)
+        holder = getattr(self, "_ai_holder", None)
+        if panel is None or holder is None:
+            return
         try:
-            dlg = getattr(self, "_ai_dlg", None)
-            if dlg is None:
+            panel.hide()
+            panel.setParent(holder)
+        except Exception:
+            pass
+
+    def _show_ai_page(self):
+        """AI 助手作为左栏页面内嵌；缓存面板，切走再回来保留对话与模型状态。"""
+        try:
+            holder = getattr(self, "_ai_holder", None)
+            if holder is None:
+                holder = QWidget(self)
+                holder.hide()
+                self._ai_holder = holder
+
+            panel = getattr(self, "_ai_panel", None)
+            alive = False
+            if panel is not None:
+                try:
+                    panel.isVisible()  # 已被 Qt 销毁时会抛 RuntimeError
+                    alive = True
+                except Exception:
+                    alive = False
+            if not alive:
                 mc_ver = getattr(self, "current_mc_version", "") or ""
                 loader = getattr(self, "current_loader", "") or ""
-                dlg = AIAssistantDialog(
-                    self, self.minecraft_dir, mc_ver, loader, self._ai_action)
-                self._ai_dlg = dlg
-            dlg.show()
-            dlg.raise_()
-            dlg.activateWindow()
+                panel = AIAssistantPanel(
+                    holder, self.minecraft_dir, mc_ver, loader, self._ai_action,
+                    embedded=True)
+                self._ai_panel = panel
+
+            # 先脱离旧页面容器，避免 _clear_results 把面板一起 deleteLater
+            try:
+                panel.hide()
+                panel.setParent(None)
+            except Exception:
+                pass
+            self._clear_results()
+            page = QWidget()
+            outer = QVBoxLayout(page)
+            outer.setContentsMargins(22, 18, 22, 18)
+            outer.setSpacing(12)
+            outer.addWidget(panel, 1)
+            self.results_layout.addWidget(page)
+            panel.show()
+        except Exception as e:
+            QMessageBox.warning(self, "AI 助手", f"无法打开 AI 助手：{e}")
+
+    def _open_ai_assistant(self):
+        """右下角按钮 / 命令面板入口：切到左栏 AI 页面。"""
+        try:
+            self._switch_page("AI")
         except Exception as e:
             QMessageBox.warning(self, "AI 助手", f"无法打开 AI 助手：{e}")
 
@@ -13205,13 +13471,13 @@ class PCLDownloader(QMainWindow):
 
     def _on_filter_changed(self):
         """筛选条件变化后自动重新搜索，避免用户还需要手动点搜索按钮。"""
-        if self.current_page in ("启动", "游戏版本", "账号", "存档", "备份", "设置", "截图", "版本管理"):
+        if self.current_page in ("启动", "游戏版本", "账号", "存档", "备份", "设置", "截图", "版本管理", "AI"):
             return
         self._do_search()
 
     def _do_search(self):
         query = self.search_input.text().strip()
-        if self.current_page in ("启动", "游戏版本", "账号", "存档", "备份", "设置", "截图", "版本管理"):
+        if self.current_page in ("启动", "游戏版本", "账号", "存档", "备份", "设置", "截图", "版本管理", "AI"):
             return
 
         res_type = RESOURCE_TYPES.get(self.current_page, "mod")
