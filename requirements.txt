@@ -4,3 +4,5 @@ nbtlib>=2.0.4
 pyinstaller>=6.0
 # PyInstaller 在 macOS 打包 .app 时需要 Pillow 把 PNG 图标自动转换为 .icns
 pillow>=10.0.0
+# 内置离线小模型（llama.cpp / GGUF）；模型文件不随包分发，首次使用自动下载
+llama-cpp-python>=0.3.0

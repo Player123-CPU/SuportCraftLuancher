@@ -43,7 +43,7 @@ from PySide6.QtGui import (
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.29.2"
+APP_VERSION = "1.30.0"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -7403,6 +7403,159 @@ def ai_openai_stream(base_url, api_key, model, messages, stop_event, on_chunk):
                 on_chunk(piece)
 
 
+# ============ 内置离线小模型（llama.cpp / GGUF，无需 Ollama） ============
+# 模型不打进 EXE（0.5B Q4 约 390MB，硬塞会让单文件启动解压变慢、CI 上传/杀软风险升高），
+# 首次使用时下载到数据目录 models/，也可把 GGUF 放到该目录或 EXE 同级 models/ 便携分发。
+AI_LOCAL_MODELS = {
+    "qwen2.5-0.5b": {
+        "label": "Qwen2.5-0.5B（约390MB，省内存，推荐）",
+        "file": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+        "size_mb": 390,
+        "urls": [
+            "https://modelscope.cn/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/master/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+            "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+        ],
+    },
+    "qwen2.5-1.5b": {
+        "label": "Qwen2.5-1.5B（约1GB，回答更完整）",
+        "file": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        "size_mb": 1000,
+        "urls": [
+            "https://modelscope.cn/models/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/master/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+            "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        ],
+    },
+}
+_AI_LOCAL_LLAMA = None
+
+
+def ai_models_dir():
+    """模型目录：优先数据目录；EXE 同级 models/ 作为便携分发目录（只读兜底）。"""
+    d = CONFIG_DIR / "models"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+def ai_portable_models_dir():
+    try:
+        base = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+        return base / "models"
+    except Exception:
+        return None
+
+
+def ai_model_path(key):
+    """返回当前应使用的模型文件：用户导入的自定义 GGUF 优先，其次标准下载目录，再次便携目录。"""
+    custom = str(CONFIG.get("ai_local_custom_path") or "").strip()
+    if custom and Path(custom).exists():
+        return Path(custom)
+    info = AI_LOCAL_MODELS.get(key)
+    if not info:
+        return None
+    name = info["file"]
+    for d in (ai_models_dir(), ai_portable_models_dir()):
+        if d is None:
+            continue
+        p = d / name
+        if p.exists() and p.stat().st_size > 0:
+            return p
+    return ai_models_dir() / name
+
+
+def ai_local_engine_available():
+    try:
+        import llama_cpp  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def ai_local_stream(model_path, messages, stop_event, on_chunk):
+    """用 llama.cpp 流式生成；模型在进程内复用，切换文件时释放旧实例。"""
+    global _AI_LOCAL_LLAMA
+    from llama_cpp import Llama
+    model_path = str(model_path)
+    if _AI_LOCAL_LLAMA is None or getattr(_AI_LOCAL_LLAMA, "_pcl_path", "") != model_path:
+        try:
+            if _AI_LOCAL_LLAMA is not None:
+                try:
+                    _AI_LOCAL_LLAMA.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        n_threads = max(2, (os.cpu_count() or 4) - 1)
+        _AI_LOCAL_LLAMA = Llama(
+            model_path=model_path, n_ctx=2048, n_threads=n_threads,
+            n_gpu_layers=0, verbose=False)
+        try:
+            _AI_LOCAL_LLAMA._pcl_path = model_path
+        except Exception:
+            pass
+    stream = _AI_LOCAL_LLAMA.create_chat_completion(
+        messages=messages, stream=True, temperature=0.7, max_tokens=512)
+    for chunk in stream:
+        if stop_event is not None and stop_event.is_set():
+            break
+        try:
+            piece = chunk["choices"][0]["delta"].get("content") or ""
+        except Exception:
+            piece = ""
+        if piece:
+            on_chunk(piece)
+
+
+class _AIModelDownloader(QThread):
+    progress = Signal(int, str)   # 百分比(-1=未知), 已下载/总大小
+    finished = Signal(bool, str)
+
+    def __init__(self, key, dest):
+        super().__init__()
+        self.key = key
+        self.dest = Path(dest)
+        import threading
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        self._cancel.set()
+
+    def run(self):
+        info = AI_LOCAL_MODELS.get(self.key)
+        if not info:
+            self.finished.emit(False, "未知模型")
+            return
+
+        def _cb(done, total):
+            if total and total > 0:
+                pct = int(done * 100 / total)
+                txt = f"{done / 1048576:.0f}/{total / 1048576:.0f}MB"
+            else:
+                pct = -1
+                txt = f"{done / 1048576:.0f}MB"
+            self.progress.emit(pct, txt)
+
+        try:
+            ok = fast_download(
+                info["urls"], self.dest,
+                headers={"User-Agent": "PCLDownloader/1.0"},
+                timeout=120, on_progress=_cb,
+                cancel_check=self._cancel.is_set,
+                size_hint=info.get("size_mb", 0) * 1048576)
+        except Exception as e:
+            self.finished.emit(False, friendly_error(e, "模型下载失败"))
+            return
+        if self._cancel.is_set():
+            self.finished.emit(False, "已停止，已保留断点，可再次点击继续下载")
+            return
+        if ok:
+            self.finished.emit(True, "模型下载完成")
+        else:
+            self.finished.emit(False, "下载失败（网络受限），可重试，支持断点续传")
+
+
 class AIWorker(QThread):
     chunk = Signal(str)
     done = Signal(str, object)   # 完整回复, action
@@ -7456,6 +7609,14 @@ class AIWorker(QThread):
             if self.provider == "openai":
                 ai_openai_stream(self.base_url, self.api_key, self.model,
                                  messages, self._stop, on_chunk)
+            elif self.provider == "local":
+                key = self.model or "qwen2.5-0.5b"
+                model_path = ai_model_path(key)
+                if not ai_local_engine_available():
+                    raise RuntimeError("本地推理引擎未安装（llama-cpp-python）")
+                if not model_path or not Path(model_path).exists():
+                    raise FileNotFoundError(f"模型文件不存在：{model_path}")
+                ai_local_stream(model_path, messages, self._stop, on_chunk)
             else:
                 ai_ollama_stream(self.base_url, self.model, messages,
                                   self._stop, on_chunk)
@@ -7471,10 +7632,16 @@ class AIWorker(QThread):
                 intent, _ = ai_detect_intent(self.text)
                 fallback, action = ai_offline_answer(
                     intent, self.text, self.mc_dir, self.mc_version, self.loader)
-                hint = friendly_error(e, "本地模型连接失败")
+                hint = friendly_error(e, "本地模型运行失败")
+                if self.provider == "local":
+                    tip = ("请在“模型设置”里下载内置模型（或导入 GGUF），"
+                           "并确认模型文件完整；也可临时切到离线规则或 Ollama。")
+                elif self.provider == "openai":
+                    tip = "请检查云端接口地址、API Key 与网络；也可临时切到离线规则。"
+                else:
+                    tip = "可在设置中检查 Ollama 是否启动、模型是否已拉取。"
                 self.done.emit(
-                    f"{fallback}\n\n（本地模型未响应：{hint} 已使用离线规则回答。"
-                    "可在设置中检查 Ollama 是否启动、模型是否已拉取。）", action)
+                    f"{fallback}\n\n（模型未响应：{hint} 已使用离线规则回答。{tip}）", action)
             except Exception:
                 self.failed.emit(friendly_error(e, "AI 助手出错"))
 
@@ -7522,6 +7689,7 @@ class AIAssistantDialog(QDialog):
         self.messages = []
         self.worker = None
         self.conn_test = None
+        self.model_dl = None
         self._stream_buf = ""
         self._build_ui()
         self._load_settings()
@@ -7585,7 +7753,7 @@ class AIAssistantDialog(QDialog):
         row1 = QHBoxLayout()
         row1.addWidget(QLabel("引擎"))
         self.provider_combo = QComboBox()
-        self.provider_combo.addItems(["ollama", "openai", "offline"])
+        self.provider_combo.addItems(["ollama", "local", "openai", "offline"])
         row1.addWidget(self.provider_combo)
         row1.addWidget(QLabel("模型"))
         self.model_combo = QComboBox()
@@ -7618,12 +7786,57 @@ class AIAssistantDialog(QDialog):
         self.conn_msg.setStyleSheet(f"color:{TEXT_SECONDARY};font-size:11px;")
         row4.addWidget(self.conn_msg, 1)
         sl.addLayout(row4)
+
+        # 内置离线小模型（llama.cpp）管理区
+        self.local_box = QFrame()
+        self.local_box.setVisible(False)
+        self.local_box.setStyleSheet(f"""
+            QFrame {{ background: rgba(0,0,0,0.10); border:1px solid {glass_btn_border()};
+                      border-radius:10px; }}
+        """)
+        ll = QVBoxLayout(self.local_box)
+        ll.setContentsMargins(10, 8, 10, 8)
+        ll.setSpacing(6)
+        lr1 = QHBoxLayout()
+        lr1.addWidget(QLabel("内置模型"))
+        self.local_model_combo = QComboBox()
+        for _k, _info in AI_LOCAL_MODELS.items():
+            self.local_model_combo.addItem(_info["label"], _k)
+        lr1.addWidget(self.local_model_combo, 1)
+        ll.addLayout(lr1)
+        lr2 = QHBoxLayout()
+        self.dl_btn = QPushButton("下载模型")
+        self.dl_cancel_btn = QPushButton("停止")
+        self.dl_cancel_btn.setEnabled(False)
+        self.open_dir_btn = QPushButton("模型目录")
+        self.import_btn = QPushButton("导入 GGUF")
+        for _b in (self.dl_btn, self.dl_cancel_btn, self.open_dir_btn, self.import_btn):
+            _b.setFixedHeight(28)
+            lr2.addWidget(_b)
+        lr2.addStretch()
+        ll.addLayout(lr2)
+        self.dl_progress = QProgressBar()
+        self.dl_progress.setRange(0, 100)
+        self.dl_progress.setValue(0)
+        self.dl_progress.setFixedHeight(16)
+        ll.addWidget(self.dl_progress)
+        self.dl_msg = QLabel("尚未下载。下载后可完全离线对话，无需安装 Ollama。")
+        self.dl_msg.setWordWrap(True)
+        self.dl_msg.setStyleSheet(f"color:{TEXT_SECONDARY};font-size:11px;")
+        ll.addWidget(self.dl_msg)
+        self.dl_btn.clicked.connect(self._start_model_download)
+        self.dl_cancel_btn.clicked.connect(self._cancel_model_download)
+        self.open_dir_btn.clicked.connect(self._open_models_dir)
+        self.import_btn.clicked.connect(self._import_gguf)
+        self.local_model_combo.currentIndexChanged.connect(self._refresh_local_status)
+        sl.addWidget(self.local_box)
+
         hint = QLabel(
-            "本地小模型（推荐 qwen2.5:1.5b，约 1GB）：\n"
-            "1. 安装 Ollama：https://ollama.com/download\n"
-            "2. 命令行执行：ollama pull qwen2.5:1.5b\n"
-            "3. 保持 Ollama 运行，回到这里发送消息。\n"
-            "不想装模型可把引擎切到 offline，仍可使用找模组/崩溃诊断/打开页面等工具。"
+            "引擎说明：\n"
+            "• local：内置小模型（llama.cpp），首次下载后离线可用，无需 Ollama。\n"
+            "• ollama：本机 Ollama 模型（qwen2.5:1.5b 等），需先 ollama pull。\n"
+            "• openai：兼容云端接口，填 Key 即可，无需自建服务器。\n"
+            "• offline：不调用大模型，仅用找模组/崩溃诊断/打开页面等内置工具。"
         )
         hint.setWordWrap(True)
         hint.setStyleSheet(f"color:{TEXT_SECONDARY};font-size:11px;line-height:1.6;")
@@ -7680,10 +7893,17 @@ class AIAssistantDialog(QDialog):
         self.settings_box.setVisible(not self.settings_box.isVisible())
 
     def _load_settings(self):
-        self.provider_combo.setCurrentText(str(CONFIG.get("ai_provider", "ollama")))
+        prov = str(CONFIG.get("ai_provider", "ollama"))
+        idx = self.provider_combo.findText(prov)
+        if idx >= 0:
+            self.provider_combo.setCurrentIndex(idx)
         self.model_combo.setCurrentText(str(CONFIG.get("ai_model", "qwen2.5:1.5b")))
         self.base_edit.setText(str(CONFIG.get("ai_base_url", "http://127.0.0.1:11434")))
         self.key_edit.setText(str(CONFIG.get("ai_api_key", "")))
+        local_key = str(CONFIG.get("ai_local_model", "qwen2.5-0.5b"))
+        li = self.local_model_combo.findData(local_key)
+        if li >= 0:
+            self.local_model_combo.setCurrentIndex(li)
         try:
             self.provider_combo.currentIndexChanged.disconnect(self._update_status)
         except Exception:
@@ -7692,23 +7912,143 @@ class AIAssistantDialog(QDialog):
         self._update_status()
 
     def _save_settings(self):
-        CONFIG["ai_provider"] = self.provider_combo.currentText()
-        CONFIG["ai_model"] = self.model_combo.currentText().strip()
+        prov = self.provider_combo.currentText()
+        CONFIG["ai_provider"] = prov
+        if prov == "local":
+            key = self.local_model_combo.currentData() or "qwen2.5-0.5b"
+            CONFIG["ai_local_model"] = key
+            CONFIG["ai_model"] = key
+        else:
+            CONFIG["ai_model"] = self.model_combo.currentText().strip()
         CONFIG["ai_base_url"] = self.base_edit.text().strip()
         CONFIG["ai_api_key"] = self.key_edit.text().strip()
         save_config()
         self._update_status()
         self.conn_msg.setText("已保存。")
 
+    def _current_local_key(self):
+        return self.local_model_combo.currentData() or "qwen2.5-0.5b"
+
+    def _refresh_local_status(self):
+        if not hasattr(self, "dl_msg"):
+            return
+        key = self._current_local_key()
+        path = ai_model_path(key)
+        engine_ok = ai_local_engine_available()
+        custom = str(CONFIG.get("ai_local_custom_path") or "")
+        if not engine_ok:
+            self.dl_btn.setEnabled(False)
+            self.dl_msg.setText(
+                "本地推理引擎未安装。源码运行可执行：pip install llama-cpp-python；"
+                "打包版应已内置，若仍提示请重新下载最新 EXE。")
+            return
+        self.dl_btn.setEnabled(True)
+        if path and Path(path).exists():
+            size_mb = path.stat().st_size / 1048576
+            is_custom = bool(custom) and Path(custom).exists() and Path(custom) == path
+            tag = "导入的模型" if is_custom else "已下载"
+            self.dl_btn.setText("重新下载")
+            self.dl_msg.setText(f"{tag}：{path.name}（约 {size_mb:.0f}MB），可直接发送消息离线对话。")
+        else:
+            self.dl_btn.setText("下载模型")
+            info = AI_LOCAL_MODELS.get(key, {})
+            self.dl_msg.setText(
+                f"尚未下载 {info.get('label', key)}（约 {info.get('size_mb', '?')}MB）。"
+                "点击“下载模型”，支持断点续传；也可点“导入 GGUF”使用本地模型文件。")
+
+    def _start_model_download(self):
+        key = self._current_local_key()
+        info = AI_LOCAL_MODELS.get(key)
+        if not info:
+            return
+        # 主动下载标准模型时，清除“自定义导入”优先项，避免下载后仍用旧文件
+        CONFIG.pop("ai_local_custom_path", None)
+        save_config()
+        dest = ai_models_dir() / info["file"]
+        self.dl_btn.setEnabled(False)
+        self.dl_cancel_btn.setEnabled(True)
+        self.dl_progress.setRange(0, 100)
+        self.dl_progress.setValue(0)
+        self.dl_msg.setText("开始下载…")
+        self.model_dl = _AIModelDownloader(key, dest)
+        self.model_dl.progress.connect(self._on_model_progress)
+        self.model_dl.finished.connect(self._on_model_finished)
+        self.model_dl.start()
+
+    def _cancel_model_download(self):
+        if self.model_dl and self.model_dl.isRunning():
+            self.model_dl.cancel()
+            self.dl_msg.setText("正在停止并保留断点，再次下载可续传…")
+
+    def _on_model_progress(self, pct, txt):
+        if pct >= 0:
+            self.dl_progress.setValue(pct)
+        self.dl_msg.setText(f"下载中 {txt}")
+
+    def _on_model_finished(self, ok, msg):
+        self.dl_btn.setEnabled(True)
+        self.dl_cancel_btn.setEnabled(False)
+        self.dl_msg.setText(msg)
+        if ok:
+            self.dl_progress.setValue(100)
+        self._refresh_local_status()
+
+    def _open_models_dir(self):
+        d = str(ai_models_dir())
+        try:
+            if sys.platform == "win32":
+                os.startfile(d)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", d])
+            else:
+                subprocess.Popen(["xdg-open", d])
+        except Exception as e:
+            self.dl_msg.setText(f"无法打开模型目录：{e}")
+
+    def _import_gguf(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 GGUF 模型文件", "", "GGUF 模型 (*.gguf)")
+        if not path:
+            return
+        try:
+            import shutil
+            dst = ai_models_dir() / Path(path).name
+            if Path(path).resolve() != dst.resolve():
+                shutil.copy2(path, dst)
+            CONFIG["ai_local_custom_path"] = str(dst)
+            save_config()
+            self._refresh_local_status()
+            self.dl_msg.setText(f"已导入模型：{dst.name}")
+        except Exception as e:
+            self.dl_msg.setText(f"导入失败：{friendly_error(e, '复制模型文件失败')}")
+
     def _update_status(self):
         prov = self.provider_combo.currentText()
         if prov == "offline":
+            self.local_box.setVisible(False)
             self.status_dot.setStyleSheet("color:#8A8F98;")
             self.status_text.setText("离线规则模式")
         elif prov == "openai":
+            self.local_box.setVisible(False)
             self.status_dot.setStyleSheet("color:#E0A33E;")
             self.status_text.setText("云端 API（需 Key）")
+        elif prov == "local":
+            self.local_box.setVisible(True)
+            self._refresh_local_status()
+            if ai_local_engine_available():
+                key = self._current_local_key()
+                path = ai_model_path(key)
+                if path and Path(path).exists():
+                    self.status_dot.setStyleSheet("color:#34D399;")
+                    self.status_text.setText("内置模型就绪（离线）")
+                else:
+                    self.status_dot.setStyleSheet("color:#E0A33E;")
+                    self.status_text.setText("内置模型未下载")
+            else:
+                self.status_dot.setStyleSheet("color:#E06C6C;")
+                self.status_text.setText("推理引擎未安装")
         else:
+            self.local_box.setVisible(False)
             self.status_dot.setStyleSheet("color:#8A8F98;")
             self.status_text.setText("Ollama 本地模型（发送时连接）")
 
@@ -7768,10 +8108,12 @@ class AIAssistantDialog(QDialog):
         self._render()
         self.send_btn.setText("停止")
 
+        _prov = self.provider_combo.currentText()
+        _model = (self._current_local_key() if _prov == "local"
+                  else self.model_combo.currentText().strip())
         self.worker = AIWorker(
             text, self.messages[:-2], self.mc_dir, self.mc_version, self.loader,
-            provider=self.provider_combo.currentText(),
-            model=self.model_combo.currentText().strip(),
+            provider=_prov, model=_model,
             base_url=self.base_edit.text().strip(),
             api_key=self.key_edit.text().strip())
         self.worker.chunk.connect(self._on_chunk)
@@ -7810,6 +8152,12 @@ class AIAssistantDialog(QDialog):
             if self.worker and self.worker.isRunning():
                 self.worker.stop()
                 self.worker.wait(800)
+        except Exception:
+            pass
+        try:
+            if self.model_dl and self.model_dl.isRunning():
+                self.model_dl.cancel()
+                self.model_dl.wait(1500)
         except Exception:
             pass
         super().closeEvent(event)
