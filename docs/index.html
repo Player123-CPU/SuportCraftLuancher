@@ -608,6 +608,16 @@ body.light .cmdk-box{background:#fff}
     </div>
     <div id="logList" class="reveal">
       <div class="log-item">
+        <div class="log-v">下载页<small>2026-12-12</small></div>
+        <div class="log-b">
+          <h4>拉取失败自动切换推荐备选线路</h4>
+          <ul>
+            <li><span class="tag t-fix">修复</span>网页分片 / 流式下载失败，或某镜像因跨域无法在网页内读取时，不再空等超时，自动改用浏览器原生方式下载推荐线路（ghfast 优先），并保留全部备用线路可手动切换。</li>
+            <li><span class="tag t-opt">优化</span>版本列表拉取遇到网络抖动、429 限流或 5xx 时自动退避重试 3 次；404 等确定性错误不重复请求。</li>
+          </ul>
+        </div>
+      </div>
+      <div class="log-item">
         <div class="log-v">v1.34.2<small>2026-12-11</small></div>
         <div class="log-b">
           <h4>下载中心体验补全</h4>
@@ -787,6 +797,28 @@ let currentDownload = null;  // {abort,running,asset}
 function mirrorUrl(prefix, url){ return prefix ? prefix + url : url; }
 function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
 
+/* 拉取 JSON/响应失败时按 0.8s、1.6s 退避自动重试，应对瞬时网络抖动 */
+async function fetchWithRetry(url, opts, tries){
+  tries = tries || 3;
+  let lastErr;
+  for(let i=0;i<tries;i++){
+    try{
+      const res = await fetch(url, opts);
+      if(!res.ok){
+        const e = new Error("HTTP " + res.status);
+        e.noRetry = !(res.status === 429 || res.status >= 500);
+        throw e;
+      }
+      return res;
+    }catch(e){
+      lastErr = e;
+      if(e && e.noRetry) throw e;
+      if(i < tries-1) await sleep(800*(i+1));
+    }
+  }
+  throw lastErr;
+}
+
 /* 浏览器原生下载 / 复制直链的线路顺序：国内大文件优先 ghfast，其次 gh-proxy、ghnet，最后官方。
    手动指定线路时把它排最前。返回 [{name,url}]，用于失败后的可点兜底链接。 */
 function nativeSources(url, preferredId){
@@ -798,6 +830,28 @@ function nativeSources(url, preferredId){
     if(!m) return null;
     return {name:m.name.replace(/^国内加速 · /,""), url:mirrorUrl(m.prefix, url)};
   }).filter(Boolean);
+}
+
+/* 浏览器原生下载：用隐藏 iframe 触发，不弹新标签、不离开当前页，
+   跨域也能下载（响应为附件时由浏览器接管）；失败再退回 <a> 点击。 */
+function nativeTrigger(url, name){
+  try{
+    const f = document.createElement("iframe");
+    f.style.cssText = "position:fixed;right:-9999px;bottom:-9999px;width:1px;height:1px;border:0;opacity:0;";
+    f.src = url;
+    document.body.appendChild(f);
+    setTimeout(()=>{ try{ f.remove(); }catch(e){} }, 120000);
+    return true;
+  }catch(e){
+    try{
+      const a = document.createElement("a");
+      a.href = url;
+      if(name) a.download = name;
+      a.rel = "noopener";
+      document.body.appendChild(a); a.click(); a.remove();
+      return true;
+    }catch(_){ return false; }
+  }
 }
 
 /* 探测一条线路：能读响应头即视为可直连（CORS 允许），并尽量拿到总大小/是否支持 Range。
@@ -1109,7 +1163,7 @@ function platformIcon(name){
 /* ---------- 拉取全部 Release ---------- */
 async function loadReleases(){
   try{
-    const res = await fetch(API + "?per_page=30", {headers:{"Accept":"application/vnd.github+json"}});
+    const res = await fetchWithRetry(API + "?per_page=30", {headers:{"Accept":"application/vnd.github+json"}});
     if(!res.ok) throw new Error("HTTP " + res.status);
     const list = await res.json();
     if(!Array.isArray(list) || !list.length) throw new Error("没有找到发布版本");
@@ -1326,8 +1380,11 @@ async function downloadAsset(asset){
   }
 
   let blob = null, used = null, lastErr = null;
+  const nativeFallback = [];
   for(const s of sources){
     if(ctrl.signal.aborted) break;
+    // 探测已确认该线路不允许网页跨域读取：不再空等超时，直接归入浏览器原生备选
+    if(s.cors === false){ nativeFallback.push(s); continue; }
     hint.className = "hint";
     hint.textContent = "正在连接【" + s.name + "】…";
     try{
@@ -1365,21 +1422,29 @@ async function downloadAsset(asset){
     const selId = (document.getElementById("mirrorSelect") || {}).value;
     const links = nativeSources(rawUrl, selId && selId !== "auto" ? selId : null);
     const esc = u => String(u).replace(/"/g, "%22");
+    const reason = lastErr
+      ? friendlyErr(lastErr)
+      : (nativeFallback.length
+          ? "当前线路不允许网页直接读取（跨域限制）"
+          : "下载失败");
+    // 自动用推荐线路走浏览器原生下载：隐藏 iframe 不弹窗、不跳走当前页，
+    // 比 await 之后的 window.open 更不容易被浏览器拦截。
+    let autoStarted = false;
+    if(links.length){
+      autoStarted = nativeTrigger(links[0].url, asset.name);
+    }
     hint.className = "hint err";
     hint.innerHTML =
-      "网页分片下载未成功（" + friendlyErr(lastErr) + "）。可点下面任一线路用浏览器直接下载，" +
-      "或复制直链到 IDM / aria2 / 迅雷多线程下载；也可用 EXE 内置下载中心（支持暂停、分片与断点续传）。" +
+      "网页内下载未成功（" + reason + "）。" +
+      (autoStarted
+        ? "已自动改用浏览器下载推荐线路【" + esc(links[0].name) + "】，请留意浏览器下载栏；若没有开始，可点下面任一线路。"
+        : "可点下面任一线路用浏览器直接下载。") +
+      "也可复制直链到 IDM / aria2 / 迅雷多线程下载，或使用 EXE 内置下载中心（支持暂停、分片与断点续传）。" +
       '<div class="dl-fallback-links">' +
       links.map((l, i) =>
         '<a class="dl-fallback-link" href="' + esc(l.url) + '" target="_blank" rel="noopener">' +
         l.name + (i === 0 ? "（推荐）" : "") + "</a>").join("") +
       "</div>";
-    // 尝试自动触发首选线路；异步 await 后浏览器可能拦截弹窗，失败也无妨（页面上已有可点链接）。
-    try{
-      const a = document.createElement("a");
-      a.href = links[0].url; a.target = "_blank"; a.rel = "noopener";
-      document.body.appendChild(a); a.click(); a.remove();
-    }catch(e){}
   }
 
   currentDownload = null;
