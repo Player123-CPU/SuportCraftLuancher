@@ -43,7 +43,7 @@ from PySide6.QtGui import (
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.30.0"
+APP_VERSION = "1.30.1"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -7755,20 +7755,23 @@ class AIAssistantDialog(QDialog):
         self.provider_combo = QComboBox()
         self.provider_combo.addItems(["ollama", "local", "openai", "offline"])
         row1.addWidget(self.provider_combo)
-        row1.addWidget(QLabel("模型"))
+        self._lbl_model = QLabel("模型")
+        row1.addWidget(self._lbl_model)
         self.model_combo = QComboBox()
         self.model_combo.setEditable(True)
         self.model_combo.addItems(["qwen2.5:1.5b", "qwen2.5:0.5b", "qwen2.5:3b"])
         row1.addWidget(self.model_combo, 1)
         sl.addLayout(row1)
         row2 = QHBoxLayout()
-        row2.addWidget(QLabel("地址"))
+        self._lbl_base = QLabel("地址")
+        row2.addWidget(self._lbl_base)
         self.base_edit = QLineEdit()
         self.base_edit.setPlaceholderText("Ollama: http://127.0.0.1:11434")
         row2.addWidget(self.base_edit, 1)
         sl.addLayout(row2)
         row3 = QHBoxLayout()
-        row3.addWidget(QLabel("API Key"))
+        self._lbl_key = QLabel("API Key")
+        row3.addWidget(self._lbl_key)
         self.key_edit = QLineEdit()
         self.key_edit.setEchoMode(QLineEdit.Password)
         self.key_edit.setPlaceholderText("仅云端 OpenAI 兼容接口需要；本地 Ollama 留空")
@@ -8024,6 +8027,13 @@ class AIAssistantDialog(QDialog):
 
     def _update_status(self):
         prov = self.provider_combo.currentText()
+        # 内置 llama.cpp 模型不需要 Ollama 模型名/地址/Key，隐藏对应行避免混淆
+        is_local = prov == "local"
+        for _w in (getattr(self, "_lbl_model", None), self.model_combo,
+                   getattr(self, "_lbl_base", None), self.base_edit,
+                   getattr(self, "_lbl_key", None), self.key_edit):
+            if _w is not None:
+                _w.setVisible(not is_local)
         if prov == "offline":
             self.local_box.setVisible(False)
             self.status_dot.setStyleSheet("color:#8A8F98;")
