@@ -6527,6 +6527,9 @@ class _BgWidget(QWidget):
         self._pix = QPixmap()
         self._lum = None
         self._t = 0.0
+        # 按 (尺寸, 填充模式) 缓存缩放后的背景帧，避免每次重绘都对大图做平滑缩放
+        self._scaled = None
+        self._scale_key = None
         self._aurora_timer = QTimer(self)
         self._aurora_timer.setInterval(50)
         self._aurora_timer.timeout.connect(self._tick)
@@ -6534,6 +6537,8 @@ class _BgWidget(QWidget):
 
     def _reload(self):
         self._pix = QPixmap()
+        self._scaled = None
+        self._scale_key = None
         try:
             if CONFIG.get("bg_enabled") and CONFIG.get("bg_image"):
                 p = QPixmap(str(CONFIG["bg_image"]))
@@ -6630,6 +6635,27 @@ class _BgWidget(QWidget):
         except Exception:
             return 128
 
+    def _bg_frame(self, w, h, mode):
+        """返回当前尺寸/填充模式下的背景帧与绘制坐标；缩放结果按 key 缓存。"""
+        key = (w, h, mode)
+        if self._scaled is None or self._scale_key != key:
+            if mode == "stretch":
+                scaled = self._pix.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            elif mode == "contain":
+                scaled = self._pix.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            else:  # cover 封面裁切（默认）
+                scaled = self._pix.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+            self._scaled = scaled
+            self._scale_key = key
+        else:
+            scaled = self._scaled
+        if mode == "stretch":
+            x = y = 0
+        else:
+            x = (w - scaled.width()) // 2
+            y = (h - scaled.height()) // 2
+        return scaled, x, y
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
@@ -6647,18 +6673,8 @@ class _BgWidget(QWidget):
             mode = str(CONFIG.get("bg_mode", "cover") or "cover")
             w, h = self.width(), self.height()
             painter.setOpacity(opacity)
-            if mode == "contain":
-                scaled = self._pix.scaled(self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                x = (w - scaled.width()) // 2
-                y = (h - scaled.height()) // 2
-                painter.drawPixmap(x, y, scaled)
-            elif mode == "stretch":
-                painter.drawPixmap(0, 0, w, h, self._pix)
-            else:  # cover 封面裁切（默认）
-                scaled = self._pix.scaled(self.size(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-                x = (w - scaled.width()) // 2
-                y = (h - scaled.height()) // 2
-                painter.drawPixmap(x, y, scaled)
+            scaled, x, y = self._bg_frame(w, h, mode)
+            painter.drawPixmap(x, y, scaled)
             painter.setOpacity(1.0)
             # 自适应遮罩按当前主题方向：深色 UI 用黑压亮图、浅色 UI 用白提亮暗图，
             # 保证卡片外的纯文字与磨砂面板对比足够。亮度在加载时采样并缓存。
