@@ -9400,9 +9400,9 @@ class PCLDownloader(QMainWindow):
                     if not f.bold():
                         continue
                     eff = QGraphicsDropShadowEffect(lb)
-                    eff.setBlurRadius(2.2)
+                    eff.setBlurRadius(1.6)
                     eff.setOffset(0, 0)
-                    eff.setColor(QColor(0, 0, 0, 175) if dark else QColor(255, 255, 255, 215))
+                    eff.setColor(QColor(0, 0, 0, 115) if dark else QColor(255, 255, 255, 150))
                     lb.setGraphicsEffect(eff)
                     lb.setProperty("_bgOutline", True)
                 except Exception:
