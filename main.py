@@ -58,7 +58,7 @@ if sys.platform == "win32":
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.34.1"
+APP_VERSION = "1.34.2"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -2246,6 +2246,34 @@ class DownloadManager(QObject):
             t._last_t = time.time()
         self.task_changed.emit(tid)
         self._emit_overall()
+
+    def retry(self, tid):
+        """失败/停止后用原 URL 与目标重建下载线程（仅下载中心自建任务）。
+        外部托管的 MC 安装等任务由各自流程重新发起；断点由 fast_download 的 .part 续传。"""
+        with self._lock:
+            t = self._tasks.get(tid)
+            if not t or t.status not in ("error", "cancelled"):
+                return False
+            if t.external or not t.urls or t.dest is None:
+                return False
+            t.status = "downloading"
+            t.error = ""
+            t.done = 0
+            t.speed = 0.0
+            t.cancel_flag = False
+            t.cleanup_on_cancel = False
+            t.pause_event.set()
+            t.started_at = time.time()
+            t.finished_at = 0.0
+            t._last_bytes = 0
+            t._last_t = time.time()
+            t._last_emit = 0.0
+            worker = DownloadWorker(tid, list(t.urls), t.dest)
+            t.thread = worker
+        worker.start()
+        self.task_changed.emit(tid)
+        self._emit_overall()
+        return True
 
     def cancel(self, tid):
         """停止：请求中断、解除暂停阻塞，并在下载线程退出后删除已下载的临时分片。"""
@@ -10383,6 +10411,21 @@ class PCLDownloader(QMainWindow):
             n /= 1024.0
         return f"{n:.1f} GB"
 
+    @staticmethod
+    def _dl_fmt_eta(secs):
+        """剩余秒数格式化为 分:秒 / 时:分。"""
+        try:
+            secs = max(0, int(float(secs)))
+        except Exception:
+            return ""
+        if secs < 60:
+            return f"{secs}秒"
+        m, s = divmod(secs, 60)
+        if m < 60:
+            return f"{m}分{s:02d}秒"
+        h, m = divmod(m, 60)
+        return f"{h}时{m:02d}分"
+
     def _show_downloads(self):
         self._clear_results()
         page = QWidget()
@@ -10589,20 +10632,22 @@ class PCLDownloader(QMainWindow):
 
         btns = QHBoxLayout()
         btns.setSpacing(6)
+        retry_btn = self._dl_small_btn("重试")
         pause_btn = self._dl_small_btn("暂停")
         stop_btn = self._dl_small_btn("停止")
         open_btn = self._dl_small_btn("目录")
         remove_btn = self._dl_small_btn("移除")
-        for b in (pause_btn, stop_btn, open_btn, remove_btn):
+        for b in (retry_btn, pause_btn, stop_btn, open_btn, remove_btn):
             btns.addWidget(b)
         h.addLayout(btns)
 
         self._dl_list_layout.addWidget(card)
         self._dl_cards[t.id] = {
             "frame": card, "name": name, "status": status, "bar": bar,
-            "meta": meta, "pause": pause_btn, "stop": stop_btn,
+            "meta": meta, "retry": retry_btn, "pause": pause_btn, "stop": stop_btn,
             "open": open_btn, "remove": remove_btn,
         }
+        retry_btn.clicked.connect(lambda _=False, tid=t.id: self._dl_retry(tid))
         pause_btn.clicked.connect(lambda _=False, tid=t.id: self._dl_toggle_pause(tid))
         stop_btn.clicked.connect(lambda _=False, tid=t.id: self._dl_stop(tid))
         open_btn.clicked.connect(lambda _=False, tid=t.id: self._dl_open_dir(tid))
@@ -10660,7 +10705,10 @@ class PCLDownloader(QMainWindow):
         else:
             size_txt = self._dl_fmt_bytes(t.done)
         if st == "downloading" and t.speed > 0:
-            meta = f"{size_txt} · {self._dl_fmt_bytes(t.speed)}/s"
+            eta = ""
+            if t.total and t.total > t.done:
+                eta = f" · 剩余 {self._dl_fmt_eta((t.total - t.done) / t.speed)}"
+            meta = f"{size_txt} · {self._dl_fmt_bytes(t.speed)}/s{eta}"
         elif st == "error" and t.error:
             meta = f"{size_txt} · {t.error}"
         elif st == "done":
@@ -10674,9 +10722,18 @@ class PCLDownloader(QMainWindow):
         c["pause"].setText("继续" if st == "paused" else "暂停")
         c["stop"].setEnabled(st in ("downloading", "paused", "queued", "stopping"))
         c["stop"].setText("停止中" if st == "stopping" else "停止")
+        # 仅下载中心自建任务可一键重试；MC 安装等外部任务由各自流程重新发起
+        c["retry"].setEnabled(
+            st in ("error", "cancelled") and not getattr(t, "external", True))
         c["open"].setEnabled(t.dest is not None)
         c["remove"].setEnabled(st in ("done", "error", "cancelled"))
         self._dl_update_tool_buttons()
+
+    def _dl_retry(self, tid):
+        if not getattr(self, "dm", None):
+            return
+        if self.dm.retry(tid):
+            self._dl_update_card(tid)
 
     def _dl_toggle_pause(self, tid):
         t = self.dm.get(tid)
