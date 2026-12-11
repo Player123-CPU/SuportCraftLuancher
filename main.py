@@ -6179,6 +6179,183 @@ def mc_block_pixmap(kind, size, alpha=205):
     return pm
 
 
+# ============ 导航功能像素图标（方块 / 怪物 / 角色，8x8 字符矩阵） ============
+# '.' 为透明；每个图标自带调色板，保持 MC 辨识度，同时在玻璃背景上清晰。
+_MC_NAV_ICONS = {
+    "grass": {
+        "pal": {"g": "#57B53A", "G": "#6CC24A", "d": "#7A4E2D", "D": "#8A5A34"},
+        "rows": [
+            "gggggggg", "gGgggGgg", "gdgdgdgd", "dddddddd",
+            "dDddDddd", "ddddDddd", "dDddddDd", "dddddddd",
+        ],
+    },
+    "diamond": {
+        "pal": {"b": "#2BB7C9", "B": "#1E8FA0", "w": "#BFF7FB"},
+        "rows": [
+            "bbbbbbbb", "bBbbbbBb", "bbwbbwbb", "bwwwwwwb",
+            "bwwwwwwb", "bbwbbwbb", "bBbbbbBb", "bbbbbbbb",
+        ],
+    },
+    "command": {
+        "pal": {"o": "#D98A3A", "O": "#C4762C", "w": "#FFF3D6"},
+        "rows": [
+            "oooooooo", "oOooooOo", "ooWooooo", "oWWWWWWo",
+            "oWWWWWWo", "ooWooooo", "oOooooOo", "oooooooo",
+        ],
+    },
+    "glowstone": {
+        "pal": {"y": "#C9A24B", "Y": "#E3C56E", "w": "#FFF6D8"},
+        "rows": [
+            "yyyyyyyy", "yYwyyYwy", "yyyyyyyy", "ywYyywyY",
+            "yyyyyyyy", "yYwyyyyy", "yyyyYwyy", "yyyyyyyy",
+        ],
+    },
+    "crafting": {
+        "pal": {"k": "#5E3D22", "W": "#C9915A", "b": "#8A5A34", "B": "#9C6A3D"},
+        "rows": [
+            "kkkkkkkk", "kWWWWWWk", "kWkWWkWk", "kWWkWWkW",
+            "kkkkkkkk", "bBbBbBbB", "bbbbbbbb", "BbBbBbBb",
+        ],
+    },
+    "chest": {
+        "pal": {"k": "#4A2F1A", "b": "#8A5A34", "B": "#9C6A3D", "s": "#CFD3DA", "l": "#F5D042"},
+        "rows": [
+            "kkkkkkkk", "kbbbbbbk", "kBbbbbBk", "kssssssk",
+            "kbbllbbk", "kbbllbbk", "kBbbbbBk", "kkkkkkkk",
+        ],
+    },
+    "book": {
+        "pal": {"r": "#3A6EA5", "R": "#4A82C0", "w": "#EEF2F7", "k": "#274A73"},
+        "rows": [
+            "rrrrrrww", "rRrrrrww", "rrrrrrww", "rrrrrrww",
+            "rrrrrrww", "rRrrrrww", "rrrrrrww", "kkkkkkkk",
+        ],
+    },
+    "enderchest": {
+        "pal": {"p": "#3A2A55", "P": "#4A376B", "k": "#1D1530", "g": "#3DDC97"},
+        "rows": [
+            "pppppppp", "pkkkkkkp", "pkPPPPkp", "pkkkkkkp",
+            "pkggggkp", "pkggggkp", "pkkkkkkp", "pppppppp",
+        ],
+    },
+    "hourglass": {
+        "pal": {"w": "#8A6A3A", "s": "#E8D9A0"},
+        "rows": [
+            "wwwwwwww", "wssssssw", "wssssssw", "wwssssww",
+            "wwssssww", "wssssssw", "wssssssw", "wwwwwwww",
+        ],
+    },
+    "camera": {
+        "pal": {"k": "#2B2F36", "K": "#3A404A", "w": "#DFE6EE", "l": "#57C7E8"},
+        "rows": [
+            "kkkkkkkk", "kkkkkkkk", "kkwwwwkk", "kwKKKKwk",
+            "kwKllKwk", "kwKKKKwk", "kkwwwwkk", "kkkkkkkk",
+        ],
+    },
+    "download": {
+        "pal": {"b": "#38BDF8", "w": "#E0F7FF", "B": "#0EA5E9"},
+        "rows": [
+            "........", "bbbwwbbb", "bbbwwbbb", "bbwwwwbb",
+            "bwwwwwwb", "........", "BBBBBBBB", "BBBBBBBB",
+        ],
+    },
+    "creeper": {
+        "pal": {"g": "#57B53A", "G": "#6CC24A", "k": "#16240F"},
+        "rows": [
+            "gggggggg", "gGggggGg", "gkggggkg", "gkggggkg",
+            "gggkkggg", "ggkkkkgg", "gkkkkkkg", "gkggggkg",
+        ],
+    },
+    "player": {
+        "pal": {"b": "#4A2F1C", "s": "#B8845C", "w": "#E8EEF5", "e": "#3A5AA8", "k": "#3A2417"},
+        "rows": [
+            "bbbbbbbb", "bbbbbbbb", "bssssssb", "bsweewsb",
+            "bssssssb", "bsskkssb", "bssssssb", "bbbbbbbb",
+        ],
+    },
+    "lever": {
+        "pal": {"s": "#9AA3AD", "S": "#C7CDD6", "k": "#5B6470"},
+        "rows": [
+            "........", "....SS..", "...SS...", "..SS....",
+            ".SS.....", "SS......", "ssssssss", "kkkkkkkk",
+        ],
+    },
+}
+
+NAV_ICONS = {
+    "启动": "grass",
+    "游戏版本": "diamond",
+    "MOD": "command",
+    "光影": "glowstone",
+    "材质包": "crafting",
+    "整合包": "chest",
+    "版本管理": "book",
+    "存档": "enderchest",
+    "备份": "hourglass",
+    "截图": "camera",
+    "下载": "download",
+    "AI": "creeper",
+    "账号": "player",
+    "设置": "lever",
+}
+
+_NAV_ICON_PIX_CACHE = {}
+
+
+def mc_nav_pixmap(name, size=18, active=False):
+    """渲染导航像素图标；active 时带主题色柔光（选中/悬停）。"""
+    cache_key = (name, int(size), bool(active))
+    cached = _NAV_ICON_PIX_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    data = _MC_NAV_ICONS.get(name) or _MC_NAV_ICONS["grass"]
+    pad = 4 if active else 2
+    canvas = int(size) + pad * 2
+    pm = QPixmap(canvas, canvas)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    if active:
+        glow_color = QColor(globals().get("PRIMARY_COLOR", "#35E0E8"))
+        glow = QRadialGradient(canvas / 2, canvas / 2, size * 0.95)
+        glow.setColorAt(0.0, QColor(glow_color.red(), glow_color.green(), glow_color.blue(), 70))
+        glow.setColorAt(1.0, QColor(glow_color.red(), glow_color.green(), glow_color.blue(), 0))
+        p.fillRect(QRectF(0, 0, canvas, canvas), glow)
+    p.setRenderHint(QPainter.Antialiasing, False)
+    cell = size / 8.0
+    ox = (canvas - size) / 2.0
+    oy = (canvas - size) / 2.0
+    pal = data["pal"]
+    for j, row in enumerate(data["rows"]):
+        for i, ch in enumerate(row):
+            if ch == "." or ch not in pal:
+                continue
+            p.fillRect(QRectF(ox + i * cell, oy + j * cell, cell + 0.5, cell + 0.5), QColor(pal[ch]))
+    if active:
+        # 轻微提亮，强化选中反馈
+        p.setCompositionMode(QPainter.CompositionMode_SourceAtop)
+        p.fillRect(QRectF(ox, oy, size, size), QColor(255, 255, 255, 26))
+    p.end()
+    _NAV_ICON_PIX_CACHE[cache_key] = pm
+    return pm
+
+
+def mc_nav_icon_pair(key):
+    """返回 (普通 QIcon, 选中高亮 QIcon)；悬停/选中模式均为高亮。"""
+    name = NAV_ICONS.get(key, "grass")
+    normal_pm = mc_nav_pixmap(name, 18, False)
+    active_pm = mc_nav_pixmap(name, 18, True)
+    normal = QIcon()
+    normal.addPixmap(normal_pm, QIcon.Normal)
+    normal.addPixmap(active_pm, QIcon.Active)
+    normal.addPixmap(active_pm, QIcon.Selected)
+    active = QIcon()
+    active.addPixmap(active_pm, QIcon.Normal)
+    active.addPixmap(active_pm, QIcon.Active)
+    active.addPixmap(active_pm, QIcon.Selected)
+    return normal, active
+
+
 class _FloatingBlocks(QWidget):
     """启动页右侧缓慢漂浮的 MC 方块群（鼠标穿透、随页面销毁）。"""
 
@@ -9122,7 +9299,13 @@ class PCLDownloader(QMainWindow):
             btn.setFixedHeight(38)
             btn.setCursor(QCursor(Qt.PointingHandCursor))
             btn.setCheckable(True)
-            pad = 22 if indent else 16
+            pad = 18 if indent else 12
+            ic_normal, ic_active = mc_nav_icon_pair(key)
+            btn.setIcon(ic_normal)
+            btn.setIconSize(QSize(18, 18))
+            btn.toggled.connect(
+                lambda checked, b=btn, n=ic_normal, a=ic_active: b.setIcon(a if checked else n)
+            )
             idle_color = PRIMARY_COLOR if accent else TEXT_PRIMARY
             weight = "700" if accent else "400"
             btn.setStyleSheet(f"""
@@ -9172,7 +9355,7 @@ class PCLDownloader(QMainWindow):
                 ("备份", "实例备份"), ("截图", "截图管理"),
             ]),
             (None, [("下载", "下载中心")]),
-            (None, [("AI", "✦ AI 助手")]),
+            (None, [("AI", "AI 助手")]),
             (None, [("账号", "账号")]),
             (None, [("设置", "设置")]),
         ]
@@ -9550,6 +9733,8 @@ class PCLDownloader(QMainWindow):
         self.download_center_btn = QPushButton("下载中心")
         self.download_center_btn.setFixedHeight(26)
         self.download_center_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.download_center_btn.setIcon(QIcon(mc_nav_pixmap("download", 14, False)))
+        self.download_center_btn.setIconSize(QSize(14, 14))
         self.download_center_btn.setStyleSheet(f"""
             QPushButton {{
                 background: {glass_btn_bg()};
@@ -9572,6 +9757,8 @@ class PCLDownloader(QMainWindow):
         self.ai_assistant_btn = QPushButton("AI 助手")
         self.ai_assistant_btn.setFixedHeight(26)
         self.ai_assistant_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.ai_assistant_btn.setIcon(QIcon(mc_nav_pixmap("creeper", 14, False)))
+        self.ai_assistant_btn.setIconSize(QSize(14, 14))
         self.ai_assistant_btn.setStyleSheet(f"""
             QPushButton {{
                 background:{primary_glass_bg()}; color:#FFFFFF;
@@ -9599,6 +9786,8 @@ class PCLDownloader(QMainWindow):
         official_btn = QPushButton("打开官方启动器")
         official_btn.setFixedHeight(26)
         official_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        official_btn.setIcon(QIcon(mc_nav_pixmap("grass", 14, False)))
+        official_btn.setIconSize(QSize(14, 14))
         official_btn.setStyleSheet(f"""
             QPushButton {{
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {PRIMARY_HOVER}, stop:1 {PRIMARY_COLOR});
