@@ -158,6 +158,15 @@ body.light .os-tabs{background:#F0F2F5}
 .hint{font-size:11.5px;color:var(--tx2);margin-top:10px;min-height:18px;line-height:1.6}
 .hint.err{color:#FF8A8A}
 .hint.ok{color:#3ED598}
+.dl-fallback-links{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.dl-fallback-link{
+  display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;
+  font-size:11.5px;font-weight:600;text-decoration:none;color:#06222b;
+  background:linear-gradient(135deg,#5ee7df,#38bdf8);
+  box-shadow:0 4px 14px rgba(56,189,248,.28);transition:transform .15s ease,box-shadow .15s ease;
+}
+.dl-fallback-link:hover{transform:translateY(-1px);box-shadow:0 7px 20px rgba(56,189,248,.4)}
+.dl-fallback-link:active{transform:translateY(0) scale(.97)}
 
 /* 下载线路选择 */
 .src-row{display:flex;align-items:center;gap:8px;margin-bottom:12px}
@@ -752,10 +761,10 @@ let assetCache = {};
 /* 第三方加速前缀由社区提供，可能随时间失效；测速失败会自动降权，用户也可手动切回官方。 */
 const MIRRORS = [
   {id:"auto",     name:"自动测速（推荐）", prefix:"", auto:true},
-  {id:"ghproxy",  name:"国内加速 · gh-proxy", prefix:"https://gh-proxy.com/"},
-  {id:"ghfast",   name:"国内加速 · ghfast",   prefix:"https://ghfast.top/"},
-  {id:"ghnet",    name:"国内加速 · ghproxy.net", prefix:"https://ghproxy.net/"},
-  {id:"official", name:"GitHub 官方", prefix:""}
+  {id:"ghfast",   name:"国内加速 · ghfast",   prefix:"https://ghfast.top/", prio:0},
+  {id:"ghproxy",  name:"国内加速 · gh-proxy", prefix:"https://gh-proxy.com/", prio:1},
+  {id:"ghnet",    name:"国内加速 · ghproxy.net", prefix:"https://ghproxy.net/", prio:2},
+  {id:"official", name:"GitHub 官方", prefix:"", prio:3}
 ];
 const MIRROR_PROBE_TTL = 60000;
 const SEGMENT_THRESHOLD = 20 * 1048576;  // ≥20MB 才启用多线程分片
@@ -766,6 +775,19 @@ let currentDownload = null;  // {abort,running,asset}
 
 function mirrorUrl(prefix, url){ return prefix ? prefix + url : url; }
 function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
+
+/* 浏览器原生下载 / 复制直链的线路顺序：国内大文件优先 ghfast，其次 gh-proxy、ghnet，最后官方。
+   手动指定线路时把它排最前。返回 [{name,url}]，用于失败后的可点兜底链接。 */
+function nativeSources(url, preferredId){
+  const ids = preferredId
+    ? [preferredId].concat(MIRRORS.filter(m => !m.auto && m.id !== preferredId).map(m => m.id))
+    : ["ghfast","ghproxy","ghnet","official"];
+  return ids.map(id => {
+    const m = MIRRORS.find(x => x.id === id);
+    if(!m) return null;
+    return {name:m.name.replace(/^国内加速 · /,""), url:mirrorUrl(m.prefix, url)};
+  }).filter(Boolean);
+}
 
 /* 探测一条线路：能读响应头即视为可直连（CORS 允许），并尽量拿到总大小/是否支持 Range。
    不消费响应体，避免在不支持 Range 的源上把整个文件下载一遍。 */
@@ -813,11 +835,14 @@ async function orderedSources(asset){
   await Promise.all(MIRRORS.filter(m => !m.auto).map(async m => {
     probes[m.id] = await probeMirror(m.prefix, url);
   }));
+  // 排序：能网页分片(CORS)的优先；同档内按国内大文件吞吐经验权重(ghfast>gh-proxy>ghnet>官方)，
+  // 最后才看首包延迟——延迟低不代表大文件吞吐稳，避免“测速快、下不动”。
   const rank = (a,b) =>
     (a.p.cors ? 0 : 1) - (b.p.cors ? 0 : 1) ||
+    (a.prio ?? 9) - (b.prio ?? 9) ||
     (a.p.ms == null ? 99999 : a.p.ms) - (b.p.ms == null ? 99999 : b.p.ms);
   const toItem = m => ({
-    name:m.name, prefix:m.prefix, url:mirrorUrl(m.prefix, url),
+    name:m.name, prefix:m.prefix, prio:m.prio ?? 9, url:mirrorUrl(m.prefix, url),
     cors:probes[m.id].cors, range:probes[m.id].range,
     total:probes[m.id].total || asset.size || 0
   });
@@ -1325,11 +1350,25 @@ async function downloadAsset(asset){
     hint.textContent = "下载完成（" + (used ? used.name : "浏览器") + "），已保存为 " + asset.name;
     verifyDownload(blob, asset.name, hint);
   }else{
+    const rawUrl = asset.browser_download_url;
+    const selId = (document.getElementById("mirrorSelect") || {}).value;
+    const links = nativeSources(rawUrl, selId && selId !== "auto" ? selId : null);
+    const esc = u => String(u).replace(/"/g, "%22");
     hint.className = "hint err";
-    hint.innerHTML = "网页直连全部失败（" + friendlyErr(lastErr) + "），已改用浏览器原生下载。" +
-      "若仍慢或无法下载，请点「复制直链」用 IDM / aria2 / 迅雷多线程下载，或使用 EXE 内置下载中心（支持暂停、分片与断点续传）。";
-    const fallback = (sources[0] && sources[0].url) || asset.browser_download_url;
-    window.open(fallback, "_blank", "noopener");
+    hint.innerHTML =
+      "网页分片下载未成功（" + friendlyErr(lastErr) + "）。可点下面任一线路用浏览器直接下载，" +
+      "或复制直链到 IDM / aria2 / 迅雷多线程下载；也可用 EXE 内置下载中心（支持暂停、分片与断点续传）。" +
+      '<div class="dl-fallback-links">' +
+      links.map((l, i) =>
+        '<a class="dl-fallback-link" href="' + esc(l.url) + '" target="_blank" rel="noopener">' +
+        l.name + (i === 0 ? "（推荐）" : "") + "</a>").join("") +
+      "</div>";
+    // 尝试自动触发首选线路；异步 await 后浏览器可能拦截弹窗，失败也无妨（页面上已有可点链接）。
+    try{
+      const a = document.createElement("a");
+      a.href = links[0].url; a.target = "_blank"; a.rel = "noopener";
+      document.body.appendChild(a); a.click(); a.remove();
+    }catch(e){}
   }
 
   currentDownload = null;
