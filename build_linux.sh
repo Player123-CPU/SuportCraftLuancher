@@ -35,4 +35,18 @@ python3 -m PyInstaller --noconfirm --onefile --windowed \
     main.py
 
 echo
-echo "[完成] 可执行文件位于：dist/PCLDownloader-linux"
+echo "[3/3] 打包 tar.gz 与 SHA256 校验和..."
+PKG="dist/PCLDownloader-linux"
+mv dist/PCLDownloader-linux dist/PCLDownloader.bin
+mkdir -p "$PKG"
+mv dist/PCLDownloader.bin "$PKG/PCLDownloader"
+[ -f README_LINUX.md ] && cp README_LINUX.md "$PKG/README.md" || true
+[ -f SUCL.png ] && cp SUCL.png "$PKG/" || true
+chmod +x "$PKG/PCLDownloader"
+tar -C dist -czf dist/PCLDownloader-linux.tar.gz PCLDownloader-linux
+( cd dist && sha256sum PCLDownloader-linux PCLDownloader-linux.tar.gz > SHA256SUMS.txt )
+
+echo
+echo "[完成] 可执行文件：dist/PCLDownloader-linux"
+echo "[完成] 分发包：dist/PCLDownloader-linux.tar.gz"
+echo "[完成] 校验和：dist/SHA256SUMS.txt"

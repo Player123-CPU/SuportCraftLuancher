@@ -43,7 +43,7 @@ from PySide6.QtGui import (
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.31.0"
+APP_VERSION = "1.32.0"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -283,7 +283,7 @@ CONFIG = {
     "bg_image": "",             # 背景图本地路径
     "bg_opacity": 0.35,         # 背景图不透明度 0.1–1.0
     "bg_mode": "cover",         # 填充方式：cover 封面裁切 / contain 完整适应 / stretch 拉伸填满
-    "bg_scrim": 0.25,           # 背景压暗强度 0–0.6，保证文字可读
+    "bg_scrim": 0.25,           # 背景遮罩强度 0–0.6（深色主题压黑/浅色主题提亮），保证文字可读
     "aurora_bg": True,          # 无自定义背景图时的动态极光流动背景
     "launch_glow": True,        # 首页主启动按钮的呼吸能量光效
     "update_repo": "Player123-CPU/SuportCraftLuancher",  # GitHub 更新仓库 owner/name，留空不检查更新
@@ -6087,19 +6087,29 @@ class _BgWidget(QWidget):
                 y = (h - scaled.height()) // 2
                 painter.drawPixmap(x, y, scaled)
             painter.setOpacity(1.0)
-            # 自适应遮罩：亮背景叠黑、暗背景叠一层弱白，保证磨砂面板上文字可读
-            # 亮度在加载时采样并缓存，避免每次重绘都缩放+逐像素统计
+            # 自适应遮罩按当前主题方向：深色 UI 用黑压亮图、浅色 UI 用白提亮暗图，
+            # 保证卡片外的纯文字与磨砂面板对比足够。亮度在加载时采样并缓存。
             lum = self._lum if self._lum is not None else 128
-            if lum > 150:
-                dark_a = int(255 * min(0.5, 0.18 + (lum - 150) / 255 * 0.22))
-                painter.fillRect(self.rect(), QColor(0, 0, 0, dark_a))
-            elif lum < 80:
-                painter.fillRect(self.rect(), QColor(255, 255, 255, int(255 * 0.08)))
-            # 用户手动压暗强度（0–0.6），叠在自适应层之上
+            dark_ui = _is_dark_theme()
+            if dark_ui:
+                if lum > 150:
+                    dark_a = int(255 * min(0.5, 0.18 + (lum - 150) / 255 * 0.22))
+                    painter.fillRect(self.rect(), QColor(0, 0, 0, dark_a))
+                elif lum < 80:
+                    painter.fillRect(self.rect(), QColor(255, 255, 255, int(255 * 0.08)))
+            else:
+                # 浅色主题：偏暗/中暗壁纸叠白，避免深色文字压在深色流体上；
+                # 亮壁纸不额外压黑（黑遮罩反而削弱深字对比）。
+                if lum < 120:
+                    white_a = int(255 * min(0.55, 0.16 + (120 - lum) / 255 * 0.28))
+                    painter.fillRect(self.rect(), QColor(255, 255, 255, white_a))
+            # 用户手动遮罩强度（0–0.6）：深色主题压黑、浅色主题提亮，叠在自适应层之上
             scrim = float(CONFIG.get("bg_scrim", 0.25) or 0.0)
             scrim = max(0.0, min(0.6, scrim))
             if scrim > 0:
-                painter.fillRect(self.rect(), QColor(0, 0, 0, int(255 * scrim)))
+                scrim_color = QColor(0, 0, 0) if dark_ui else QColor(255, 255, 255)
+                scrim_color.setAlpha(int(255 * scrim))
+                painter.fillRect(self.rect(), scrim_color)
         # 无自定义背景图时叠加缓慢流动的极光（在圆角裁剪内、磨砂卡片之下）
         if self._pix.isNull() and CONFIG.get("aurora_bg", True):
             self._paint_aurora(painter)
@@ -12332,7 +12342,19 @@ class PCLDownloader(QMainWindow):
                     key = f"{src.resolve()}|{st.st_mtime}|{st.st_size}"
                     digest = hashlib.md5(key.encode("utf-8", "ignore")).hexdigest()[:10]
                     safe_stem = "".join(ch for ch in src.stem if ch.isalnum() or ch in ("-", "_"))[:30] or "bg"
-                    ext = src.suffix.lower() if src.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".bmp") else ".png"
+                    # 按文件真实编码修正扩展名（如 WebP 内容被命名为 .jpg），
+                    # 避免复制到数据目录后外部程序按后缀误判；探测失败再回退原后缀。
+                    ext = ""
+                    try:
+                        from PySide6.QtGui import QImageReader as _QIR
+                        _fmt = bytes(_QIR(str(src)).format()).decode("ascii", "ignore").lower()
+                        ext = {"jpeg": ".jpg", "jpg": ".jpg", "png": ".png",
+                               "webp": ".webp", "bmp": ".bmp", "gif": ".gif"}.get(_fmt, "")
+                    except Exception:
+                        ext = ""
+                    if not ext:
+                        _suf = src.suffix.lower()
+                        ext = _suf if _suf in (".png", ".jpg", ".jpeg", ".webp", ".bmp") else ".png"
                     dst = bg_dir / f"{safe_stem}_{digest}{ext}"
                     if not dst.exists():
                         shutil.copy2(src, dst)
@@ -12395,9 +12417,9 @@ class PCLDownloader(QMainWindow):
              ("stretch", "拉伸填满（不变形保护）")],
             str(CONFIG.get("bg_mode", "cover") or "cover"), "bg_mode", cast=str)
         self._settings_combo_row(
-            cbg, "背景压暗",
-            [(0.0, "不压暗"), (0.15, "15%（轻微）"), (0.25, "25%（推荐）"),
-             (0.35, "35%"), (0.5, "50%（较暗）")],
+            cbg, "背景遮罩",
+            [(0.0, "无遮罩"), (0.15, "15%（轻微）"), (0.25, "25%（推荐）"),
+             (0.35, "35%"), (0.5, "50%（较强）")],
             float(CONFIG.get("bg_scrim", 0.25) or 0.25), "bg_scrim", cast=float)
         layout.addWidget(card_bg)
 

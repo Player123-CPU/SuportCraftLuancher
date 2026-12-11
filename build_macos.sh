@@ -39,5 +39,15 @@ python3 -m PyInstaller --noconfirm --onedir --windowed \
     main.py
 
 echo
+echo "[3/3] 打包 zip 与 SHA256 校验和..."
+cd dist
+ditto -c -k --sequesterRsrc --keepParent PCLDownloader.app PCLDownloader-macos.zip
+shasum -a 256 PCLDownloader-macos.zip > SHA256SUMS.txt
+cd ..
+
+echo
 echo "[完成] 应用包位于：dist/PCLDownloader.app"
-echo "[提示] 分发给其他 Mac 前，请执行 codesign 签名并按需公证。"
+echo "[完成] 压缩包：dist/PCLDownloader-macos.zip"
+echo "[完成] 校验和：dist/SHA256SUMS.txt"
+echo "[提示] 分发给其他 Mac 前，请执行 codesign 签名并按需公证；"
+echo "       未签名时用户首次打开需右键「打开」或在隐私与安全性中允许。"

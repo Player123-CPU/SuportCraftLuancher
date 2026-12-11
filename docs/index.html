@@ -1,0 +1,1411 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PCL 资源下载器 · SuportCraftLauncher</title>
+<meta name="description" content="PCL 风格的 Minecraft 资源下载器：MOD / 光影 / 材质包 / 整合包，兼容 PCL2 目录结构，内置下载中心、实例备份与本地 AI 助手。">
+<meta property="og:title" content="PCL 资源下载器">
+<meta property="og:description" content="一个应用搞定 Minecraft 资源下载。">
+<link rel="icon" href="data:image/png;base64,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">
+<style>
+:root{
+  --bg:#0B0E14; --card:#141A24; --nav:#0E131C; --hover:#18202D; --border:#1F2A3A;
+  --tx:#E6EDF7; --tx2:#7F8FA6;
+  --cyan:#00C2D1; --cyan-h:#2FD8E5; --cyan-d:#009BA8; --cyan-bg:#173B40;
+  --green:#00A467; --orange:#F08A24; --pink:#E1467C; --purple:#7C4DFF; --blue:#0078D7;
+  --r-xs:6px; --r-sm:8px; --r-md:12px; --r-lg:16px; --r-win:18px;
+  --font:"HarmonyOS Sans SC","Microsoft YaHei UI","Microsoft YaHei","PingFang SC","Segoe UI",sans-serif;
+  --mono:"JetBrains Mono","Cascadia Code",Consolas,"SF Mono",monospace;
+  --shadow-card:0 2px 8px rgba(0,0,0,.10);
+  --shadow-menu:0 6px 20px rgba(0,0,0,.18);
+  --shadow-dialog:0 12px 36px rgba(0,0,0,.26);
+  --ease:cubic-bezier(.25,.8,.25,1);
+  --ease-spring:cubic-bezier(.2,.9,.3,1.2);
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;overflow-x:hidden}
+body{
+  margin:0; background:var(--bg); color:var(--tx); font-family:var(--font);
+  font-size:14px; line-height:1.7; -webkit-font-smoothing:antialiased;
+  overflow-x:hidden; width:100%;
+}
+body.light{
+  --bg:#F2F3F5; --card:#FFFFFF; --nav:#FFFFFF; --hover:#F0F5FA; --border:#E5E5E5;
+  --tx:#1B1B1B; --tx2:#666666;
+  --cyan:#009BA8; --cyan-h:#00B9C7; --cyan-d:#007A85; --cyan-bg:#E0F9FB;
+}
+a{color:var(--cyan); text-decoration:none}
+a:hover{text-decoration:underline}
+
+/* 极光背景 */
+.aurora{position:fixed; inset:0; z-index:0; overflow:hidden; pointer-events:none; contain:strict}
+.aurora span{position:absolute; border-radius:50%; filter:blur(90px); opacity:.20; animation:drift 26s var(--ease) infinite alternate; will-change:transform}
+.aurora span:nth-child(1){width:620px;height:620px;background:var(--cyan);top:-220px;left:-160px}
+.aurora span:nth-child(2){width:520px;height:520px;background:var(--purple);top:14%;right:-180px;animation-delay:-9s}
+.aurora span:nth-child(3){width:460px;height:460px;background:var(--blue);bottom:-160px;left:32%;animation-delay:-16s}
+body.light .aurora span{opacity:.13}
+@keyframes drift{
+  0%{transform:translate3d(0,0,0) scale(1)}
+  50%{transform:translate3d(40px,-30px,0) scale(1.12)}
+  100%{transform:translate3d(-30px,50px,0) scale(.95)}
+}
+@media (prefers-reduced-motion:reduce){.aurora span{animation:none}}
+
+/* 磨砂玻璃 */
+.glass{
+  background:rgba(20,26,36,.72);
+  backdrop-filter:blur(18px) saturate(140%);
+  -webkit-backdrop-filter:blur(18px) saturate(140%);
+  border:1px solid var(--border);
+  box-shadow:var(--shadow-card);
+}
+body.light .glass{background:rgba(255,255,255,.78)}
+
+/* 悬浮玻璃标题栏 */
+.topbar{
+  position:fixed; top:14px; left:50%; transform:translateX(-50%);
+  width:min(1180px,calc(100% - 28px)); z-index:50; max-width:calc(100% - 28px);
+  display:flex; align-items:center; gap:16px;
+  padding:9px 12px 9px 14px; border-radius:999px;
+  transition:box-shadow .3s var(--ease),background .3s var(--ease);
+}
+.topbar.scrolled{box-shadow:var(--shadow-menu)}
+.brand{display:flex;align-items:center;gap:10px;font-weight:600;letter-spacing:.2px;white-space:nowrap}
+.brand img{width:30px;height:30px;border-radius:var(--r-sm);box-shadow:0 0 0 1px rgba(0,194,209,.25),0 0 18px rgba(0,194,209,.22)}
+.brand small{display:block;font-size:10px;color:var(--tx2);font-weight:400;letter-spacing:1.6px;line-height:1}
+.nav{display:flex;gap:2px;margin-left:auto;align-items:center;min-width:0}
+.nav a{
+  color:var(--tx2); font-size:13px; padding:7px 13px; border-radius:var(--r-sm);
+  transition:background .16s var(--ease),color .16s var(--ease);
+}
+.nav a:hover{background:var(--hover);color:var(--tx);text-decoration:none}
+.icon-btn{
+  width:34px;height:34px;display:grid;place-items:center;border-radius:var(--r-sm);
+  border:1px solid var(--border);background:rgba(255,255,255,.03);color:var(--tx2);
+  cursor:pointer;transition:all .16s var(--ease);font-size:15px;
+}
+.icon-btn:hover{background:var(--hover);color:var(--cyan);border-color:var(--cyan-d)}
+
+/* 玻璃按钮 */
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;
+  padding:11px 22px;border-radius:var(--r-sm);border:1px solid var(--border);
+  background:rgba(255,255,255,.04);color:var(--tx);font-size:13.5px;font-weight:500;
+  font-family:inherit;cursor:pointer;position:relative;overflow:hidden;
+  transition:transform .28s var(--ease-spring),background .16s var(--ease),border-color .16s var(--ease),box-shadow .16s var(--ease);
+  text-decoration:none;
+}
+.btn:hover{background:rgba(255,255,255,.08);border-color:var(--cyan-d);text-decoration:none}
+.btn:active{transform:scale(.97)}
+.btn-primary{
+  background:linear-gradient(135deg,var(--cyan),var(--cyan-d));
+  border-color:transparent;color:#04222a;font-weight:600;
+  box-shadow:0 4px 18px rgba(0,194,209,.28),inset 0 1px 0 rgba(255,255,255,.28);
+}
+.btn-primary:hover{background:linear-gradient(135deg,var(--cyan-h),var(--cyan));box-shadow:0 6px 24px rgba(0,194,209,.40),inset 0 1px 0 rgba(255,255,255,.32)}
+.btn-primary:disabled{opacity:.6;cursor:progress;transform:none}
+.btn-lg{padding:14px 30px;font-size:15px}
+.btn-ghost{background:transparent}
+.btn .ripple{position:absolute;border-radius:50%;transform:scale(0);animation:ripple .6s var(--ease);background:rgba(255,255,255,.35);pointer-events:none}
+@keyframes ripple{to{transform:scale(3.2);opacity:0}}
+
+main{position:relative;z-index:1;max-width:1180px;margin:0 auto;padding:0 20px;width:100%}
+section{scroll-margin-top:96px}
+
+/* Hero */
+.hero{padding:150px 0 70px;display:grid;grid-template-columns:1.05fr .95fr;gap:48px;align-items:start}
+.hero>*{min-width:0}
+.hero-left{padding-top:6px}
+.dl-card{margin-top:0}
+.pill{
+  display:inline-flex;align-items:center;gap:8px;padding:5px 13px;border-radius:999px;
+  border:1px solid rgba(0,194,209,.30);background:rgba(0,194,209,.09);
+  font-size:12px;color:var(--cyan);letter-spacing:.3px;
+}
+.dot{width:6px;height:6px;border-radius:50%;background:var(--green);box-shadow:0 0 0 0 rgba(0,164,103,.6);animation:pulse 2.2s infinite}
+@keyframes pulse{70%{box-shadow:0 0 0 8px rgba(0,164,103,0)}100%{box-shadow:0 0 0 0 rgba(0,164,103,0)}}
+h1{font-size:clamp(34px,4.6vw,54px);line-height:1.15;margin:22px 0 16px;letter-spacing:-1px;font-weight:700}
+h1 em{font-style:normal;background:linear-gradient(120deg,var(--cyan),var(--purple) 60%,var(--blue));-webkit-background-clip:text;background-clip:text;color:transparent}
+.lead{color:var(--tx2);font-size:15.5px;max-width:520px;margin:0 0 28px}
+.hero-actions{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.hero-meta{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 26px;margin-top:28px;font-size:12.5px;color:var(--tx2)}
+.hero-meta>div{min-width:0;white-space:nowrap}
+.hero-meta b{color:var(--tx);font-family:var(--mono);font-weight:500;margin-left:4px}
+
+/* 下载卡 */
+.dl-card{padding:24px;border-radius:var(--r-win);position:relative;overflow:hidden;width:100%}
+.dl-card::before{content:"";position:absolute;inset:0 0 auto 0;height:1px;background:linear-gradient(90deg,transparent,rgba(0,194,209,.6),transparent)}
+.dl-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
+.dl-head h3{margin:0;font-size:14px;font-weight:600;letter-spacing:.3px}
+.ver{font-family:var(--mono);font-size:11px;color:var(--cyan);background:rgba(0,194,209,.10);border:1px solid rgba(0,194,209,.25);padding:2px 8px;border-radius:var(--r-xs)}
+.dl-sub{font-size:11.5px;color:var(--tx2);margin-bottom:14px;font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.os-tabs{display:flex;gap:4px;padding:3px;border-radius:var(--r-sm);background:rgba(0,0,0,.22);border:1px solid var(--border);margin-bottom:14px}
+.os-tabs button{white-space:nowrap}
+body.light .os-tabs{background:#F0F2F5}
+.os-tabs button{
+  flex:1;padding:7px 4px;border:0;border-radius:var(--r-xs);background:transparent;color:var(--tx2);
+  font-family:inherit;font-size:12.5px;cursor:pointer;transition:all .16s var(--ease);
+}
+.os-tabs button:hover{color:var(--tx)}
+.os-tabs button.active{background:var(--cyan-bg);color:var(--cyan);box-shadow:inset 0 0 0 1px rgba(0,194,209,.35)}
+#mainDownload{width:100%}
+.dl-note{display:flex;justify-content:space-between;gap:12px;font-size:11.5px;color:var(--tx2);margin-top:12px;font-family:var(--mono);min-width:0}
+.dl-note span:last-child{color:var(--cyan)}
+.progress{height:3px;border-radius:2px;background:rgba(255,255,255,.06);margin-top:14px;overflow:hidden;display:none}
+.progress.on{display:block}
+.progress i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--cyan),var(--cyan-h));transition:width .3s var(--ease)}
+.hint{font-size:11.5px;color:var(--tx2);margin-top:10px;min-height:18px;line-height:1.6}
+.hint.err{color:#FF8A8A}
+.hint.ok{color:#3ED598}
+
+/* 下载线路选择 */
+.src-row{display:flex;align-items:center;gap:8px;margin-bottom:12px}
+.src-row label{font-size:11.5px;color:var(--tx2);font-family:var(--mono);flex:0 0 auto}
+.src-row .ver-select{flex:1;min-width:0}
+.src-test{
+  flex:0 0 auto;padding:8px 12px;border-radius:var(--r-sm);border:1px solid var(--border);
+  background:rgba(255,255,255,.04);color:var(--tx2);font-size:11.5px;cursor:pointer;
+  font-family:inherit;transition:all .16s var(--ease);white-space:nowrap;
+}
+.src-test:hover{color:var(--cyan);border-color:var(--cyan-d)}
+.src-test:disabled{opacity:.5;cursor:wait}
+.src-state{font-size:10.5px;color:var(--tx2);font-family:var(--mono);white-space:nowrap;flex:0 0 auto}
+.src-state.fast{color:#3ED598}
+.src-state.slow{color:#FFB066}
+.dl-actions{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+.btn-sm{padding:7px 13px;font-size:12px;border-radius:var(--r-sm)}
+.btn-ghost{background:rgba(255,255,255,.03)}
+.btn-ghost:hover{background:rgba(255,255,255,.07)}
+.dl-speed{font-family:var(--mono);font-size:10.5px;color:var(--cyan);margin-top:6px;min-height:14px}
+.asset-item .a-copy{
+  flex:0 0 auto;font-size:10.5px;color:var(--tx2);border:1px solid var(--border);
+  border-radius:var(--r-xs);padding:3px 8px;cursor:pointer;background:transparent;
+  font-family:var(--mono);opacity:0;transition:all .14s var(--ease);
+}
+.asset-item:hover .a-copy{opacity:1}
+.asset-item .a-copy:hover{color:var(--cyan);border-color:var(--cyan-d)}
+
+/* 粘贴直链兜底 */
+.paste-box{margin-top:12px;border-top:1px dashed var(--border);padding-top:12px}
+.paste-box summary{font-size:11.5px;color:var(--tx2);cursor:pointer;font-family:var(--mono);list-style:none;user-select:none}
+.paste-box summary::-webkit-details-marker{display:none}
+.paste-box summary:hover{color:var(--cyan)}
+.paste-row{display:flex;gap:8px;margin-top:10px}
+.paste-input{
+  flex:1;min-width:0;background:rgba(0,0,0,.24);border:1px solid var(--border);
+  border-radius:var(--r-sm);color:var(--tx);padding:8px 11px;font-size:12px;font-family:var(--mono);
+}
+.paste-input::placeholder{color:var(--tx2);opacity:.7}
+.paste-input:focus{outline:none;border-color:var(--cyan);box-shadow:0 0 0 3px rgba(0,194,209,.14)}
+body.light .paste-input{background:#F0F2F5}
+
+/* 区块 */
+section{padding:64px 0}
+.sec-head{margin-bottom:34px}
+.sec-head h2{font-size:26px;margin:0 0 8px;letter-spacing:-.4px;font-weight:650}
+.sec-head p{margin:0;color:var(--tx2);font-size:14px}
+
+.grid{display:grid;gap:18px}
+.g3{grid-template-columns:repeat(3,1fr)}
+.g4{grid-template-columns:repeat(4,1fr)}
+/* 标题与段落比例 */
+.card h4{margin:0 0 7px;font-size:14.5px;font-weight:600;line-height:1.45}
+.card p{margin:0;font-size:12.8px;color:var(--tx2);line-height:1.7}
+.card{
+  padding:22px 20px 20px;border-radius:var(--r-md);border:1px solid var(--border);
+  background:rgba(20,26,36,.55);backdrop-filter:blur(12px);
+  transition:transform .28s var(--ease-spring),border-color .16s var(--ease),background .16s var(--ease);
+  display:flex;flex-direction:column;align-items:flex-start;
+}
+.grid{align-items:stretch}
+.grid .card{height:100%}
+body.light .card{background:rgba(255,255,255,.72)}
+.card:hover{transform:translateY(-3px);border-color:rgba(0,194,209,.35);background:rgba(24,32,45,.75)}
+body.light .card:hover{background:#fff}
+.card .ico{width:34px;height:34px;border-radius:var(--r-sm);display:grid;place-items:center;font-size:16px;background:var(--cyan-bg);color:var(--cyan);margin-bottom:13px}
+
+/* 更新日志 */
+.log-item{
+  display:grid;grid-template-columns:120px 1fr;gap:22px;padding:22px 0;
+  border-bottom:1px solid var(--border);
+}
+.log-item:last-child{border-bottom:0}
+.log-v{font-family:var(--mono);font-size:13px;color:var(--cyan)}
+.log-v small{display:block;color:var(--tx2);font-size:11px;margin-top:4px}
+.log-b h4{margin:0 0 10px;font-size:15px;font-weight:600}
+.log-b ul{margin:0;padding-left:18px}
+.log-b li{font-size:13px;color:var(--tx2);margin-bottom:5px;line-height:1.65}
+.log-b li b{color:var(--tx);font-weight:600}
+.tag{display:inline-block;font-size:10.5px;padding:1px 7px;border-radius:var(--r-xs);margin-right:6px;font-family:var(--mono);vertical-align:1px}
+.t-new{background:rgba(0,164,103,.14);color:#3ED598;border:1px solid rgba(0,164,103,.28)}
+.t-fix{background:rgba(0,120,215,.14);color:#5EB0F0;border:1px solid rgba(0,120,215,.28)}
+.t-opt{background:rgba(240,138,36,.14);color:#FFB066;border:1px solid rgba(240,138,36,.28)}
+
+/* 代码块 */
+pre{
+  background:rgba(0,0,0,.32);border:1px solid var(--border);border-radius:var(--r-sm);
+  padding:14px 16px;overflow-x:auto;font-family:var(--mono);font-size:12.5px;
+  color:#B8C7DA;line-height:1.7;margin:0;
+}
+body.light pre{background:#F6F8FA;color:#3A3D43}
+pre .k{color:var(--cyan)}
+pre .c{color:#5A6B80}
+code{font-family:var(--mono);font-size:.92em;background:rgba(0,194,209,.09);color:var(--cyan);padding:1px 6px;border-radius:var(--r-xs)}
+
+
+/* ---------- 版本选择器 ---------- */
+.ver-row{display:flex;align-items:center;gap:8px;margin-bottom:14px}
+.ver-row label{font-size:11.5px;color:var(--tx2);font-family:var(--mono);flex:0 0 auto}
+.ver-select{
+  flex:1;min-width:0;appearance:none;-webkit-appearance:none;
+  padding:8px 30px 8px 11px;border-radius:var(--r-sm);
+  border:1px solid var(--border);background:rgba(0,0,0,.24);color:var(--tx);
+  font-family:var(--mono);font-size:12.5px;cursor:pointer;
+  background-image:url("data:image/svg+xml;charset=utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5' fill='none' stroke='%237F8FA6' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;background-position:right 10px center;background-size:12px;
+  transition:border-color .16s var(--ease),background-color .16s var(--ease);
+  text-overflow:ellipsis;
+}
+body.light .ver-select{background-color:#F0F2F5}
+.ver-select:hover{border-color:var(--cyan-d)}
+.ver-select:focus{outline:none;border-color:var(--cyan);box-shadow:0 0 0 3px rgba(0,194,209,.14)}
+.ver-select option{background:#141A24;color:var(--tx)}
+body.light .ver-select option{background:#fff;color:var(--tx)}
+.ver-badge{font-size:10px;font-family:var(--mono);padding:1px 6px;border-radius:var(--r-xs);flex:0 0 auto}
+.vb-latest{background:rgba(0,164,103,.16);color:#3ED598;border:1px solid rgba(0,164,103,.32)}
+.vb-prerelease{background:rgba(240,138,36,.16);color:#FFB066;border:1px solid rgba(240,138,36,.32)}
+.vb-old{background:rgba(127,143,166,.14);color:var(--tx2);border:1px solid var(--border)}
+.rel-date{font-family:var(--mono);font-size:10.5px;color:var(--tx2);opacity:.8;margin-left:6px}
+
+/* 历史版本资产列表 */
+.asset-list{margin-top:12px;border-top:1px dashed var(--border);padding-top:12px;display:none}
+.asset-list.on{display:block}
+.asset-list h5{margin:0 0 8px;font-size:11px;color:var(--tx2);font-weight:500;font-family:var(--mono);letter-spacing:.4px;text-transform:uppercase}
+.asset-item{
+  display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:var(--r-sm);
+  border:1px solid transparent;transition:background .14s var(--ease),border-color .14s var(--ease);
+  cursor:pointer;width:100%;background:none;text-align:left;font-family:inherit;color:var(--tx);
+}
+.asset-item:hover{background:var(--hover);border-color:var(--border)}
+.asset-item .a-ico{width:30px;height:30px;border-radius:var(--r-xs);display:grid;place-items:center;background:var(--cyan-bg);color:var(--cyan);flex:0 0 auto}
+.asset-item .a-ico svg{width:17px;height:17px;display:block}
+.asset-item{padding:8px 10px;gap:11px}
+.asset-item .a-main{flex:1;min-width:0}
+.asset-item .a-name{font-size:12.5px;font-family:var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
+.asset-item .a-meta{font-size:10.5px;color:var(--tx2);font-family:var(--mono)}
+.asset-item .a-go{font-size:11px;color:var(--cyan);flex:0 0 auto;opacity:0;transition:opacity .14s var(--ease)}
+.asset-item:hover .a-go{opacity:1}
+
+/* ============ SVG 图标 ============ */
+.card .ico{
+  width:44px;height:44px;border-radius:12px;display:grid;place-items:center;
+  margin-bottom:14px;background:linear-gradient(140deg,rgba(0,194,209,.13),rgba(124,77,255,.10));
+  border:1px solid rgba(0,194,209,.22);flex:0 0 auto;
+}
+.card .ico svg{width:30px;height:30px;display:block}
+.step-ico{
+  width:38px;height:38px;border-radius:50%;display:grid;place-items:center;margin-bottom:13px;
+  background:linear-gradient(140deg,rgba(0,194,209,.16),rgba(124,77,255,.12));
+  border:1px solid rgba(0,194,209,.26);font-family:var(--mono);font-size:15px;font-weight:600;color:var(--cyan);
+  flex:0 0 auto;
+}
+
+/* 页脚 */
+footer{
+  position:relative;z-index:1;margin-top:40px;padding:36px 20px 44px;
+  border-top:1px solid var(--border);text-align:center;color:var(--tx2);font-size:12.5px;
+}
+footer a{color:var(--tx2)}
+footer a:hover{color:var(--cyan)}
+
+.reveal{opacity:0;transform:translateY(18px);transition:opacity .6s var(--ease),transform .6s var(--ease)}
+.reveal.in{opacity:1;transform:none}
+
+/* 命令面板 */
+.cmdk{position:fixed;inset:0;z-index:100;display:none;align-items:flex-start;justify-content:center;padding-top:14vh;background:rgba(5,8,12,.62);backdrop-filter:blur(6px)}
+.cmdk.on{display:flex}
+.cmdk-box{width:min(560px,92vw);border-radius:var(--r-lg);padding:8px;box-shadow:var(--shadow-dialog);background:rgba(20,26,36,.94);border:1px solid var(--border)}
+body.light .cmdk-box{background:#fff}
+.cmdk-box input{
+  width:100%;padding:12px 14px;border:0;background:transparent;color:var(--tx);
+  font-family:inherit;font-size:14.5px;outline:none;
+}
+.cmdk-list{max-height:300px;overflow:auto;padding:4px}
+.cmdk-list div{
+  padding:9px 12px;border-radius:var(--r-sm);font-size:13px;color:var(--tx2);cursor:pointer;
+  display:flex;justify-content:space-between;align-items:center;
+}
+.cmdk-list div:hover,.cmdk-list div.sel{background:var(--cyan-bg);color:var(--cyan)}
+.cmdk-list span{font-family:var(--mono);font-size:11px;opacity:.6}
+
+@media(max-width:900px){
+  .hero{grid-template-columns:1fr;gap:34px;padding-top:130px;align-items:stretch}
+  .hero-left{padding-top:0}
+  .g4{grid-template-columns:repeat(2,1fr)}
+  .g3{grid-template-columns:1fr}
+  .nav a{padding:6px 9px;font-size:12px}
+  .nav a.hide-sm{display:none}
+  .log-item{grid-template-columns:1fr;gap:8px}
+}
+@media(max-width:640px){
+  .g4{grid-template-columns:1fr}
+  .brand small{display:none}
+  .hero-meta{gap:14px}
+  main{padding:0 16px}
+  .topbar{gap:8px;padding:8px 8px 8px 10px}
+  .brand{font-size:14px;min-width:0}
+  .brand div{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .nav{gap:0}
+  .nav a{padding:6px 7px;font-size:11.5px}
+  .nav a.hide-sm{display:none}
+  .icon-btn{width:30px;height:30px;flex:0 0 auto}
+  .hero{padding-top:118px}
+  h1{font-size:clamp(28px,8.4vw,40px)}
+  .lead{font-size:14px}
+  .dl-card{padding:18px;border-radius:var(--r-lg)}
+  .ver-row{gap:6px}
+  .ver-select{padding:7px 26px 7px 9px;font-size:11.5px}
+  .card{padding:18px 16px 16px}
+  .card .ico{width:40px;height:40px;border-radius:11px;margin-bottom:11px}
+  .card .ico svg{width:27px;height:27px}
+  .asset-item .a-ico{width:28px;height:28px}
+  .asset-item .a-ico svg{width:16px;height:16px}
+  .os-tabs button{font-size:11.5px;padding:7px 2px}
+  .dl-note{font-size:11px}
+  .dl-note span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .log-v{font-size:12px}
+  .log-item{padding:18px 0}
+  .btn{padding:11px 18px}
+  .btn-lg{padding:13px 22px;font-size:14px}
+}
+@media(max-width:400px){
+  .nav a.hide-sm{display:none}
+  .topbar{width:calc(100% - 16px)}
+  .hero-meta{grid-template-columns:1fr;gap:10px}
+}
+.os-tip{margin-top:10px;padding:9px 12px;border-radius:12px;font-size:11.5px;line-height:1.65;color:var(--tx2);background:rgba(120,160,255,.08);border:1px solid rgba(120,160,255,.16)}
+.os-tip:empty{display:none}
+</style>
+</head>
+<body>
+<div class="aurora"><span></span><span></span><span></span></div>
+
+<header class="topbar glass" id="topbar">
+  <div class="brand">
+    <img src="data:image/png;base64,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" alt="SUCL">
+    <div>PCL 资源下载器<small>SUPORTCRAFTLAUNCHER</small></div>
+  </div>
+  <nav class="nav">
+    <a href="#features">功能</a>
+    <a href="#changelog" class="hide-sm">更新日志</a>
+    <a href="#start">开始使用</a>
+    <a href="https://github.com/Player123-CPU/SuportCraftLuancher" target="_blank" rel="noopener">GitHub</a>
+    <button class="icon-btn" id="themeBtn" title="切换主题" aria-label="切换主题">◐</button>
+  </nav>
+</header>
+
+<main>
+  <!-- Hero -->
+  <section class="hero">
+    <div class="hero-left">
+      <span class="pill"><i class="dot"></i><span id="pillVer">正在获取最新版本…</span></span>
+      <h1>一个应用，<br><em>搞定 Minecraft</em> 资源下载</h1>
+      <p class="lead">PCL 风格的资源下载器，支持 MOD / 光影 / 材质包 / 整合包，兼容 PCL2 目录结构与版本隔离。内置下载中心、实例备份与本地 AI 助手。</p>
+      <div class="hero-actions">
+        <a class="btn btn-primary btn-lg" href="#download">立即下载</a>
+        <a class="btn btn-lg btn-ghost" href="#features">看看功能</a>
+      </div>
+      <div class="hero-meta">
+        <div>最新版本 <b id="metaVer">—</b></div>
+        <div>Windows 体积 <b id="metaSize">—</b></div>
+        <div>发布时间 <b id="metaDate">—</b></div>
+        <div>历史版本 <b id="metaCount">—</b></div>
+      </div>
+    </div>
+
+    <div class="dl-card glass" id="download">
+      <div class="dl-head">
+        <h3>下载最新版</h3>
+        <span class="ver" id="verBadge">v—</span>
+      </div>
+      <div class="dl-sub" id="fileName">正在读取 GitHub Release…</div>
+      <div class="ver-row">
+        <label for="verSelect">版本</label>
+        <select class="ver-select" id="verSelect" aria-label="选择版本"></select>
+        <span class="ver-badge vb-latest" id="verBadgeKind">最新</span>
+      </div>
+      <div class="os-tabs" id="osTabs">
+        <button data-os="win" class="active">Windows</button>
+        <button data-os="linux">Linux</button>
+        <button data-os="mac">macOS</button>
+      </div>
+      <div class="src-row">
+        <label for="mirrorSelect">线路</label>
+        <select class="ver-select" id="mirrorSelect" aria-label="选择下载线路"></select>
+        <button class="src-test" id="srcTestBtn" type="button">测速</button>
+        <span class="src-state" id="srcState"></span>
+      </div>
+      <button class="btn btn-primary" id="mainDownload">下载 Windows 版</button>
+      <div class="progress" id="prog"><i></i></div>
+      <div class="dl-speed" id="dlSpeed"></div>
+      <div class="hint" id="hint"></div>
+      <div class="os-tip" id="osTip"></div>
+      <div class="dl-actions">
+        <button class="btn btn-ghost btn-sm" id="copyLinkBtn" type="button">复制直链</button>
+        <button class="btn btn-ghost btn-sm" id="cancelDlBtn" type="button" style="display:none">取消下载</button>
+      </div>
+      <details class="paste-box">
+        <summary>GitHub 接口受限 / 有直链？粘贴任意下载地址</summary>
+        <div class="paste-row">
+          <input class="paste-input" id="pasteUrl" type="url" placeholder="https://github.com/.../releases/download/.../xxx.exe" autocomplete="off">
+          <button class="btn btn-primary btn-sm" id="pasteGo" type="button">下载</button>
+        </div>
+      </details>
+      <div class="dl-note">
+        <span id="noteSize">—</span>
+        <span id="noteSrc">GitHub Releases</span>
+      </div>
+      <div class="asset-list" id="assetList">
+        <h5>该版本全部附件</h5>
+        <div id="assetItems"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 功能 -->
+  <section id="features">
+    <div class="sec-head reveal">
+      <h2>它到底能做什么</h2>
+      <p>不只是下载器，而是一套完整的资源管理流程。</p>
+    </div>
+    <div class="grid g4">
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="gResA" x1="6" y1="8" x2="34" y2="30" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2FD8E5"/><stop offset="1" stop-color="#009BA8"/>
+    </linearGradient>
+    <linearGradient id="gResB" x1="8" y1="16" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7C4DFF"/><stop offset="1" stop-color="#5A32CC"/>
+    </linearGradient>
+  </defs>
+  <rect x="5" y="22" width="21" height="13" rx="2.5" fill="url(#gResB)" opacity=".55"/>
+  <rect x="5" y="22" width="21" height="13" rx="2.5" stroke="url(#gResB)" stroke-width="1.4"/>
+  <path d="M5 26.5h21" stroke="#C9B8FF" stroke-width="1.2" opacity=".8"/>
+  <rect x="12" y="14" width="23" height="14" rx="2.5" fill="url(#gResA)" opacity=".45"/>
+  <rect x="12" y="14" width="23" height="14" rx="2.5" stroke="url(#gResA)" stroke-width="1.4"/>
+  <path d="M12 18.5h23" stroke="#BFF4F8" stroke-width="1.2" opacity=".75"/>
+  <path d="M23.5 4.5v9m0 0 3.4-3.4M23.5 13.5 20.1 10.1" stroke="#2FD8E5" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg></div><h4>四类资源一站下载</h4><p>MOD、光影、材质包、整合包统一检索，自动匹配版本与加载器，兼容 PCL2 目录结构。</p></div>
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="gDlA" x1="8" y1="9" x2="32" y2="31" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2FD8E5"/><stop offset="1" stop-color="#0078D7"/>
+    </linearGradient>
+  </defs>
+  <path d="M6 27a14 14 0 1 1 28 0" stroke="#243247" stroke-width="5.4" stroke-linecap="round"/>
+  <path d="M6 27a14 14 0 0 1 20.3-12.4" stroke="url(#gDlA)" stroke-width="5.4" stroke-linecap="round"/>
+  <circle cx="20" cy="27" r="3.4" fill="#0B0E14" stroke="#2FD8E5" stroke-width="1.5"/>
+  <path d="M20 27 26.5 20" stroke="#E6EDF7" stroke-width="1.9" stroke-linecap="round"/>
+  <path d="M11.5 33.5h17" stroke="#3A4A61" stroke-width="1.6" stroke-linecap="round"/>
+  <path d="M9 36.5h4M17 36.5h4M25 36.5h4" stroke="#2FD8E5" stroke-width="1.6" stroke-linecap="round" opacity=".7"/>
+</svg></div><h4>下载中心</h4><p>多任务并行，显示实时速度与进度。暂停保留分片断点续传，停止则清理临时文件。</p></div>
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="gBkA" x1="9" y1="10" x2="31" y2="30" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7C4DFF"/><stop offset="1" stop-color="#009BA8"/>
+    </linearGradient>
+  </defs>
+  <rect x="5" y="14" width="22" height="15" rx="3" fill="url(#gBkA)" opacity=".42"/>
+  <rect x="5" y="14" width="22" height="15" rx="3" stroke="url(#gBkA)" stroke-width="1.5"/>
+  <circle cx="16" cy="21.5" r="4.2" fill="#0B0E14" stroke="#BFF4F8" stroke-width="1.3"/>
+  <circle cx="16" cy="21.5" r="1.2" fill="#2FD8E5"/>
+  <path d="M10.5 25.5h11" stroke="#9FAFC6" stroke-width="1.3" stroke-linecap="round" opacity=".7"/>
+  <path d="M28.5 11.5a6.6 6.6 0 1 1-5.9 3.6" stroke="#2FD8E5" stroke-width="1.9" stroke-linecap="round"/>
+  <path d="M21.8 11.2l1.1 4.2-4.2-1" fill="#2FD8E5"/>
+  <path d="M12 33.5h16" stroke="#3A4A61" stroke-width="1.6" stroke-linecap="round"/>
+</svg></div><h4>实例备份 · 时间机器</h4><p>按实例备份 MOD、配置、存档与截图。硬链接增量去重省磁盘，快照时间线一键回滚。</p></div>
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="gAiA" x1="10" y1="10" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2FD8E5"/><stop offset="1" stop-color="#7C4DFF"/>
+    </linearGradient>
+  </defs>
+  <rect x="11" y="11" width="18" height="18" rx="3.5" fill="url(#gAiA)" opacity=".38"/>
+  <rect x="11" y="11" width="18" height="18" rx="3.5" stroke="url(#gAiA)" stroke-width="1.5"/>
+  <rect x="16" y="16" width="8" height="8" rx="1.6" fill="#0B0E14" stroke="#CFF6F9" stroke-width="1.2"/>
+  <path d="M20 19.4h.01" stroke="#2FD8E5" stroke-width="2.4" stroke-linecap="round"/>
+  <path d="M15 7.5v3.5M25 7.5v3.5M15 29v3.5M25 29v3.5M7.5 15h3.5M7.5 25h3.5M29 15h3.5M29 25h3.5" stroke="#7FA0BC" stroke-width="1.7" stroke-linecap="round"/>
+  <path d="M17 34.5c2-1.6 3-1.6 5 0" stroke="#2FD8E5" stroke-width="1.6" stroke-linecap="round" opacity=".8"/>
+</svg></div><h4>本地 AI 助手</h4><p>对接 Ollama 本地小模型，离线可用。能读崩溃报告、解释日志、帮你找模组。</p></div>
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="gSpA" x1="18" y1="5" x2="22" y2="26" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F5D06A"/><stop offset="1" stop-color="#F08A24"/>
+    </linearGradient>
+  </defs>
+  <path d="M22.5 4.5 12 21.5h7L16.5 33 28 15.5h-7.2l1.7-11z" fill="url(#gSpA)" stroke="#FFCF7A" stroke-width="1.2" stroke-linejoin="round"/>
+  <path d="M6 16h5M4 22h4.5M6.5 28h4" stroke="#2FD8E5" stroke-width="1.8" stroke-linecap="round" opacity=".65"/>
+  <path d="M30.5 14.5h4M31.5 21h3.5M30 27.5h4" stroke="#7FA0BC" stroke-width="1.8" stroke-linecap="round" opacity=".6"/>
+</svg></div><h4>高速下载内核</h4><p>实测测速 + 多连接分片 + 慢源自动切换，支持全局限速与智能选源。</p></div>
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="gSeA" x1="8" y1="8" x2="28" y2="28" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2FD8E5"/><stop offset="1" stop-color="#0078D7"/>
+    </linearGradient>
+  </defs>
+  <circle cx="17.5" cy="17.5" r="10" fill="url(#gSeA)" opacity=".2"/>
+  <circle cx="17.5" cy="17.5" r="10" stroke="url(#gSeA)" stroke-width="2"/>
+  <path d="m25 25 8.5 8.5" stroke="#CFF6F9" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M12.5 14.5h10M12.5 18h7M12.5 21.5h8" stroke="#E6EDF7" stroke-width="1.5" stroke-linecap="round" opacity=".9"/>
+</svg></div><h4>中文语义搜索</h4><p>中文关键词映射英文同义词，全角半角自动归一，支持拼音兜底。</p></div>
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="gMpA" x1="7" y1="9" x2="33" y2="31" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#00A467"/><stop offset="1" stop-color="#009BA8"/>
+    </linearGradient>
+  </defs>
+  <path d="M6 27.5 14 13l7 9 5-6.5 8 12z" fill="url(#gMpA)" opacity=".38"/>
+  <path d="M6 27.5 14 13l7 9 5-6.5 8 12z" stroke="url(#gMpA)" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M6 31.5h28" stroke="#3A4A61" stroke-width="1.6" stroke-linecap="round"/>
+  <path d="M20 22.5v9M9.5 26.5h21" stroke="#2FD8E5" stroke-width="1.3" stroke-dasharray="2.5 2.5" opacity=".85"/>
+  <circle cx="26" cy="12" r="3.2" fill="#F08A24" opacity=".9"/>
+  <circle cx="26" cy="12" r="1.3" fill="#FFE0B2"/>
+</svg></div><h4>区块地图预览</h4><p>32×32 区块粒度可视化，拖拽选区，参考 MCA Selector 的交互方式。</p></div>
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="gUiA" x1="7" y1="8" x2="33" y2="32" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2FD8E5" stop-opacity=".55"/><stop offset="1" stop-color="#7C4DFF" stop-opacity=".35"/>
+    </linearGradient>
+    <linearGradient id="gUiB" x1="12" y1="6" x2="28" y2="26" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#E6EDF7" stop-opacity=".55"/><stop offset="1" stop-color="#E6EDF7" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="5" y="9" width="30" height="22" rx="4" fill="url(#gUiA)" stroke="#8FE9F0" stroke-width="1.5"/>
+  <rect x="9" y="13" width="22" height="14" rx="2.5" fill="url(#gUiB)"/>
+  <path d="M9 5.5h22a3 3 0 0 1 3 3v1" stroke="#7FA0BC" stroke-width="1.6" stroke-linecap="round" opacity=".7"/>
+  <path d="M11 33h18" stroke="#7FA0BC" stroke-width="1.6" stroke-linecap="round" opacity=".7"/>
+  <path d="M13 19.5h8M13 23h14" stroke="#E6EDF7" stroke-width="1.5" stroke-linecap="round" opacity=".85"/>
+  <circle cx="28.5" cy="13.5" r="1.6" fill="#2FD8E5"/>
+</svg></div><h4>玻璃拟态 UI</h4><p>三套主题、六种强调色，磨砂标题栏与命令面板，外观可自由搭配。</p></div>
+    </div>
+  </section>
+
+  <!-- 更新日志 -->
+  <section id="changelog">
+    <div class="sec-head reveal">
+      <h2>更新日志</h2>
+      <p>最近几个版本的主要变化。</p>
+    </div>
+    <div id="logList" class="reveal">
+      <div class="log-item">
+        <div class="log-v">v1.29.0<small>2026-12-11</small></div>
+        <div class="log-b">
+          <h4>本地 AI 助手</h4>
+          <ul>
+            <li><span class="tag t-new">新增</span>右下角「AI 助手」或 <code>Ctrl+K</code> 打开，磨砂玻璃对话界面，支持流式输出与停止生成。</li>
+            <li><b>真实本地神经网络</b>：对接 Ollama，默认 <code>qwen2.5:1.5b</code>（Q4 约 1GB），可切 0.5b / 3b；模型不打进 EXE，首次按需拉取。</li>
+            <li>兼容 OpenAI 风格云端接口，填 Key 即可，无需自建服务器。</li>
+            <li><b>离线工具路由</b>：未装模型也能找模组、读崩溃报告给中文修复建议、跳转下载中心与备份页面。</li>
+          </ul>
+        </div>
+      </div>
+      <div class="log-item">
+        <div class="log-v">v1.28.0<small>2026-12-11</small></div>
+        <div class="log-b">
+          <h4>全新独立下载中心</h4>
+          <ul>
+            <li><span class="tag t-new">新增</span>右下角状态栏新增「下载中心」入口，有任务时显示进行中数量并高亮。</li>
+            <li>任务卡片显示名称、类型、进度、已下载 / 总大小、实时速度与状态。</li>
+            <li><b>暂停</b>保留 <code>.part</code> 分片继续断点续传；<b>停止</b>中断并删除临时文件。</li>
+            <li>支持全部暂停 / 继续 / 清除已完成，粘贴任意直链新建下载。</li>
+          </ul>
+        </div>
+      </div>
+      <div class="log-item">
+        <div class="log-v">v1.27.1<small>2026-12-10</small></div>
+        <div class="log-b">
+          <h4>中英文搜索打通 · 报错中文化</h4>
+          <ul>
+            <li><span class="tag t-opt">优化</span>全角字母数字自动转半角，<code>ＭＯＤ</code>、<code>１．２０</code> 也能命中。</li>
+            <li>中文关键词映射 Modrinth 英文同义词，如「优化 / 帧率」→ performance / fps。</li>
+            <li><span class="tag t-fix">修复</span>新增统一错误诊断：网络超时、DNS、代理异常、403/429 限流、404、5xx、磁盘空间不足等。</li>
+          </ul>
+        </div>
+      </div>
+      <div class="log-item">
+        <div class="log-v">v1.27.0<small>2026-12-10</small></div>
+        <div class="log-b">
+          <h4>实例备份 · 时间机器</h4>
+          <ul>
+            <li><span class="tag t-new">新增</span>左侧导航「实例备份」，也可在命令面板搜索「备份 / 快照」直达。</li>
+            <li>硬链接增量去重，快照时间线一键恢复，恢复前自动创建安全快照。</li>
+            <li>支持快照 / 整实例导出 ZIP、导入 ZIP 迁移到其他电脑。</li>
+            <li><span class="tag t-fix">修复</span>快速切换页面时旧页面短暂残留、与新页面叠影的问题。</li>
+          </ul>
+        </div>
+      </div>
+      <div class="log-item">
+        <div class="log-v">v1.26.9<small>2026-12-10</small></div>
+        <div class="log-b">
+          <h4>玻璃拟态 UI 与命令面板</h4>
+          <ul>
+            <li>悬浮磨砂圆角标题栏，窗口控制按钮胶囊化，最大化时自动贴边。</li>
+            <li>命令面板（<code>Ctrl+K</code> / <code>Ctrl+Shift+P</code>）模糊搜索直达页面、主题、强调色、目录、日志等操作。</li>
+            <li>背景亮度自适应：选择自定义背景后按图片明暗自动切换玻璃与文字对比度。</li>
+            <li>动态极光背景 + 启动呼吸光，可在外观设置中关闭。</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 开始使用 -->
+  <section id="start">
+    <div class="sec-head reveal">
+      <h2>开始使用</h2>
+      <p>下载即用，不需要安装 Python 环境。</p>
+    </div>
+    <div class="grid g3">
+      <div class="card reveal"><div class="step-ico">1</div><h4>下载对应版本</h4><p>Windows 直接下载 <code>.exe</code>，Linux / macOS 在下载卡片切换标签获取。</p></div>
+      <div class="card reveal"><div class="step-ico">2</div><h4>放到任意目录运行</h4><p>单文件绿色版，无需安装。首次启动会自动创建配置目录。</p></div>
+      <div class="card reveal"><div class="step-ico">3</div><h4>可选：启用 AI 助手</h4><p>安装 Ollama 后执行 <code>ollama pull qwen2.5:1.5b</code>，保持运行即可对话。</p></div>
+    </div>
+    <div class="card reveal" style="margin-top:16px">
+      <h4 style="margin-bottom:10px">本地 AI 助手（可选）</h4>
+      <pre><span class="c"># 1. 安装 Ollama（ollama.com）</span>
+<span class="c"># 2. 拉取默认小模型，约 1GB</span>
+<span class="k">ollama</span> pull qwen2.5:1.5b
+<span class="c"># 3. 保持 Ollama 在后台运行，然后在应用里按 Ctrl+K</span></pre>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div>PCL 资源下载器 · SuportCraftLauncher &nbsp;|&nbsp; <a href="https://github.com/Player123-CPU/SuportCraftLuancher" target="_blank" rel="noopener">GitHub 仓库</a> &nbsp;|&nbsp; <a href="https://github.com/Player123-CPU/SuportCraftLuancher/releases" target="_blank" rel="noopener">全部版本</a></div>
+  <div style="margin-top:8px;opacity:.65">与 Mojang / Microsoft 无关联。Minecraft 是 Mojang Studios 的商标。</div>
+</footer>
+
+<!-- 命令面板 -->
+<div class="cmdk" id="cmdk">
+  <div class="cmdk-box">
+    <input id="cmdkInput" placeholder="搜索：下载 / 功能 / 更新日志 / GitHub" autocomplete="off">
+    <div class="cmdk-list" id="cmdkList"></div>
+  </div>
+</div>
+
+<script>
+const REPO = "Player123-CPU/SuportCraftLuancher";
+const API  = "https://api.github.com/repos/" + REPO + "/releases";
+
+let releases = [];          // 全部版本（最新在前）
+let release  = null;        // 当前选中的版本
+/* 按访问设备自动选择平台（UA + 客户端提示） */
+function detectOS(){
+  const ua = navigator.userAgent || "";
+  const plat = (navigator.userAgentData && navigator.userAgentData.platform) || "";
+  if(/win/i.test(ua) || /windows/i.test(plat)) return "win";
+  if(/mac|iphone|ipad|ipod/i.test(ua) || /mac/i.test(plat)) return "mac";
+  if(/linux|cros|android/i.test(ua) || /linux/i.test(plat)) return "linux";
+  return "win";
+}
+let currentOS = detectOS();
+/* 文件名 -> SHA256（来自 Release 的 SHA256SUMS.txt） */
+let checksumMap = {};
+let assetCache = {};
+
+/* ---------- 多线路加速（对标 EXE：测速选源 / 失败自动切换 / 大文件分片 / 可取消） ---------- */
+/* 第三方加速前缀由社区提供，可能随时间失效；测速失败会自动降权，用户也可手动切回官方。 */
+const MIRRORS = [
+  {id:"auto",     name:"自动测速（推荐）", prefix:"", auto:true},
+  {id:"ghproxy",  name:"国内加速 · gh-proxy", prefix:"https://gh-proxy.com/"},
+  {id:"ghfast",   name:"国内加速 · ghfast",   prefix:"https://ghfast.top/"},
+  {id:"ghnet",    name:"国内加速 · ghproxy.net", prefix:"https://ghproxy.net/"},
+  {id:"official", name:"GitHub 官方", prefix:""}
+];
+const MIRROR_PROBE_TTL = 60000;
+const SEGMENT_THRESHOLD = 20 * 1048576;  // ≥20MB 才启用多线程分片
+const SEGMENT_COUNT = 4;
+let mirrorProbe = {};        // prefix -> {ms,cors,range,ts}（线路能力/延迟，与具体文件无关）
+let mirrorTotal = {};        // 完整 url -> total（文件大小必须按 URL 分别缓存）
+let currentDownload = null;  // {abort,running,asset}
+
+function mirrorUrl(prefix, url){ return prefix ? prefix + url : url; }
+function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
+
+/* 探测一条线路：能读响应头即视为可直连（CORS 允许），并尽量拿到总大小/是否支持 Range。
+   不消费响应体，避免在不支持 Range 的源上把整个文件下载一遍。 */
+async function probeMirror(prefix, url, cacheKey){
+  const key = cacheKey || (prefix || "official");
+  const lat = mirrorProbe[key];
+  const cachedTotal = mirrorTotal[url] || 0;
+  if(lat && Date.now() - lat.ts < MIRROR_PROBE_TTL && cachedTotal){
+    return {ms:lat.ms, cors:lat.cors, range:lat.range, total:cachedTotal, url:mirrorUrl(prefix, url)};
+  }
+  const full = mirrorUrl(prefix, url);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  const t0 = performance.now();
+  const rec = {ms:null, cors:false, range:false, total:cachedTotal, ts:Date.now(), url:full};
+  try{
+    const r = await fetch(full, {method:"GET", headers:{Range:"bytes=0-1023"}, signal:ctrl.signal, redirect:"follow"});
+    rec.ms = Math.round(performance.now() - t0);
+    rec.cors = true;
+    rec.range = (r.status === 206) || !!r.headers.get("content-range");
+    const cr = r.headers.get("content-range");
+    if(cr){ const m = cr.match(/\/(\d+)\s*$/); if(m) rec.total = Number(m[1]); }
+    if(!rec.total){ const cl = Number(r.headers.get("content-length")); if(cl) rec.total = cl; }
+    if(rec.total) mirrorTotal[url] = rec.total;
+    try{ if(r.body && r.body.cancel) r.body.cancel(); }catch(e){}
+  }catch(e){
+    rec.ms = Math.round(performance.now() - t0);
+    rec.cors = false;   // 网络失败或 CORS 拦截：仍可作为浏览器原生跳转线路
+  }finally{ clearTimeout(timer); }
+  mirrorProbe[key] = {ms:rec.ms, cors:rec.cors, range:rec.range, ts:rec.ts};
+  return rec;
+}
+
+/* 按当前选择生成有序线路：自动模式把“可网页直连且更快”的排前，仅跳转的兜底；
+   手动模式以所选线路为首选，其余按测速作为失败兜底。 */
+async function orderedSources(asset){
+  const url = asset.browser_download_url;
+  // 用户粘贴的已是第三方镜像完整地址时，不再叠加前缀，直接探测/下载
+  if(asset.custom && /gh-proxy\.com|ghfast\.top|ghproxy\.net/i.test(url)){
+    const p = await probeMirror("", url, "custom:" + url);
+    return [{name:"自定义直链", prefix:"", url, cors:p.cors, range:p.range, total:p.total||asset.size||0}];
+  }
+  const sel = (document.getElementById("mirrorSelect") || {}).value || "auto";
+  const probes = {};
+  await Promise.all(MIRRORS.filter(m => !m.auto).map(async m => {
+    probes[m.id] = await probeMirror(m.prefix, url);
+  }));
+  const rank = (a,b) =>
+    (a.p.cors ? 0 : 1) - (b.p.cors ? 0 : 1) ||
+    (a.p.ms == null ? 99999 : a.p.ms) - (b.p.ms == null ? 99999 : b.p.ms);
+  const toItem = m => ({
+    name:m.name, prefix:m.prefix, url:mirrorUrl(m.prefix, url),
+    cors:probes[m.id].cors, range:probes[m.id].range,
+    total:probes[m.id].total || asset.size || 0
+  });
+  if(sel === "auto"){
+    return MIRRORS.filter(m => !m.auto).map(toItem).sort(rank);
+  }
+  const chosen = MIRRORS.find(m => m.id === sel) || MIRRORS[MIRRORS.length-1];
+  const first = toItem(chosen);
+  const rest = MIRRORS.filter(m => m.id !== chosen.id && !m.auto).map(toItem).sort(rank);
+  return [first].concat(rest);
+}
+
+function renderMirrorSelect(){
+  const sel = document.getElementById("mirrorSelect");
+  if(!sel) return;
+  const cur = sel.value || "auto";
+  sel.innerHTML = MIRRORS.map(m => `<option value="${m.id}">${m.name}</option>`).join("");
+  sel.value = cur;
+}
+
+async function refreshMirrorStatus(asset){
+  const state = document.getElementById("srcState");
+  const btn = document.getElementById("srcTestBtn");
+  if(!asset || !state) return;
+  btn.disabled = true;
+  state.className = "src-state";
+  state.textContent = "测速中…";
+  const url = asset.browser_download_url;
+  await Promise.all(MIRRORS.filter(m => !m.auto).map(m => probeMirror(m.prefix, url)));
+  const sel = document.getElementById("mirrorSelect");
+  [...sel.options].forEach(opt => {
+    const m = MIRRORS.find(x => x.id === opt.value);
+    if(!m || m.auto) return;
+    const p = mirrorProbe[m.prefix || "official"];
+    if(p && p.ms != null){
+      opt.textContent = m.name + " · " + (p.cors ? (p.ms/1000).toFixed(1)+"s" : "仅跳转");
+    }
+  });
+  let best = null;
+  MIRRORS.filter(m => !m.auto).forEach(m => {
+    const p = mirrorProbe[m.prefix || "official"];
+    if(p && p.cors && p.ms != null && (!best || p.ms < best.ms)) best = {name:m.name, ms:p.ms};
+  });
+  if(best){
+    state.className = "src-state fast";
+    state.textContent = "最快 " + best.name.replace(/^国内加速 · /,"") + " " + (best.ms/1000).toFixed(1) + "s";
+  }else{
+    state.className = "src-state slow";
+    state.textContent = "网页直连受限，可复制直链";
+  }
+  btn.disabled = false;
+}
+
+function friendlyErr(e){
+  if(!e) return "未知错误";
+  if(e.name === "AbortError") return "已取消";
+  const msg = String(e.message || e);
+  if(/Failed to fetch|NetworkError|load failed|network/i.test(msg)) return "网络连接失败或被拦截";
+  if(/HTTP 404/.test(msg)) return "文件不存在(404)，可能版本已下架";
+  if(/HTTP 403/.test(msg)) return "访问被拒绝(403)，可能该线路限流";
+  if(/HTTP 429/.test(msg)) return "请求过多被限流(429)，请稍后再试";
+  if(/HTTP 5\d\d/.test(msg)) return "服务器暂时异常";
+  if(/RANGE_IGNORED/.test(msg)) return "该线路不支持断点分片";
+  return msg;
+}
+
+function saveBlob(blob, name){
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+/* 单连接流式下载，带实时速度 */
+async function downloadStream(url, total, ctrl, onProgress){
+  const res = await fetch(url, {signal:ctrl.signal, redirect:"follow"});
+  if(!res.ok) throw new Error("HTTP " + res.status);
+  const cl = Number(res.headers.get("content-length")) || total || 0;
+  const reader = res.body.getReader();
+  const chunks = [];
+  let received = 0, lastT = performance.now(), lastB = 0;
+  while(true){
+    const {done, value} = await reader.read();
+    if(done) break;
+    chunks.push(value);
+    received += value.length;
+    const now = performance.now();
+    if(now - lastT >= 400){
+      onProgress(received, cl, (received-lastB)*1000/(now-lastT));
+      lastT = now; lastB = received;
+    }else{
+      onProgress(received, cl, 0);
+    }
+  }
+  return new Blob(chunks, {type:"application/octet-stream"});
+}
+
+async function fetchRange(url, start, end, ctrl, retries){
+  let lastErr;
+  for(let k=0; k<=retries; k++){
+    try{
+      const r = await fetch(url, {headers:{Range:`bytes=${start}-${end}`}, signal:ctrl.signal, redirect:"follow"});
+      if(r.status !== 206 && r.status !== 200) throw new Error("HTTP " + r.status);
+      const buf = await r.arrayBuffer();
+      // 服务器忽略 Range 直接回整文件时，不能当作分片，交由上层回退流式
+      if(r.status === 200 && buf.byteLength !== (end-start+1)) throw new Error("RANGE_IGNORED");
+      return buf;
+    }catch(e){
+      if(e.name === "AbortError") throw e;
+      lastErr = e;
+      await sleep(350*(k+1));
+    }
+  }
+  throw lastErr;
+}
+
+/* 多线程分片：4 路并发 Range，逐片重试，合并后严格校验总字节数 */
+async function downloadSegments(url, total, ctrl, onProgress){
+  const seg = Math.ceil(total / SEGMENT_COUNT);
+  const parts = new Array(SEGMENT_COUNT);
+  let done = 0, lastT = performance.now(), lastB = 0;
+  const tick = () => {
+    const now = performance.now();
+    const sp = now-lastT >= 400 ? (done-lastB)*1000/(now-lastT) : 0;
+    if(now-lastT >= 400){ lastT = now; lastB = done; }
+    onProgress(done, total, sp);
+  };
+  await Promise.all(Array.from({length:SEGMENT_COUNT}, (_,i) => {
+    const start = i*seg, end = Math.min(total-1, (i+1)*seg-1);
+    if(start > end){ parts[i] = new Uint8Array(0); return Promise.resolve(); }
+    return fetchRange(url, start, end, ctrl, 3).then(buf => {
+      parts[i] = new Uint8Array(buf);
+      done += buf.byteLength;
+      tick();
+    });
+  }));
+  const blob = new Blob(parts, {type:"application/octet-stream"});
+  if(blob.size !== total) throw new Error("分片合并大小校验失败");
+  return blob;
+}
+
+async function copyText(text){
+  try{ await navigator.clipboard.writeText(text); return true; }
+  catch(e){
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.style.position="fixed"; ta.style.opacity="0";
+    document.body.appendChild(ta); ta.select();
+    let ok = false;
+    try{ ok = document.execCommand("copy"); }catch(_){}
+    ta.remove(); return ok;
+  }
+}
+
+/* ---------- 工具 ---------- */
+function fmtSize(bytes){
+  if(!bytes && bytes !== 0) return "—";
+  const mb = bytes / 1048576;
+  return mb >= 1024 ? (mb/1024).toFixed(2) + " GB" : mb.toFixed(1) + " MB";
+}
+function fmtDate(iso){
+  if(!iso) return "—";
+  const d = new Date(iso);
+  return d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") + "-" + String(d.getDate()).padStart(2,"0");
+}
+function esc(s){
+  return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+/* 平台识别：exe / linux 可执行 / macos zip */
+function pickAsset(rel, os){
+  const a = rel.assets || [];
+  if(os === "win"){
+    return a.find(x => /windows.*\.exe$/i.test(x.name)) || a.find(x => /\.exe$/i.test(x.name));
+  }
+  if(os === "mac"){
+    return a.find(x => /macos|darwin|\.dmg|\.app\.zip/i.test(x.name)) || a.find(x => /mac/i.test(x.name));
+  }
+  return a.find(x => /linux/i.test(x.name) && /\.(tar\.gz|tgz|appimage|deb|rpm)$/i.test(x.name))
+      || a.find(x => /linux/i.test(x.name) && !/\.zip$/i.test(x.name))
+      || a.find(x => /linux/i.test(x.name));
+}
+
+function platformLabel(name){
+  if(/\.exe$/i.test(name)) return "Windows";
+  if(/macos|darwin|\.dmg/i.test(name)) return "macOS";
+  if(/linux/i.test(name)) return "Linux";
+  if(/\.zip$/i.test(name)) return "源码包";
+  return "其他";
+}
+function platformIcon(name){
+  const k = platformLabel(name);
+  const paths = {
+    "Windows":'<path d="M4 7.5 11 6.4v6.1H4z" fill="currentColor" opacity=".9"/><path d="M12.5 6.2 20 5v7.5h-7.5z" fill="currentColor" opacity=".6"/><path d="M4 13.9h7v6.1l-7-1.1z" fill="currentColor" opacity=".6"/><path d="M12.5 13.9H20v7.6l-7.5-1.2z" fill="currentColor" opacity=".9"/>',
+    "macOS":'<path d="M13.6 5.2c.8-1 1.3-2.3 1.2-3.6-1.2.1-2.6.8-3.4 1.8-.7.9-1.4 2.2-1.2 3.5 1.3.1 2.6-.6 3.4-1.7z" fill="currentColor"/><path d="M16.3 9.1c-1.9-.1-3.5 1.1-4.4 1.1s-2.3-1-3.8-1c-2 0-3.8 1.1-4.8 2.9-2 3.5-.5 8.7 1.4 11.5.9 1.4 2 2.9 3.5 2.8 1.4-.1 1.9-.9 3.6-.9s2.2.9 3.7.9c1.5 0 2.5-1.4 3.4-2.8 1.1-1.6 1.5-3.2 1.5-3.3-.1 0-3-1.2-3-4.5 0-2.8 2.3-4.1 2.4-4.2-1.3-1.9-3.3-2.1-4-2.1z" fill="currentColor"/>',
+    "Linux":'<path d="M12 3.4c-3 0-4.7 2.3-4.7 5.3 0 2-.6 3.3-1.4 4.6-1 1.5-2 3-2 5 0 2.1 1.4 3 2.8 3 1 0 1.7-.4 2.4-.4.6 0 1 .2 1.6.4.8.3 1.9.4 3 .4 2.6 0 5.6-1.2 5.6-4.6 0-2-.9-3.3-1.8-4.8-.8-1.3-1.5-2.7-1.5-4.7 0-2.6-1.6-4.2-4-4.2z" fill="currentColor" opacity=".85"/><circle cx="10" cy="8.6" r="1.15" fill="#0B0E14"/><circle cx="14" cy="8.6" r="1.15" fill="#0B0E14"/><path d="M10.6 11.3c.9.8 1.9.8 2.8 0" stroke="#0B0E14" stroke-width="1.1" fill="none" stroke-linecap="round"/>',
+    "源码包":'<path d="M8.4 3.5h5l4 4v12a1.5 1.5 0 0 1-1.5 1.5h-7.5A1.5 1.5 0 0 1 6.9 19.5v-14.5A1.5 1.5 0 0 1 8.4 3.5z" fill="currentColor" opacity=".55"/><path d="M13.2 3.6V8h4.2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M9.4 12.6h5.2M9.4 15.6h3.4" stroke="#0B0E14" stroke-width="1.3" stroke-linecap="round"/>',
+    "其他":'<circle cx="11" cy="11" r="7" fill="currentColor" opacity=".6"/><path d="M11 7.6v4.2M11 14.4v.9" stroke="#0B0E14" stroke-width="1.6" stroke-linecap="round"/>'
+  };
+  return '<svg viewBox="0 0 22 22" fill="none" xmlns="http://www.w3.org/2000/svg">' + (paths[k]||paths["其他"]) + '</svg>';
+}
+
+/* ---------- 拉取全部 Release ---------- */
+async function loadReleases(){
+  try{
+    const res = await fetch(API + "?per_page=30", {headers:{"Accept":"application/vnd.github+json"}});
+    if(!res.ok) throw new Error("HTTP " + res.status);
+    const list = await res.json();
+    if(!Array.isArray(list) || !list.length) throw new Error("没有找到发布版本");
+    releases = list.slice().sort((a,b) => (b.published_at||"").localeCompare(a.published_at||""));
+    buildVersionSelect();
+    selectRelease(releases[0]);
+    document.getElementById("metaCount").textContent = releases.length + " 个";
+  }catch(err){
+    console.warn(err);
+    const hint = document.getElementById("hint");
+    hint.className = "hint err";
+    hint.textContent = "读取 GitHub 失败（" + err.message + "），请稍后刷新，或直接前往 Releases 页面。";
+    document.getElementById("fileName").textContent = "无法读取版本信息";
+    document.getElementById("metaCount").textContent = "—";
+    const btn = document.getElementById("mainDownload");
+    btn.disabled = false;
+    btn.textContent = "前往 Releases 页面";
+    btn.onclick = () => window.open("https://github.com/" + REPO + "/releases/latest", "_blank", "noopener");
+  }
+}
+
+/* ---------- 版本下拉 ---------- */
+function buildVersionSelect(){
+  const sel = document.getElementById("verSelect");
+  sel.innerHTML = releases.map((r, i) => {
+    const kind = r.prerelease ? "预发布" : (i === 0 ? "最新" : "历史");
+    return '<option value="' + i + '">' + esc(r.tag_name) + " · " + fmtDate(r.published_at) + " · " + kind + "</option>";
+  }).join("");
+  sel.addEventListener("change", () => {
+    selectRelease(releases[Number(sel.value)]);
+  });
+}
+
+function selectRelease(rel){
+  release = rel;
+  const idx = releases.indexOf(rel);
+  const tag = rel.tag_name;
+  document.getElementById("verBadge").textContent = tag;
+  document.getElementById("metaVer").textContent = tag;
+  document.getElementById("metaDate").textContent = fmtDate(rel.published_at);
+
+  const kind = document.getElementById("verBadgeKind");
+  if(rel.prerelease){ kind.textContent = "预发布"; kind.className = "ver-badge vb-prerelease"; }
+  else if(idx === 0){ kind.textContent = "最新"; kind.className = "ver-badge vb-latest"; }
+  else { kind.textContent = "历史"; kind.className = "ver-badge vb-old"; }
+
+  document.getElementById("pillVer").textContent = (idx === 0 && !rel.prerelease ? "最新版 " : "版本 ") + tag + " 已发布";
+
+  const win = pickAsset(rel, "win");
+  document.getElementById("metaSize").textContent = win ? fmtSize(win.size) : "—";
+
+  checksumMap = {};
+  assetCache = { win: pickAsset(rel,"win"), linux: pickAsset(rel,"linux"), mac: pickAsset(rel,"mac") };
+  updateCard();
+  renderAssetList();
+  loadChecksums(rel).then(() => renderAssetList()).catch(() => {});
+}
+
+/* 解析 Release 附带的 SHA256SUMS.txt（失败静默，不影响下载） */
+async function loadChecksums(rel){
+  const cs = (rel.assets || []).find(a => /sha256|checksum/i.test(a.name) && /\.txt$/i.test(a.name));
+  if(!cs) return;
+  const res = await fetch(cs.browser_download_url);
+  if(!res.ok) return;
+  const text = await res.text();
+  text.split(/\r?\n/).forEach(line => {
+    const m = line.trim().match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
+    if(m){
+      const fname = m[2].split("/").pop().trim();
+      checksumMap[fname] = m[1].toLowerCase();
+    }
+  });
+}
+
+/* ---------- 当前版本附件清单 ---------- */
+function renderAssetList(){
+  const box = document.getElementById("assetItems");
+  const list = document.getElementById("assetList");
+  const assets = (release && release.assets) || [];
+  if(!assets.length){ list.classList.remove("on"); return; }
+  list.classList.add("on");
+  box.innerHTML = assets.map((a, i) =>
+    '<button class="asset-item" data-i="' + i + '">' +
+      '<span class="a-ico">' + platformIcon(a.name) + '</span>' +
+      '<span class="a-main">' +
+        '<span class="a-name">' + esc(a.name) + '</span>' +
+        '<span class="a-meta">' + platformLabel(a.name) + ' · ' + fmtSize(a.size) + ' · ' + a.download_count + ' 次下载' +
+          (checksumMap[a.name] ? ' · SHA256 ' + esc(checksumMap[a.name].slice(0, 12)) : '') + '</span>' +
+      '</span>' +
+      '<span class="a-copy" data-copy="' + i + '" title="复制当前线路直链">复制</span>' +
+      '<span class="a-go">下载 ›</span>' +
+    '</button>'
+  ).join("");
+  box.querySelectorAll(".asset-item").forEach(el => {
+    el.addEventListener("click", (ev) => {
+      if(ev.target && ev.target.dataset && ev.target.dataset.copy !== undefined){
+        ev.stopPropagation();
+        const a = assets[Number(ev.target.dataset.copy)];
+        if(a) copyAssetLink(a);
+        return;
+      }
+      const a = assets[Number(el.dataset.i)];
+      if(!a) return;
+      downloadAsset(a);
+    });
+  });
+}
+
+/* 复制任意附件在当前所选线路下的直链 */
+async function copyAssetLink(asset){
+  let url = asset.browser_download_url;
+  try{
+    const sources = await orderedSources(asset);
+    if(sources.length) url = sources[0].url;
+  }catch(e){}
+  const ok = await copyText(url);
+  const hint = document.getElementById("hint");
+  hint.className = ok ? "hint ok" : "hint err";
+  hint.textContent = ok ? "已复制直链：" + url : "复制失败，请手动复制。";
+}
+
+function updateCard(){
+  const a = assetCache[currentOS];
+  const btn = document.getElementById("mainDownload");
+  const nameEl = document.getElementById("fileName");
+  const sizeEl = document.getElementById("noteSize");
+  const label = {win:"Windows 版", linux:"Linux 版", mac:"macOS 版"}[currentOS];
+  renderOsTip();
+
+  if(!a){
+    nameEl.textContent = "该版本暂无 " + label.replace(" 版","") + " 附件";
+    btn.textContent = label + "（暂缺）";
+    btn.disabled = true;
+    sizeEl.textContent = "—";
+    return;
+  }
+  btn.disabled = false;
+  btn.onclick = startDownload;
+  nameEl.textContent = a.name;
+  sizeEl.textContent = fmtSize(a.size);
+  btn.textContent = "下载 " + label;
+  refreshMirrorStatus(a);
+}
+
+/* 各平台首次运行/解压说明 */
+function renderOsTip(){
+  const el = document.getElementById("osTip");
+  if(!el) return;
+  const tips = {
+    win: "Windows：下载后双击 .exe 运行；若弹出 SmartScreen 提示，点「更多信息 → 仍要运行」。",
+    mac: "macOS：下载 .zip 解压得到 .app；首次若提示“无法验证开发者”，请右键点「打开」，或在 系统设置 → 隐私与安全性 中选择「仍要打开」。",
+    linux: "Linux：下载 .tar.gz 后执行 tar -xzf 解压，再 chmod +x PCLDownloader-linux 并运行；也可使用 AppImage。"
+  };
+  el.textContent = tips[currentOS] || "";
+}
+
+/* 下载完成后用 WebCrypto 校验 SHA256（无校验和或浏览器不支持时静默跳过） */
+async function verifyDownload(blob, name, hintEl){
+  const expected = checksumMap[name];
+  if(!expected || !window.crypto || !crypto.subtle) return;
+  try{
+    const buf = await blob.arrayBuffer();
+    const digest = await crypto.subtle.digest("SHA-256", buf);
+    const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+    if(hex.toLowerCase() === expected.toLowerCase()){
+      hintEl.className = "hint ok";
+      hintEl.textContent += "；SHA256 校验通过 ✓";
+    }else{
+      hintEl.className = "hint err";
+      hintEl.textContent = "文件已保存，但 SHA256 校验不一致，可能损坏或被篡改，请重新下载或改用官方源。";
+    }
+  }catch(e){ /* 校验异常不阻断下载 */ }
+}
+
+/* ---------- 下载（多线路 + 分片 + 自动换源 + 取消） ---------- */
+function setDownloadUI(running){
+  const btn = document.getElementById("mainDownload");
+  const cancel = document.getElementById("cancelDlBtn");
+  if(btn) btn.disabled = running;
+  if(cancel) cancel.style.display = running ? "inline-flex" : "none";
+  if(!running) updateCard();
+}
+
+async function downloadAsset(asset){
+  if(!asset) return;
+  if(currentDownload && currentDownload.running) return;
+
+  const prog = document.getElementById("prog");
+  const bar = prog.querySelector("i");
+  const hint = document.getElementById("hint");
+  const speedEl = document.getElementById("dlSpeed");
+  prog.classList.add("on");
+  bar.style.width = "0%";
+  speedEl.textContent = "";
+  hint.className = "hint";
+  hint.textContent = "正在准备下载线路…";
+  setDownloadUI(true);
+
+  const ctrl = new AbortController();
+  currentDownload = {abort:ctrl, running:true, asset};
+  const onProgress = (received, total, speed) => {
+    const pct = total ? Math.min(100, received/total*100) : 0;
+    bar.style.width = pct.toFixed(1) + "%";
+    hint.textContent = "已下载 " + fmtSize(received) + " / " + (total ? fmtSize(total) : "—") +
+      (total ? "（" + pct.toFixed(0) + "%）" : "");
+    if(speed > 0) speedEl.textContent = fmtSize(speed) + "/s";
+  };
+
+  let sources = [];
+  try{
+    sources = await orderedSources(asset);
+  }catch(e){
+    sources = [{name:"GitHub 官方", url:asset.browser_download_url, cors:false, range:false, total:asset.size||0}];
+  }
+
+  let blob = null, used = null, lastErr = null;
+  for(const s of sources){
+    if(ctrl.signal.aborted) break;
+    hint.className = "hint";
+    hint.textContent = "正在连接【" + s.name + "】…";
+    try{
+      const total = s.total || asset.size || 0;
+      if(total >= SEGMENT_THRESHOLD && s.cors && s.range){
+        hint.textContent = "【" + s.name + "】多线程分片下载（" + SEGMENT_COUNT + " 路）…";
+        blob = await downloadSegments(s.url, total, ctrl, onProgress);
+      }else{
+        hint.textContent = "【" + s.name + "】下载中…";
+        blob = await downloadStream(s.url, total, ctrl, onProgress);
+      }
+      used = s;
+      break;
+    }catch(e){
+      if(e && e.name === "AbortError") break;
+      lastErr = e;
+      console.warn("线路失败：", s.name, e);
+      hint.className = "hint err";
+      hint.textContent = "【" + s.name + "】" + friendlyErr(e) + "，自动切换下一线路…";
+      await sleep(600);
+    }
+  }
+
+  if(ctrl.signal.aborted){
+    hint.className = "hint";
+    hint.textContent = "已取消下载。若需断点续传，可复制直链用 IDM / aria2 / 迅雷，或使用 EXE 内置下载中心。";
+  }else if(blob){
+    saveBlob(blob, asset.name);
+    bar.style.width = "100%";
+    hint.className = "hint ok";
+    hint.textContent = "下载完成（" + (used ? used.name : "浏览器") + "），已保存为 " + asset.name;
+    verifyDownload(blob, asset.name, hint);
+  }else{
+    hint.className = "hint err";
+    hint.innerHTML = "网页直连全部失败（" + friendlyErr(lastErr) + "），已改用浏览器原生下载。" +
+      "若仍慢或无法下载，请点「复制直链」用 IDM / aria2 / 迅雷多线程下载，或使用 EXE 内置下载中心（支持暂停、分片与断点续传）。";
+    const fallback = (sources[0] && sources[0].url) || asset.browser_download_url;
+    window.open(fallback, "_blank", "noopener");
+  }
+
+  currentDownload = null;
+  setDownloadUI(false);
+  setTimeout(() => {
+    prog.classList.remove("on");
+    bar.style.width = "0%";
+    speedEl.textContent = "";
+  }, 3000);
+}
+
+async function startDownload(){
+  await downloadAsset(assetCache[currentOS]);
+}
+
+/* 复制当前首选线路直链（自动模式取测速最快的可直连源） */
+async function copyCurrentLink(){
+  const asset = assetCache[currentOS];
+  const hint = document.getElementById("hint");
+  if(!asset){
+    hint.className = "hint err";
+    hint.textContent = "暂无可复制的版本链接；可在下方粘贴任意下载地址。";
+    return;
+  }
+  let url = asset.browser_download_url;
+  try{
+    const sources = await orderedSources(asset);
+    if(sources.length) url = sources[0].url;
+  }catch(e){}
+  const ok = await copyText(url);
+  hint.className = ok ? "hint ok" : "hint err";
+  hint.textContent = ok ? "已复制下载直链，可粘贴到下载工具：" + url : "复制失败，请手动选择线路后复制地址。";
+}
+
+/* ---------- 事件绑定 ---------- */
+document.querySelectorAll("#osTabs button").forEach(b => {
+  b.addEventListener("click", () => {
+    document.querySelectorAll("#osTabs button").forEach(x => x.classList.remove("active"));
+    b.classList.add("active");
+    currentOS = b.dataset.os;
+    document.getElementById("hint").textContent = "";
+    updateCard();
+  });
+});
+
+/* 线路选择 / 手动测速 / 复制直链 / 取消 */
+document.getElementById("mirrorSelect").addEventListener("change", () => {
+  if(assetCache[currentOS]) refreshMirrorStatus(assetCache[currentOS]);
+});
+document.getElementById("srcTestBtn").addEventListener("click", () => {
+  if(assetCache[currentOS]) refreshMirrorStatus(assetCache[currentOS]);
+});
+document.getElementById("copyLinkBtn").addEventListener("click", copyCurrentLink);
+document.getElementById("cancelDlBtn").addEventListener("click", () => {
+  if(currentDownload && currentDownload.abort) currentDownload.abort.abort();
+});
+document.getElementById("pasteGo").addEventListener("click", async () => {
+  const input = document.getElementById("pasteUrl");
+  const hint = document.getElementById("hint");
+  const url = (input.value || "").trim();
+  if(!/^https?:\/\/\S+$/i.test(url)){
+    hint.className = "hint err";
+    hint.textContent = "请输入以 http(s):// 开头的完整下载地址。";
+    return;
+  }
+  let name = url.split("?")[0].split("/").pop() || "download.bin";
+  try{ name = decodeURIComponent(name); }catch(e){}
+  await downloadAsset({name, browser_download_url:url, size:0, custom:true});
+});
+document.getElementById("pasteUrl").addEventListener("keydown", e => {
+  if(e.key === "Enter") document.getElementById("pasteGo").click();
+});
+
+
+/* 按钮涟漪 */
+document.addEventListener("click", e => {
+  const btn = e.target.closest(".btn");
+  if(!btn) return;
+  const r = document.createElement("span");
+  const rect = btn.getBoundingClientRect();
+  const size = Math.max(rect.width, rect.height);
+  r.className = "ripple";
+  r.style.width = r.style.height = size + "px";
+  r.style.left = (e.clientX - rect.left - size/2) + "px";
+  r.style.top = (e.clientY - rect.top - size/2) + "px";
+  btn.appendChild(r);
+  setTimeout(() => r.remove(), 620);
+});
+
+/* 主题切换（与 SUCL 的三套主题对应） */
+const themeBtn = document.getElementById("themeBtn");
+if(localStorage.getItem("sucl-theme") === "light") document.body.classList.add("light");
+themeBtn.addEventListener("click", () => {
+  document.body.classList.toggle("light");
+  localStorage.setItem("sucl-theme", document.body.classList.contains("light") ? "light" : "tech");
+});
+
+/* 顶栏滚动阴影 */
+const topbar = document.getElementById("topbar");
+addEventListener("scroll", () => {
+  topbar.classList.toggle("scrolled", scrollY > 12);
+}, {passive:true});
+
+/* 滚动渐入 */
+const io = new IntersectionObserver(entries => {
+  entries.forEach(en => { if(en.isIntersecting){ en.target.classList.add("in"); io.unobserve(en.target); } });
+}, {threshold:0.12});
+document.querySelectorAll(".reveal").forEach(el => io.observe(el));
+
+/* 命令面板 */
+const cmdk = document.getElementById("cmdk");
+const cmdkInput = document.getElementById("cmdkInput");
+const cmdkList = document.getElementById("cmdkList");
+const commands = [
+  {t:"下载 Windows 版", s:"download", run:() => { currentOS="win"; syncTabs(); updateCard(); location.hash="#download"; }},
+  {t:"下载 Linux 版", s:"download", run:() => { currentOS="linux"; syncTabs(); updateCard(); location.hash="#download"; }},
+  {t:"下载 macOS 版", s:"download", run:() => { currentOS="mac"; syncTabs(); updateCard(); location.hash="#download"; }},
+  {t:"查看功能", s:"features", run:() => location.hash="#features"},
+  {t:"查看更新日志", s:"changelog", run:() => location.hash="#changelog"},
+  {t:"开始使用", s:"start", run:() => location.hash="#start"},
+  {t:"切换主题", s:"theme", run:() => themeBtn.click()},
+  {t:"打开 GitHub 仓库", s:"github", run:() => window.open("https://github.com/" + REPO, "_blank", "noopener")},
+  {t:"全部版本", s:"releases", run:() => window.open("https://github.com/" + REPO + "/releases", "_blank", "noopener")}
+];
+function syncTabs(){
+  document.querySelectorAll("#osTabs button").forEach(x => x.classList.toggle("active", x.dataset.os === currentOS));
+}
+let selIdx = 0;
+function renderCmdk(q){
+  const list = commands.filter(c => !q || c.t.toLowerCase().includes(q.toLowerCase()) || c.s.includes(q.toLowerCase()));
+  selIdx = 0;
+  cmdkList.innerHTML = list.map((c,i) =>
+    `<div class="${i===0?"sel":""}" data-i="${i}">${c.t}<span>${c.s}</span></div>`
+  ).join("");
+  cmdkList.querySelectorAll("div").forEach(d => {
+    d.addEventListener("click", () => {
+      const c = commands.filter(x => !q || x.t.toLowerCase().includes(q.toLowerCase()) || x.s.includes(q.toLowerCase()))[Number(d.dataset.i)];
+      closeCmdk(); c.run();
+    });
+  });
+}
+function openCmdk(){ cmdk.classList.add("on"); cmdkInput.value=""; renderCmdk(""); cmdkInput.focus(); }
+function closeCmdk(){ cmdk.classList.remove("on"); }
+addEventListener("keydown", e => {
+  if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k"){ e.preventDefault(); cmdk.classList.contains("on") ? closeCmdk() : openCmdk(); return; }
+  if(e.key === "Escape") closeCmdk();
+  if(!cmdk.classList.contains("on")) return;
+  const items = [...cmdkList.children];
+  if(!items.length) return;
+  if(e.key === "ArrowDown"){ e.preventDefault(); items[selIdx].classList.remove("sel"); selIdx=(selIdx+1)%items.length; items[selIdx].classList.add("sel"); }
+  if(e.key === "ArrowUp"){ e.preventDefault(); items[selIdx].classList.remove("sel"); selIdx=(selIdx-1+items.length)%items.length; items[selIdx].classList.add("sel"); }
+  if(e.key === "Enter"){ e.preventDefault(); items[selIdx] && items[selIdx].click(); }
+});
+cmdkInput.addEventListener("input", e => renderCmdk(e.target.value));
+cmdk.addEventListener("click", e => { if(e.target === cmdk) closeCmdk(); });
+
+/* 启动 */
+syncTabs();
+renderMirrorSelect();
+loadReleases();
+</script>
+</body>
+</html>
