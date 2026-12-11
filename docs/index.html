@@ -618,6 +618,17 @@ body.light .cmdk-box{background:#fff}
         </div>
       </div>
       <div class="log-item">
+        <div class="log-v">v1.34.4<small>2026-12-12</small></div>
+        <div class="log-b">
+          <h4>按钮动效防抖与柔化</h4>
+          <ul>
+            <li><span class="tag t-fix">修复</span>鼠标在按钮边缘或内部图标间快速移动时，果冻回弹动画被反复打断重启、出现“抽搐/抖动”的问题；现在仅在真正按住并拖出时才取消按压，普通悬停移出不会打断回弹。</li>
+            <li><span class="tag t-opt">优化</span>按压收缩幅度与回弹过冲收敛（0.96→0.97、过冲 0.85→0.4），回弹时长更短更稳，保留 Q 弹手感但不再夸张。</li>
+            <li><span class="tag t-opt">优化</span>主启动按钮的呼吸光晕放慢、减弱，降低持续阴影重绘带来的视觉跳动与 GPU 合成开销。</li>
+          </ul>
+        </div>
+      </div>
+      <div class="log-item">
         <div class="log-v">v1.34.3<small>2026-12-12</small></div>
         <div class="log-b">
           <h4>动态壁纸与流畅度优化</h4>

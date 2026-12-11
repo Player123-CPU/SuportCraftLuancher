@@ -58,7 +58,7 @@ if sys.platform == "win32":
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.34.3"
+APP_VERSION = "1.34.4"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -6977,16 +6977,16 @@ def apply_breathing_glow(btn):
     """
     try:
         eff = QGraphicsDropShadowEffect(btn)
-        eff.setBlurRadius(16)
+        eff.setBlurRadius(18)
         c0 = QColor(PRIMARY_COLOR)
-        c0.setAlpha(110)
+        c0.setAlpha(95)
         eff.setColor(c0)
         btn.setGraphicsEffect(eff)
 
         a_blur = QPropertyAnimation(eff, b"blurRadius", btn)
-        a_blur.setStartValue(14)
-        a_blur.setEndValue(30)
-        a_blur.setDuration(1500)
+        a_blur.setStartValue(16)
+        a_blur.setEndValue(24)
+        a_blur.setDuration(2200)
         a_blur.setLoopCount(-1)
         a_blur.setEasingCurve(QEasingCurve.InOutSine)
 
@@ -6994,10 +6994,10 @@ def apply_breathing_glow(btn):
         c1 = QColor(PRIMARY_COLOR)
         c1.setAlpha(80)
         c2 = QColor(PRIMARY_COLOR)
-        c2.setAlpha(170)
+        c2.setAlpha(135)
         a_col.setStartValue(c1)
         a_col.setEndValue(c2)
-        a_col.setDuration(1500)
+        a_col.setDuration(2200)
         a_col.setLoopCount(-1)
         a_col.setEasingCurve(QEasingCurve.InOutSine)
 
@@ -7382,11 +7382,12 @@ class RippleButton(QPushButton):
         self._ripple_timer = None
         self._jelly = 1.0           # 按压缩放（1=原始大小），由弹性动画驱动
         self._jelly_anim = None
+        self._pressed = False       # 是否处于“按住”状态（用于区分悬停移出与拖出取消）
         self._ripple_enabled = True  # 普通按钮关闭涟漪，避免不同圆角的裁剪差异
         self.setAttribute(Qt.WA_Hover, True)
 
     def _animate_jelly(self, end, duration, easing):
-        """Q 弹果冻：按下轻微收缩，松开用低过冲回弹，起止更连贯。"""
+        """Q 弹果冻：按下轻微收缩，松开用低过冲回弹；避免快速进出时反复重启。"""
         try:
             if self._jelly_anim is not None:
                 self._jelly_anim.stop()
@@ -7397,6 +7398,8 @@ class RippleButton(QPushButton):
             anim.setEasingCurve(easing)
             anim.valueChanged.connect(
                 lambda v: (setattr(self, "_jelly", float(v)), self.update()))
+            anim.finished.connect(
+                lambda: (setattr(self, "_jelly", float(end)), self.update()))
             anim.start()
             self._jelly_anim = anim
         except Exception:
@@ -7404,27 +7407,31 @@ class RippleButton(QPushButton):
 
     @staticmethod
     def _soft_back():
-        # 降低 OutBack 默认 1.7015 的过冲，回弹更克制、收尾不突兀
+        # 进一步降低 OutBack 过冲（0.85→0.4），回弹更克制，避免“抽搐感”
         e = QEasingCurve(QEasingCurve.OutBack)
-        e.setOvershoot(0.85)
+        e.setOvershoot(0.4)
         return e
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
+            self._pressed = True
             if self._ripple_enabled:
                 self._start_ripple(event.position().x(), event.position().y())
-            self._animate_jelly(0.96, 80, QEasingCurve.OutQuad)
+            self._animate_jelly(0.97, 90, QEasingCurve.OutQuad)
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self._animate_jelly(1.0, 280, self._soft_back())
+            self._pressed = False
+            self._animate_jelly(1.0, 240, self._soft_back())
         super().mouseReleaseEvent(event)
 
     def leaveEvent(self, event):
-        # 按住拖出控件时也回弹，避免停在缩小状态
-        if self._jelly < 0.999:
-            self._animate_jelly(1.0, 240, self._soft_back())
+        # 仅在“按住拖出控件”时取消按压并回弹；普通悬停移出不打断正在进行的回弹，
+        # 避免鼠标在按钮边缘/子控件间移动时动画被反复重启而抖动。
+        if self._pressed:
+            self._pressed = False
+            self._animate_jelly(1.0, 200, QEasingCurve.OutCubic)
         super().leaveEvent(event)
 
     def _start_ripple(self, x, y):
