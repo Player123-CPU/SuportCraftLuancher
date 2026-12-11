@@ -1094,6 +1094,12 @@ EASING = {
     EASE_TECH: QEasingCurve.OutQuart,    # 科技微弹
     EASE_ENTER: QEasingCurve.OutBack,    # 弹性进入
 }
+# 收敛 OutBack 默认过冲，避免滑动/进入动画“冲过头再回弹”的生硬感
+for _ease_key in (EASE_LIGHT, EASE_ENTER):
+    try:
+        EASING[_ease_key].setOvershoot(0.7)
+    except Exception:
+        pass
 
 
 def easing_curve(key=EASE_STD):
@@ -2479,6 +2485,45 @@ SEARCH_CACHE_TTL = 600   # 搜索结果缓存有效期（秒）
 ICON_CACHE_DIR = CONFIG_DIR / "icons"
 
 
+def _builtin_app_icon():
+    """无外部 SUCL 资源时的内置矢量图标（渐变圆角方块 + P），保证单文件运行也有图标。"""
+    try:
+        from PySide6.QtGui import (QPainter, QLinearGradient, QFont, QPen, QBrush,
+                                   QPainterPath, QPixmap)
+        from PySide6.QtCore import QRectF
+        icon = QIcon()
+        for sz in (16, 24, 32, 48, 64, 128, 256):
+            pm = QPixmap(sz, sz)
+            pm.fill(Qt.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.Antialiasing, True)
+            r = sz * 0.24
+            grad = QLinearGradient(0, 0, sz, sz)
+            grad.setColorAt(0.0, QColor("#35E0F0"))
+            grad.setColorAt(0.55, QColor("#2B8CF0"))
+            grad.setColorAt(1.0, QColor("#5B5BF0"))
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(0, 0, sz, sz), r, r)
+            p.fillPath(path, QBrush(grad))
+            # 顶部柔光高光
+            hl = QPainterPath()
+            hl.addRoundedRect(QRectF(sz * 0.08, sz * 0.06, sz * 0.84, sz * 0.42),
+                              r * 0.8, r * 0.8)
+            p.fillPath(hl, QColor(255, 255, 255, 46))
+            # 字母 P
+            f = QFont(FONT_UI if "FONT_UI" in globals() else "Segoe UI",
+                      int(sz * 0.56), QFont.Black)
+            p.setFont(f)
+            p.setPen(QPen(QColor(255, 255, 255, 240)))
+            p.drawText(QRectF(0, sz * 0.04, sz, sz * 0.92),
+                       Qt.AlignCenter, "P")
+            p.end()
+            icon.addPixmap(pm)
+        return icon
+    except Exception:
+        return QIcon()
+
+
 def _app_icon():
     """返回程序窗口/标题栏使用的 QIcon；兼容源码目录、onefile 解包目录和 exe 同级目录。"""
     candidates = []
@@ -2498,7 +2543,8 @@ def _app_icon():
                     return icon, path
         except Exception:
             continue
-    return QIcon(), None
+    # 外部资源缺失（如只下载了 main.py 单文件）时使用内置矢量图标
+    return _builtin_app_icon(), None
 
 # ============ 存档管理（NBT 读写，跨版本兼容） ============
 GAME_MODES = [("生存", 0), ("创造", 1), ("冒险", 2), ("旁观", 3)]
@@ -6623,7 +6669,7 @@ class RippleButton(QPushButton):
         self.setAttribute(Qt.WA_Hover, True)
 
     def _animate_jelly(self, end, duration, easing):
-        """Q 弹果冻：按下快速收缩，松开用 OutBack 过冲回弹。"""
+        """Q 弹果冻：按下轻微收缩，松开用低过冲回弹，起止更连贯。"""
         try:
             if self._jelly_anim is not None:
                 self._jelly_anim.stop()
@@ -6639,22 +6685,29 @@ class RippleButton(QPushButton):
         except Exception:
             pass
 
+    @staticmethod
+    def _soft_back():
+        # 降低 OutBack 默认 1.7015 的过冲，回弹更克制、收尾不突兀
+        e = QEasingCurve(QEasingCurve.OutBack)
+        e.setOvershoot(0.85)
+        return e
+
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             if self._ripple_enabled:
                 self._start_ripple(event.position().x(), event.position().y())
-            self._animate_jelly(0.93, 90, QEasingCurve.OutQuad)
+            self._animate_jelly(0.96, 80, QEasingCurve.OutQuad)
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self._animate_jelly(1.0, 340, QEasingCurve.OutBack)
+            self._animate_jelly(1.0, 280, self._soft_back())
         super().mouseReleaseEvent(event)
 
     def leaveEvent(self, event):
         # 按住拖出控件时也回弹，避免停在缩小状态
         if self._jelly < 0.999:
-            self._animate_jelly(1.0, 260, QEasingCurve.OutBack)
+            self._animate_jelly(1.0, 240, self._soft_back())
         super().leaveEvent(event)
 
     def _start_ripple(self, x, y):
@@ -8622,7 +8675,7 @@ class PCLDownloader(QMainWindow):
 
     def _create_title_bar(self):
         bar = _TechTitleBar()
-        bar.setFixedHeight(46)
+        bar.setFixedHeight(54)
         bar.setObjectName("titleBar")
         # 柔和投影，强化悬浮玻璃条的层次（贴边最大化时关闭）
         shadow = QGraphicsDropShadowEffect(bar)
@@ -8632,28 +8685,28 @@ class PCLDownloader(QMainWindow):
         bar.setGraphicsEffect(shadow)
         bar._shadow = shadow
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(14, 0, 10, 0)
-        layout.setSpacing(8)
+        layout.setContentsMargins(18, 0, 14, 0)
+        layout.setSpacing(10)
 
-        # Logo：优先使用随程序打包的 SUCL 图标，缺失时回退为字符占位
+        # Logo：优先使用随程序打包的 SUCL 图标，缺失时回退为内置矢量图标
         logo = QLabel("◆")
-        logo.setStyleSheet(f"color: {PRIMARY_COLOR}; font-size: 15px;")
+        logo.setStyleSheet(f"color: {PRIMARY_COLOR}; font-size: 18px;")
         logo_icon, _ = _app_icon()
         if not logo_icon.isNull():
-            logo_pm = logo_icon.pixmap(QSize(20, 20))
-            logo.setPixmap(logo_pm.scaled(20, 20, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            logo_pm = logo_icon.pixmap(QSize(26, 26))
+            logo.setPixmap(logo_pm.scaled(26, 26, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         layout.addWidget(logo)
 
         title = QLabel(APP_NAME)
         title.setStyleSheet(
-            f"color: {TEXT_PRIMARY}; font-size: 13px; font-weight: 600; font-family: {FONT_UI};")
+            f"color: {TEXT_PRIMARY}; font-size: 15px; font-weight: 700; font-family: {FONT_UI};")
         layout.addWidget(title)
 
         # 版本号用等宽字体 + 主题色，像仪表盘上的读数
         ver = QLabel(f"v{APP_VERSION}")
         ver.setStyleSheet(
-            f"color: {PRIMARY_COLOR}; font-size: 11px; font-family: {FONT_MONO};"
-            f" padding: 1px 7px; border: 1px solid {PRIMARY_COLOR}; border-radius: {RADIUS_SM}px;")
+            f"color: {PRIMARY_COLOR}; font-size: 12px; font-family: {FONT_MONO};"
+            f" padding: 2px 9px; border: 1px solid {PRIMARY_COLOR}; border-radius: {RADIUS_SM}px;")
         layout.addWidget(ver)
 
         layout.addStretch()
@@ -8666,7 +8719,7 @@ class PCLDownloader(QMainWindow):
 
         def _title_button(text, tooltip):
             btn = QPushButton(text)
-            btn.setFixedSize(32, 32)
+            btn.setFixedSize(40, 40)
             btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             btn.setAutoDefault(False)
             btn.setFlat(True)
@@ -8675,8 +8728,8 @@ class PCLDownloader(QMainWindow):
             btn.setStyleSheet("QPushButton { border: none; background: transparent; }")
             return btn
 
-        base_qss = (f"QPushButton {{ color: {TEXT_SECONDARY}; border: none; font-size: 13px;"
-                    f" background: transparent; border-radius: 16px; }}")
+        base_qss = (f"QPushButton {{ color: {TEXT_SECONDARY}; border: none; font-size: 15px;"
+                    f" background: transparent; border-radius: 20px; }}")
         # 最小化
         min_btn = _title_button("—", "最小化")
         min_btn.setStyleSheet(base_qss +
@@ -8731,7 +8784,7 @@ class PCLDownloader(QMainWindow):
         self._title_floating = floating
         holder = getattr(self, "_title_holder", None)
         if holder is not None:
-            margins = (14, 12, 14, 8) if floating else (0, 0, 0, 0)
+            margins = (16, 14, 16, 10) if floating else (0, 0, 0, 0)
             holder.layout().setContentsMargins(*margins)
         bar = getattr(self, "_title_bar", None)
         if bar is not None:
@@ -8946,9 +8999,6 @@ class PCLDownloader(QMainWindow):
             (None, [("账号", "账号")]),
             (None, [("设置", "设置")]),
         ]
-        # 次要分组默认折叠，需要时一键展开
-        default_collapsed = {"版本与存档": True}
-
         for title, items in groups:
             if title is None:
                 for key, text in items:
@@ -8957,17 +9007,13 @@ class PCLDownloader(QMainWindow):
                     self.nav_buttons[key] = btn
                 continue
 
-            header = QPushButton()
-            header.setFixedHeight(26)
-            header.setCursor(QCursor(Qt.PointingHandCursor))
+            # 分组标题：静态分区标签（不再可点击折叠），子项始终平铺展开
+            header = QLabel(title)
             header.setStyleSheet(f"""
-                QPushButton {{
-                    text-align: left; padding-left: 8px; border: none;
-                    background: transparent; color: {TEXT_SECONDARY};
-                    font-size: 11px; font-weight: 700; border-radius: 8px;
-                    margin: 5px 0 1px;
+                QLabel {{
+                    color: {TEXT_SECONDARY}; font-size: 11px; font-weight: 700;
+                    padding: 13px 10px 4px; background: transparent;
                 }}
-                QPushButton:hover {{ color: {PRIMARY_COLOR}; background: {hover_bg}; }}
             """)
             body = QWidget()
             body.setStyleSheet("background:transparent;")
@@ -8979,11 +9025,8 @@ class PCLDownloader(QMainWindow):
 
             keys = [k for k, _ in items]
             self.nav_groups[title] = {"header": header, "body": body, "keys": keys}
-            collapsed = default_collapsed.get(title, False)
-            self._nav_collapsed[title] = collapsed
-            body.setVisible(not collapsed)
-            self._set_group_arrow(header, title, not collapsed)
-            header.clicked.connect(lambda _checked, t=title: self._toggle_nav_group(t))
+            self._nav_collapsed[title] = False
+            body.setVisible(True)
 
             for key, text in items:
                 btn = make_nav_btn(key, text, True)
@@ -9006,38 +9049,34 @@ class PCLDownloader(QMainWindow):
         return nav
 
     def _set_group_arrow(self, header, title, expanded):
-        header.setText(("▾  " if expanded else "▸  ") + title)
+        # 分组已改为静态小标题，不再显示折叠箭头；保留方法以兼容旧调用
+        try:
+            if isinstance(header, QLabel):
+                header.setText(title)
+            else:
+                header.setText(("▾  " if expanded else "▸  ") + title)
+        except Exception:
+            pass
 
     def _toggle_nav_group(self, title):
+        # 平铺模式下不折叠；仅确保子项可见并重新定位选中胶囊
         g = self.nav_groups.get(title)
         if not g:
             return
-        will_collapse = g["body"].isVisible()
-        g["body"].setVisible(not will_collapse)
-        self._nav_collapsed[title] = will_collapse
-        self._set_group_arrow(g["header"], title, not will_collapse)
+        g["body"].setVisible(True)
+        self._nav_collapsed[title] = False
         try:
             self._nav_content.layout().activate()
         except Exception:
             pass
-        # 组展开/折叠会改变子项位置，布局稳定后直接落位（避免动画目标过期）
         QTimer.singleShot(0, lambda: self._move_nav_pill(self.current_page, animate=False))
-        QTimer.singleShot(160, lambda: self._move_nav_pill(self.current_page, animate=False))
 
     def _expand_group_for(self, key):
-        """切到某页时自动展开它所属的分组（不折叠其他组）。"""
-        changed = False
+        """平铺模式：分组始终展开，这里仅做可见性兜底。"""
         for title, g in self.nav_groups.items():
-            if key in g["keys"] and not g["body"].isVisible():
+            if key in g["keys"]:
                 g["body"].setVisible(True)
                 self._nav_collapsed[title] = False
-                self._set_group_arrow(g["header"], title, True)
-                changed = True
-        if changed:
-            try:
-                self._nav_content.layout().activate()
-            except Exception:
-                pass
 
     def _move_nav_pill(self, key, animate=True):
         """把滑动选中胶囊移动到指定导航项；几何未就绪时只记录待定位项。"""
