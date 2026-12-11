@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit
 )
 from PySide6.QtCore import (
-    Qt, QThread, Signal, QSize, QPoint, QTimer, QUrl, Property, QRect, QRectF,
+    Qt, QThread, QObject, Signal, QSize, QPoint, QTimer, QUrl, Property, QRect, QRectF,
     QEasingCurve, QPropertyAnimation, QParallelAnimationGroup
 )
 from PySide6.QtGui import (
@@ -43,7 +43,7 @@ from PySide6.QtGui import (
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.27.1"
+APP_VERSION = "1.28.0"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -1890,6 +1890,336 @@ def md_to_plain(text):
 
 
 # ============ 下载线程 ============
+class DownloadTask:
+    """一个可暂停/可停止的下载任务（外部线程托管或下载中心自建 Worker）。"""
+
+    def __init__(self, tid, name, dest=None, kind="文件", urls=None,
+                 total=0, external=True, interrupt=None, temp_paths=None):
+        import threading
+        self.id = tid
+        self.name = name
+        self.kind = kind
+        self.dest = Path(dest) if dest else None
+        self.urls = list(urls or [])
+        self.total = int(total or 0)
+        self.done = 0
+        self.speed = 0.0
+        self.status = "queued"          # queued/downloading/paused/stopping/done/error/cancelled
+        self.error = ""
+        self.external = external
+        self.interrupt = interrupt     # 停止时用于请求外部 QThread 中断
+        self.thread = None
+        self.temp_paths = list(temp_paths or [])
+        self.cleanup_on_cancel = False
+        self.pause_event = threading.Event()
+        self.pause_event.set()         # set=运行，clear=暂停
+        self.cancel_flag = False
+        self.started_at = time.time()
+        self.finished_at = 0.0
+        self._last_bytes = 0
+        self._last_t = time.time()
+        self._last_emit = 0.0
+
+    def percent(self):
+        if self.total and self.total > 0:
+            return max(0, min(100, int(self.done * 100 / self.total)))
+        return -1
+
+
+class DownloadManager(QObject):
+    """全局下载任务总线：注册/进度/暂停/继续/停止/清理，供下载中心页与右下角入口使用。"""
+
+    task_added = Signal(str)
+    task_changed = Signal(str)
+    task_removed = Signal(str)
+    overall = Signal(int)          # 活动任务数（下载中/暂停/停止中）
+
+    def __init__(self):
+        super().__init__()
+        import threading
+        self._lock = threading.RLock()
+        self._tasks = {}
+        self._order = []
+        self._seq = 0
+
+    # ---------- 生命周期 ----------
+    def begin(self, name, dest=None, kind="文件", total=0, urls=None,
+              external=True, interrupt=None, temp_paths=None, thread=None):
+        with self._lock:
+            self._seq += 1
+            tid = f"dl{self._seq}"
+            t = DownloadTask(tid, name, dest, kind, urls, total,
+                             external, interrupt, temp_paths)
+            t.status = "downloading"
+            if thread is not None:
+                t.thread = thread
+                try:
+                    thread.finished.connect(lambda: self._on_thread_finished(tid))
+                except Exception:
+                    pass
+            self._tasks[tid] = t
+            self._order.append(tid)
+        self.task_added.emit(tid)
+        self._emit_overall()
+        return tid
+
+    def report(self, tid, done=None, total=None, speed=None, status=None, error=None):
+        with self._lock:
+            t = self._tasks.get(tid)
+            if t is None:
+                return
+            if done is not None:
+                now = time.time()
+                if done >= t._last_bytes:
+                    dt = now - t._last_t
+                    # 采样间隔过短（首帧/突发）不计算速度，避免出现离谱的 GB/s
+                    if dt >= 0.05:
+                        t.speed = (done - t._last_bytes) / dt
+                        t._last_bytes = done
+                        t._last_t = now
+                t.done = done
+            if total is not None and total > 0:
+                t.total = total
+            if speed is not None:
+                t.speed = speed
+            if status:
+                t.status = status
+            if error is not None:
+                t.error = error
+            now = time.time()
+            force = status in ("done", "error", "cancelled", "paused", "stopping")
+            if force or now - t._last_emit >= 0.12:
+                t._last_emit = now
+                self.task_changed.emit(tid)
+
+    def finish(self, tid, ok, msg=""):
+        with self._lock:
+            t = self._tasks.get(tid)
+            if t is None or t.status in ("done", "error", "cancelled"):
+                return
+            t.finished_at = time.time()
+            if not ok:
+                if t.cancel_flag or t.status == "stopping":
+                    t.status = "cancelled"
+                    if t.cleanup_on_cancel:
+                        self._cleanup_temp(t)
+                else:
+                    t.status = "error"
+                    t.error = msg or "下载失败"
+            else:
+                t.status = "done"
+                t.speed = 0.0
+        self.task_changed.emit(tid)
+        self._emit_overall()
+
+    def _on_thread_finished(self, tid):
+        """外部 QThread 结束的兜底：若任务仍未收尾，按取消/中断处理。"""
+        with self._lock:
+            t = self._tasks.get(tid)
+            if t is None or t.status in ("done", "error", "cancelled"):
+                return
+            cancelled = t.cancel_flag or t.status == "stopping"
+        self.finish(tid, not cancelled, "已停止" if cancelled else "下载中断")
+
+    # ---------- 控制 ----------
+    def check(self, tid, extra=None):
+        """传给底层下载的 cancel_check：暂停时阻塞，停止/外部中断时返回 True。"""
+        with self._lock:
+            t = self._tasks.get(tid)
+        if t is None:
+            return bool(extra and extra())
+        while not t.cancel_flag and not t.pause_event.is_set():
+            if t.pause_event.wait(0.2):
+                break
+            if extra and extra():
+                t.cancel_flag = True
+                t.pause_event.set()
+                return True
+        return bool(t.cancel_flag or (extra and extra()))
+
+    def is_cancelled(self, tid):
+        with self._lock:
+            t = self._tasks.get(tid)
+            return bool(t and t.cancel_flag)
+
+    def pause(self, tid):
+        with self._lock:
+            t = self._tasks.get(tid)
+            if not t or t.status not in ("downloading", "queued"):
+                return
+            t.status = "paused"
+            t.pause_event.clear()
+        self.task_changed.emit(tid)
+        self._emit_overall()
+
+    def resume(self, tid):
+        with self._lock:
+            t = self._tasks.get(tid)
+            if not t or t.status != "paused":
+                return
+            t.status = "downloading"
+            t.pause_event.set()
+            t._last_t = time.time()
+        self.task_changed.emit(tid)
+        self._emit_overall()
+
+    def cancel(self, tid):
+        """停止：请求中断、解除暂停阻塞，并在下载线程退出后删除已下载的临时分片。"""
+        with self._lock:
+            t = self._tasks.get(tid)
+            if not t or t.status in ("done", "error", "cancelled"):
+                return
+            t.status = "stopping"
+            t.cancel_flag = True
+            t.cleanup_on_cancel = True
+            t.pause_event.set()
+            interrupt = t.interrupt
+            thread = t.thread
+        try:
+            if interrupt:
+                interrupt()
+        except Exception:
+            pass
+        try:
+            if thread is not None and thread.isRunning():
+                thread.requestInterruption()
+        except Exception:
+            pass
+        self.task_changed.emit(tid)
+        self._emit_overall()
+
+    def remove(self, tid):
+        with self._lock:
+            t = self._tasks.get(tid)
+            if t is None or t.status in ("downloading", "paused", "stopping", "queued"):
+                return False
+            self._tasks.pop(tid, None)
+            if tid in self._order:
+                self._order.remove(tid)
+        self.task_removed.emit(tid)
+        self._emit_overall()
+        return True
+
+    def clear_finished(self):
+        with self._lock:
+            dead = [tid for tid in self._order
+                    if self._tasks[tid].status in ("done", "error", "cancelled")]
+            for tid in dead:
+                self._tasks.pop(tid, None)
+                self._order.remove(tid)
+        for tid in dead:
+            self.task_removed.emit(tid)
+        self._emit_overall()
+
+    def _cleanup_temp(self, t):
+        """删除 .part 单文件临时块与 .parts 分片目录（停止下载时清理已下载内容）。"""
+        import shutil
+        paths = list(t.temp_paths)
+        if t.dest is not None:
+            d = Path(t.dest)
+            paths.append(d.with_name(d.name + ".part"))
+            paths.append(d.with_name(d.name + ".parts"))
+        for p in paths:
+            try:
+                p = Path(p)
+                if p.is_dir():
+                    shutil.rmtree(p, ignore_errors=True)
+                elif p.exists():
+                    p.unlink()
+            except Exception:
+                pass
+
+    # ---------- 查询 ----------
+    def tasks(self):
+        with self._lock:
+            return [self._tasks[tid] for tid in self._order if tid in self._tasks]
+
+    def get(self, tid):
+        with self._lock:
+            return self._tasks.get(tid)
+
+    def active_count(self):
+        with self._lock:
+            return sum(1 for t in self._tasks.values()
+                       if t.status in ("downloading", "paused", "stopping", "queued"))
+
+    def _emit_overall(self):
+        try:
+            self.overall.emit(self.active_count())
+        except Exception:
+            pass
+
+    # ---------- 下载中心自建任务 ----------
+    def start_url(self, url, name=None, dest=None, kind="自定义文件"):
+        url = (url or "").strip()
+        if not url:
+            return None
+        if dest is None:
+            fname = name or url.split("?")[0].rstrip("/").split("/")[-1] or "download.bin"
+            dl_dir = Path.home() / "Downloads" / "PCLDownloader"
+            try:
+                dl_dir.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                dl_dir = Path(CONFIG_DIR) / "downloads"
+                dl_dir.mkdir(parents=True, exist_ok=True)
+            dest = dl_dir / fname
+        dest = Path(dest)
+        tid = self.begin(name or dest.name, dest=dest, kind=kind,
+                         urls=[url], external=False)
+        worker = DownloadWorker(tid, [url], dest)
+        with self._lock:
+            self._tasks[tid].thread = worker
+        worker.start()
+        return tid
+
+
+_DM = None
+
+
+def download_manager():
+    global _DM
+    if _DM is None:
+        import threading as _th
+        with _th.Lock():
+            if _DM is None:
+                _DM = DownloadManager()
+    return _DM
+
+
+class DownloadWorker(QThread):
+    """下载中心发起的单文件下载：走统一高速引擎，支持暂停/停止/续传。"""
+
+    def __init__(self, tid, urls, dest, headers=None):
+        super().__init__()
+        self.tid = tid
+        self.urls = urls
+        self.dest = dest
+        self.headers = headers or {"User-Agent": "PCLDownloader/1.0"}
+
+    def run(self):
+        dm = download_manager()
+
+        def _cb(done, total):
+            dm.report(self.tid, done=done, total=total)
+
+        try:
+            ok = fast_download(
+                self.urls, self.dest, headers=self.headers, timeout=120,
+                on_progress=_cb,
+                cancel_check=lambda: dm.check(self.tid))
+        except Exception as e:
+            dm.finish(self.tid, False, friendly_error(e, "下载失败"))
+            return
+
+        if dm.is_cancelled(self.tid):
+            dm.finish(self.tid, False, "已停止")
+            return
+        if ok:
+            dm.finish(self.tid, True, "下载完成")
+        else:
+            dm.finish(self.tid, False, "下载失败（网络受限，可重试）")
+
+
 class DownloadThread(QThread):
     progress = Signal(int, str)  # percent, speed_text
     finished = Signal(str, bool, str)  # save_path, success, message
@@ -1906,7 +2236,12 @@ class DownloadThread(QThread):
             self.finished.emit(dest, True, "已存在，跳过")
             return
 
+        dm = download_manager()
+        tid = dm.begin(Path(dest).name, dest=dest, kind="文件",
+                       interrupt=lambda: self.requestInterruption(), thread=self)
+
         def _progress(got, total):
+            dm.report(tid, done=got, total=total)
             if total and total > 0:
                 pct = int(got * 100 / total)
                 self.progress.emit(pct, f"{(got / 1024 / 1024):.1f}/{(total / 1024 / 1024):.1f}MB")
@@ -1916,10 +2251,16 @@ class DownloadThread(QThread):
         ok = fast_download(
             [self.url], dest, headers=headers, timeout=60,
             on_progress=_progress,
-            cancel_check=lambda: self.isInterruptionRequested())
+            cancel_check=lambda: dm.check(tid, extra=self.isInterruptionRequested))
+        if dm.is_cancelled(tid):
+            dm.finish(tid, False, "已停止")
+            self.finished.emit(dest, False, "已停止")
+            return
         if ok:
+            dm.finish(tid, True, "下载完成")
             self.finished.emit(dest, True, "下载完成")
         else:
+            dm.finish(tid, False, "下载失败（网络受限，可重试）")
             self.finished.emit(dest, False, "下载失败（网络受限，可重试）")
 
 
@@ -4288,7 +4629,12 @@ class JavaSetupThread(QThread):
             is_tar = not IS_WIN
             archive = RUNTIME_DIR / ("jdk.tar.gz" if is_tar else "jdk.zip")
 
+            dm = download_manager()
+            tid = dm.begin("Java 运行环境", dest=archive, kind="Java",
+                           interrupt=self.request_cancel, thread=self)
+
             def _cb(done_bytes, total_bytes):
+                dm.report(tid, done=done_bytes, total=total_bytes)
                 pct = int(done_bytes * 100 / total_bytes) if total_bytes else 0
                 self.progress.emit("正在下载 Java 运行环境…", max(0, min(100, pct)))
 
@@ -4296,12 +4642,18 @@ class JavaSetupThread(QThread):
             ok = fast_download(
                 JAVA_DOWNLOAD_URLS, archive,
                 timeout=120, on_progress=_cb,
-                cancel_check=lambda: self._cancel or self.isInterruptionRequested(),
+                cancel_check=lambda: dm.check(
+                    tid, extra=lambda: self._cancel or self.isInterruptionRequested()),
                 segments=8, size_hint=0,
             )
+            if dm.is_cancelled(tid) or self._cancel or self.isInterruptionRequested():
+                dm.finish(tid, False, "已停止")
+                return
             if not ok:
+                dm.finish(tid, False, "Java 下载失败")
                 self.failed.emit("Java 自动下载失败：网络不可用或全部源速度过低，请检查网络后重试")
                 return
+            dm.finish(tid, True, "Java 下载完成")
 
             self.progress.emit("正在解压 Java 运行环境…", 100)
             if is_tar:
@@ -4487,7 +4839,12 @@ class UpdateDownloadThread(QThread):
             except Exception:
                 pass
 
+            dm = download_manager()
+            tid = dm.begin("新版本更新包", dest=dest, kind="更新",
+                           interrupt=lambda: self.requestInterruption(), thread=self)
+
             def _cb(done_bytes, total_bytes):
+                dm.report(tid, done=done_bytes, total=total_bytes)
                 pct = int(done_bytes * 100 / total_bytes) if total_bytes else 0
                 self.progress.emit("正在下载新版本…", max(0, min(100, pct)))
 
@@ -4501,10 +4858,16 @@ class UpdateDownloadThread(QThread):
                 urls = [self.url]
             ok = fast_download(urls, dest, timeout=120,
                                on_progress=_cb,
-                               cancel_check=lambda: self.isInterruptionRequested())
+                               cancel_check=lambda: dm.check(
+                                   tid, extra=self.isInterruptionRequested))
+            if dm.is_cancelled(tid) or self.isInterruptionRequested():
+                dm.finish(tid, False, "已停止")
+                return
             if not ok:
+                dm.finish(tid, False, "更新包下载失败")
                 self.failed.emit("新版下载失败，请检查网络后重试")
                 return
+            dm.finish(tid, True, "更新包下载完成")
             if not dest.exists() or dest.stat().st_size < 1_000_000:
                 self.failed.emit("下载文件不完整，请重试")
                 return
@@ -7179,6 +7542,7 @@ class PCLDownloader(QMainWindow):
             ("整合包", "整合包"),
             ("存档", "存档管理"),
             ("备份", "实例备份"),
+            ("下载", "下载中心"),
             ("截图", "截图管理"),
             ("版本管理", "版本管理"),
             ("账号", "账号"),
@@ -7483,6 +7847,37 @@ class PCLDownloader(QMainWindow):
         self.download_progress_bar.setFormat("")
         layout.addWidget(self.download_progress_bar)
 
+        # 右下角：下载中心入口（有任务时显示进行中数量）
+        self.download_center_btn = QPushButton("下载中心")
+        self.download_center_btn.setFixedHeight(26)
+        self.download_center_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.download_center_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {glass_btn_bg()};
+                color: {TEXT_PRIMARY};
+                border: 1px solid {glass_btn_border()};
+                border-radius: 8px;
+                padding: 0 12px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                background: {glass_btn_hover_bg()};
+                border: 1px solid {PRIMARY_COLOR};
+                color: {PRIMARY_COLOR};
+            }}
+        """)
+        self.download_center_btn.clicked.connect(lambda: self._switch_page("下载"))
+        layout.addWidget(self.download_center_btn)
+        try:
+            self.dm = download_manager()
+            self.dm.overall.connect(lambda _n: self._update_download_entry())
+            self.dm.task_changed.connect(lambda _id: self._update_download_entry())
+            self.dm.task_added.connect(lambda _id: self._update_download_entry())
+            self.dm.task_removed.connect(lambda _id: self._update_download_entry())
+        except Exception:
+            self.dm = None
+
         # 打开官方启动器按钮
         official_btn = QPushButton("打开官方启动器")
         official_btn.setFixedHeight(26)
@@ -7759,7 +8154,7 @@ class PCLDownloader(QMainWindow):
         try:
             if not hasattr(self, "toolbar"):
                 return
-            if page in ("设置", "存档", "账号", "启动", "截图", "版本管理"):
+            if page in ("设置", "存档", "账号", "启动", "截图", "版本管理", "备份", "下载"):
                 self.toolbar.hide()
                 return
             self.toolbar.show()
@@ -7799,6 +8194,11 @@ class PCLDownloader(QMainWindow):
             self._show_backups()
             return
 
+        # 下载中心
+        if page == "下载":
+            self._show_downloads()
+            return
+
         # 截图管理页
         if page == "截图":
             self._show_screenshots()
@@ -7826,6 +8226,406 @@ class PCLDownloader(QMainWindow):
 
         # 其他资源页
         self._do_search()
+
+    # ================= 下载中心 =================
+    _DL_STATUS_TEXT = {
+        "queued": "等待中", "downloading": "下载中", "paused": "已暂停",
+        "stopping": "正在停止…", "done": "已完成", "error": "下载失败",
+        "cancelled": "已停止",
+    }
+
+    def _update_download_entry(self):
+        """右下角下载入口：有活动任务时显示数量并高亮。"""
+        btn = getattr(self, "download_center_btn", None)
+        if btn is None:
+            return
+        n = 0
+        try:
+            n = self.dm.active_count() if getattr(self, "dm", None) else 0
+        except Exception:
+            n = 0
+        if n > 0:
+            btn.setText(f"下载中 {n}")
+            btn.setStyleSheet(f"""
+                QPushButton {{
+                    background: {primary_glass_bg()};
+                    color: {PRIMARY_COLOR};
+                    border: 1px solid {primary_glass_border()};
+                    border-radius: 8px; padding: 0 12px;
+                    font-size: 11px; font-weight: 700;
+                }}
+                QPushButton:hover {{ background: {glass_btn_hover_bg()}; }}
+            """)
+        else:
+            btn.setText("下载中心")
+            btn.setStyleSheet(f"""
+                QPushButton {{
+                    background: {glass_btn_bg()};
+                    color: {TEXT_PRIMARY};
+                    border: 1px solid {glass_btn_border()};
+                    border-radius: 8px; padding: 0 12px;
+                    font-size: 11px; font-weight: 600;
+                }}
+                QPushButton:hover {{
+                    background: {glass_btn_hover_bg()};
+                    border: 1px solid {PRIMARY_COLOR}; color: {PRIMARY_COLOR};
+                }}
+            """)
+
+    @staticmethod
+    def _dl_fmt_bytes(n):
+        try:
+            n = float(n or 0)
+        except Exception:
+            return "0 B"
+        for unit in ("B", "KB", "MB", "GB"):
+            if n < 1024 or unit == "GB":
+                return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+            n /= 1024.0
+        return f"{n:.1f} GB"
+
+    def _show_downloads(self):
+        self._clear_results()
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(22, 18, 22, 18)
+        outer.setSpacing(14)
+
+        title = QLabel("下载中心")
+        title.setStyleSheet(f"font-size:22px;font-weight:800;color:{TEXT_PRIMARY};")
+        outer.addWidget(title)
+        sub = QLabel("暂停会保留已下载部分并在继续时断点续传；停止会删除该任务已下载的临时文件。")
+        sub.setStyleSheet(f"font-size:12px;color:{TEXT_SECONDARY};")
+        sub.setWordWrap(True)
+        outer.addWidget(sub)
+
+        # 工具行
+        tools = QHBoxLayout()
+        tools.setSpacing(8)
+        self._dl_pause_all_btn = QPushButton("全部暂停")
+        self._dl_resume_all_btn = QPushButton("全部继续")
+        self._dl_clear_btn = QPushButton("清除已完成")
+        for b in (self._dl_pause_all_btn, self._dl_resume_all_btn, self._dl_clear_btn):
+            b.setFixedHeight(30)
+            b.setCursor(QCursor(Qt.PointingHandCursor))
+            b.setStyleSheet(f"""
+                QPushButton {{
+                    background: {glass_btn_bg()}; color: {TEXT_PRIMARY};
+                    border:1px solid {glass_btn_border()}; border-radius:8px;
+                    padding:0 14px; font-size:12px; font-weight:600;
+                }}
+                QPushButton:hover {{ background:{glass_btn_hover_bg()}; border:1px solid {PRIMARY_COLOR}; color:{PRIMARY_COLOR}; }}
+                QPushButton:disabled {{ color:{TEXT_SECONDARY}; border-color:{BORDER_COLOR}; }}
+            """)
+            tools.addWidget(b)
+        tools.addStretch()
+        outer.addLayout(tools)
+        self._dl_pause_all_btn.clicked.connect(self._dl_pause_all)
+        self._dl_resume_all_btn.clicked.connect(self._dl_resume_all)
+        self._dl_clear_btn.clicked.connect(self._dl_clear_finished)
+
+        # 新建链接下载
+        new_card = QFrame()
+        new_card.setStyleSheet(f"""
+            QFrame {{ background:{soft_surface_bg()}; border:1px solid {glass_btn_border()};
+                     border-radius:{RADIUS_MD}px; }}
+        """)
+        nc = QHBoxLayout(new_card)
+        nc.setContentsMargins(12, 10, 12, 10)
+        nc.setSpacing(8)
+        self._dl_url_edit = QLineEdit()
+        self._dl_url_edit.setPlaceholderText("粘贴文件直链（https://…），回车或点“开始下载”")
+        self._dl_url_edit.setFixedHeight(32)
+        self._dl_url_edit.setStyleSheet(f"""
+            QLineEdit {{
+                background: rgba(0,0,0,0.10); color:{TEXT_PRIMARY};
+                border:1px solid {glass_btn_border()}; border-radius:8px;
+                padding:0 12px; font-size:12px;
+            }}
+            QLineEdit:focus {{ border:1px solid {PRIMARY_COLOR}; }}
+        """)
+        self._dl_url_edit.returnPressed.connect(self._dl_start_url)
+        nc.addWidget(self._dl_url_edit, 1)
+        start_btn = QPushButton("开始下载")
+        start_btn.setFixedHeight(32)
+        start_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        start_btn.setStyleSheet(f"""
+            QPushButton {{
+                background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {PRIMARY_HOVER},stop:1 {PRIMARY_COLOR});
+                color:white; border:1px solid {primary_glass_border()};
+                border-radius:8px; padding:0 18px; font-size:12px; font-weight:700;
+            }}
+            QPushButton:hover {{ background:{PRIMARY_HOVER}; }}
+        """)
+        start_btn.clicked.connect(self._dl_start_url)
+        nc.addWidget(start_btn)
+        outer.addWidget(new_card)
+
+        # 任务列表（滚动）
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self._dl_list_host = QWidget()
+        self._dl_list_host.setStyleSheet("background: transparent;")
+        self._dl_list_layout = QVBoxLayout(self._dl_list_host)
+        self._dl_list_layout.setContentsMargins(2, 2, 6, 2)
+        self._dl_list_layout.setSpacing(10)
+        self._dl_list_layout.addStretch()
+        scroll.setWidget(self._dl_list_host)
+        outer.addWidget(scroll, 1)
+
+        self.results_layout.addWidget(page)
+        self._dl_cards = {}
+        self._dl_refresh_list()
+
+        # 信号只连接一次（receiver 是主窗口，避免重复连接）
+        if not getattr(self, "_dl_signals_connected", False) and getattr(self, "dm", None):
+            self._dl_signals_connected = True
+            self.dm.task_added.connect(lambda _i: self._dl_refresh_list())
+            self.dm.task_removed.connect(lambda _i: self._dl_refresh_list())
+            self.dm.task_changed.connect(self._dl_on_changed)
+
+    def _dl_on_changed(self, tid):
+        # 页面未构建时忽略；卡片存在则局部刷新，否则重建
+        if not hasattr(self, "_dl_cards"):
+            return
+        if tid in self._dl_cards:
+            self._dl_update_card(tid)
+        else:
+            self._dl_refresh_list()
+
+    def _dl_clear_layout(self):
+        while self._dl_list_layout.count():
+            item = self._dl_list_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._dl_cards = {}
+
+    def _dl_refresh_list(self):
+        if not hasattr(self, "_dl_list_layout") or not getattr(self, "dm", None):
+            return
+        self._dl_clear_layout()
+        tasks = self.dm.tasks()
+        if not tasks:
+            empty = QLabel("暂无下载任务\n\n在上方粘贴链接，或在下载模组 / 更新 / Java 时，任务会出现在这里。")
+            empty.setAlignment(Qt.AlignCenter)
+            empty.setStyleSheet(f"color:{TEXT_SECONDARY};font-size:13px;line-height:1.8;")
+            self._dl_list_layout.addWidget(empty)
+            self._dl_list_layout.addStretch()
+            self._dl_update_tool_buttons()
+            return
+
+        for t in tasks:
+            self._dl_build_card(t)
+        self._dl_list_layout.addStretch()
+        self._dl_update_tool_buttons()
+
+    def _dl_update_tool_buttons(self):
+        if not hasattr(self, "_dl_pause_all_btn"):
+            return
+        active = [t for t in self.dm.tasks() if t.status in ("downloading", "paused", "queued")]
+        paused = [t for t in active if t.status == "paused"]
+        running = [t for t in active if t.status != "paused"]
+        self._dl_pause_all_btn.setEnabled(bool(running))
+        self._dl_resume_all_btn.setEnabled(bool(paused))
+        self._dl_clear_btn.setEnabled(
+            any(t.status in ("done", "error", "cancelled") for t in self.dm.tasks()))
+
+    def _dl_build_card(self, t):
+        card = QFrame()
+        card.setStyleSheet(f"""
+            QFrame {{
+                background:{soft_surface_bg()};
+                border:1px solid {glass_btn_border()};
+                border-radius:{RADIUS_MD}px;
+            }}
+        """)
+        h = QHBoxLayout(card)
+        h.setContentsMargins(14, 12, 14, 12)
+        h.setSpacing(14)
+
+        info = QVBoxLayout()
+        info.setSpacing(6)
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+        name = QLabel(t.name)
+        name.setStyleSheet(f"font-size:13px;font-weight:700;color:{TEXT_PRIMARY};")
+        name.setMaximumWidth(360)
+        name.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        kind = QLabel(t.kind or "文件")
+        kind.setStyleSheet(f"""
+            color:{TEXT_PRIMARY}; background:rgba(128,128,128,0.16);
+            border:1px solid {glass_btn_border()}; border-radius:6px;
+            padding:1px 8px; font-size:10px; font-weight:600;
+        """)
+        status = QLabel("")
+        status.setStyleSheet(f"font-size:11px;color:{TEXT_SECONDARY};")
+        row1.addWidget(name)
+        row1.addWidget(kind)
+        row1.addStretch()
+        row1.addWidget(status)
+        info.addLayout(row1)
+
+        bar = QProgressBar()
+        bar.setFixedHeight(10)
+        bar.setTextVisible(False)
+        bar.setStyleSheet(f"""
+            QProgressBar {{ background:rgba(0,0,0,0.10); border:none; border-radius:5px; }}
+            QProgressBar::chunk {{
+                background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 {PRIMARY_COLOR},stop:1 {PRIMARY_HOVER});
+                border-radius:5px;
+            }}
+        """)
+        info.addWidget(bar)
+
+        meta = QLabel("")
+        meta.setStyleSheet(f"font-size:11px;color:{TEXT_SECONDARY};")
+        info.addWidget(meta)
+        h.addLayout(info, 1)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(6)
+        pause_btn = self._dl_small_btn("暂停")
+        stop_btn = self._dl_small_btn("停止")
+        open_btn = self._dl_small_btn("目录")
+        remove_btn = self._dl_small_btn("移除")
+        for b in (pause_btn, stop_btn, open_btn, remove_btn):
+            btns.addWidget(b)
+        h.addLayout(btns)
+
+        self._dl_list_layout.addWidget(card)
+        self._dl_cards[t.id] = {
+            "frame": card, "name": name, "status": status, "bar": bar,
+            "meta": meta, "pause": pause_btn, "stop": stop_btn,
+            "open": open_btn, "remove": remove_btn,
+        }
+        pause_btn.clicked.connect(lambda _=False, tid=t.id: self._dl_toggle_pause(tid))
+        stop_btn.clicked.connect(lambda _=False, tid=t.id: self._dl_stop(tid))
+        open_btn.clicked.connect(lambda _=False, tid=t.id: self._dl_open_dir(tid))
+        remove_btn.clicked.connect(lambda _=False, tid=t.id: self._dl_remove(tid))
+        self._dl_update_card(t.id)
+
+    def _dl_small_btn(self, text):
+        b = QPushButton(text)
+        b.setFixedHeight(28)
+        b.setCursor(QCursor(Qt.PointingHandCursor))
+        b.setStyleSheet(f"""
+            QPushButton {{
+                background:{glass_btn_bg()}; color:{TEXT_PRIMARY};
+                border:1px solid {glass_btn_border()}; border-radius:7px;
+                padding:0 12px; font-size:11px; font-weight:600;
+            }}
+            QPushButton:hover {{ background:{glass_btn_hover_bg()}; border:1px solid {PRIMARY_COLOR}; color:{PRIMARY_COLOR}; }}
+            QPushButton:disabled {{ color:{TEXT_SECONDARY}; border-color:{BORDER_COLOR}; }}
+        """)
+        return b
+
+    def _dl_update_card(self, tid):
+        c = self._dl_cards.get(tid)
+        t = self.dm.get(tid) if getattr(self, "dm", None) else None
+        if not c or not t:
+            return
+        st = t.status
+        c["status"].setText(self._DL_STATUS_TEXT.get(st, st))
+        pct = t.percent()
+        if pct < 0 and st in ("downloading", "queued", "stopping"):
+            c["bar"].setRange(0, 0)
+        else:
+            c["bar"].setRange(0, 100)
+            c["bar"].setValue(max(0, pct))
+
+        state_key = "run" if st in ("downloading", "queued", "stopping", "paused") else st
+        if c.get("bar_state") != state_key:
+            c["bar_state"] = state_key
+            if state_key == "error":
+                chunk = "#E5484D"
+            elif state_key == "cancelled":
+                chunk = "#8A8F98"
+            elif state_key == "done":
+                chunk = PRIMARY_COLOR
+            else:
+                chunk = (f"qlineargradient(x1:0,y1:0,x2:1,y2:0,"
+                         f"stop:0 {PRIMARY_COLOR},stop:1 {PRIMARY_HOVER})")
+            c["bar"].setStyleSheet(f"""
+                QProgressBar {{ background:rgba(0,0,0,0.10); border:none; border-radius:5px; }}
+                QProgressBar::chunk {{ background:{chunk}; border-radius:5px; }}
+            """)
+
+        if t.total > 0:
+            size_txt = f"{self._dl_fmt_bytes(t.done)} / {self._dl_fmt_bytes(t.total)}"
+        else:
+            size_txt = self._dl_fmt_bytes(t.done)
+        if st == "downloading" and t.speed > 0:
+            meta = f"{size_txt} · {self._dl_fmt_bytes(t.speed)}/s"
+        elif st == "error" and t.error:
+            meta = f"{size_txt} · {t.error}"
+        elif st == "done":
+            meta = f"{size_txt} · 已完成"
+        else:
+            meta = size_txt
+        c["meta"].setText(meta)
+
+        active = st in ("downloading", "paused", "queued")
+        c["pause"].setEnabled(active)
+        c["pause"].setText("继续" if st == "paused" else "暂停")
+        c["stop"].setEnabled(st in ("downloading", "paused", "queued", "stopping"))
+        c["stop"].setText("停止中" if st == "stopping" else "停止")
+        c["open"].setEnabled(t.dest is not None)
+        c["remove"].setEnabled(st in ("done", "error", "cancelled"))
+        self._dl_update_tool_buttons()
+
+    def _dl_toggle_pause(self, tid):
+        t = self.dm.get(tid)
+        if not t:
+            return
+        if t.status == "paused":
+            self.dm.resume(tid)
+        else:
+            self.dm.pause(tid)
+
+    def _dl_stop(self, tid):
+        # 停止 = 中断下载并删除已下载的 .part/.parts 临时文件
+        self.dm.cancel(tid)
+
+    def _dl_remove(self, tid):
+        self.dm.remove(tid)
+
+    def _dl_open_dir(self, tid):
+        t = self.dm.get(tid)
+        if not t or t.dest is None:
+            return
+        try:
+            d = Path(t.dest).parent
+            d.mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(d)))
+        except Exception:
+            pass
+
+    def _dl_pause_all(self):
+        for t in self.dm.tasks():
+            if t.status in ("downloading", "queued"):
+                self.dm.pause(t.id)
+
+    def _dl_resume_all(self):
+        for t in self.dm.tasks():
+            if t.status == "paused":
+                self.dm.resume(t.id)
+
+    def _dl_clear_finished(self):
+        self.dm.clear_finished()
+
+    def _dl_start_url(self):
+        if not hasattr(self, "_dl_url_edit"):
+            return
+        url = self._dl_url_edit.text().strip()
+        if not url:
+            return
+        tid = self.dm.start_url(url)
+        if tid:
+            self._dl_url_edit.clear()
+            self._dl_refresh_list()
 
     def _stop_thread(self, name, wait_ms=0):
         """安全停掉并"退休"指定线程（默认不阻塞等待）：
@@ -10949,6 +11749,7 @@ class PCLDownloader(QMainWindow):
             "整合包": "modpack 整合包",
             "存档": "save 存档 世界 备份",
             "备份": "backup snapshot 备份 快照 恢复 回滚 迁移 时间机器",
+            "下载": "download 下载中心 暂停 继续 停止 进度 任务 断点续传",
             "截图": "screenshot 截图 相册",
             "版本管理": "instance 实例 版本管理",
             "账号": "account login 登录 微软 离线",
@@ -10957,7 +11758,7 @@ class PCLDownloader(QMainWindow):
         pages = [
             ("启动", "启动器"), ("游戏版本", "游戏版本"), ("MOD", "MOD"),
             ("光影", "光影"), ("材质包", "材质包"), ("整合包", "整合包"),
-            ("存档", "存档管理"), ("备份", "实例备份"), ("截图", "截图管理"), ("版本管理", "版本管理"),
+            ("存档", "存档管理"), ("备份", "实例备份"), ("下载", "下载中心"), ("截图", "截图管理"), ("版本管理", "版本管理"),
             ("账号", "账号"), ("设置", "设置"),
         ]
         acts = []
