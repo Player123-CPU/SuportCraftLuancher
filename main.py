@@ -43,7 +43,7 @@ from PySide6.QtGui import (
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.29.1"
+APP_VERSION = "1.29.2"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -5904,6 +5904,7 @@ class _BgWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._pix = QPixmap()
+        self._lum = None
         self._t = 0.0
         self._aurora_timer = QTimer(self)
         self._aurora_timer.setInterval(50)
@@ -5925,14 +5926,21 @@ class _BgWidget(QWidget):
         # 记录背景平均亮度，供按钮/文字对比度自适应（无图时置空，回退主题）
         try:
             global _BG_LUM
-            _BG_LUM = self._luminance() if not self._pix.isNull() else None
+            self._lum = self._luminance() if not self._pix.isNull() else None
+            _BG_LUM = self._lum
         except Exception:
+            self._lum = None
             _BG_LUM = None
         self.update()
         self._sync_aurora()
 
-    def refresh(self):
-        self._reload()
+    def refresh(self, reload_image=True):
+        # 透明度/填充方式/压暗等纯绘制参数变化时，只需重绘，不必重新解码图片
+        if reload_image:
+            self._reload()
+        else:
+            self.update()
+            self._sync_aurora()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -6011,6 +6019,8 @@ class _BgWidget(QWidget):
         if self._pix.isNull():
             painter.fillRect(self.rect(), QColor(BG_COLOR))
         else:
+            # 先铺不透明底色，保证 contain 留白区域与窗口底色一致（不被图片透明度影响）
+            painter.fillRect(self.rect(), QColor(BG_COLOR))
             opacity = float(CONFIG.get("bg_opacity", 0.35) or 0.35)
             opacity = max(0.1, min(1.0, opacity))
             mode = str(CONFIG.get("bg_mode", "cover") or "cover")
@@ -6030,7 +6040,8 @@ class _BgWidget(QWidget):
                 painter.drawPixmap(x, y, scaled)
             painter.setOpacity(1.0)
             # 自适应遮罩：亮背景叠黑、暗背景叠一层弱白，保证磨砂面板上文字可读
-            lum = self._luminance()
+            # 亮度在加载时采样并缓存，避免每次重绘都缩放+逐像素统计
+            lum = self._lum if self._lum is not None else 128
             if lum > 150:
                 dark_a = int(255 * min(0.5, 0.18 + (lum - 150) / 255 * 0.22))
                 painter.fillRect(self.rect(), QColor(0, 0, 0, dark_a))
@@ -11647,8 +11658,12 @@ class PCLDownloader(QMainWindow):
                 CONFIG[key] = cast(combo.currentData())
                 save_config()
                 if str(key).startswith("bg_"):
-                    self._bg_widget.refresh()
-                    self._refresh_panel_style()
+                    # 透明度/填充/压暗只影响绘制，不重新解码图片；其余 bg_ 项才需重载
+                    if key in ("bg_opacity", "bg_mode", "bg_scrim"):
+                        self._bg_widget.refresh(reload_image=False)
+                    else:
+                        self._bg_widget.refresh()
+                        self._refresh_panel_style()
             except Exception:
                 pass
 
@@ -11828,7 +11843,7 @@ class PCLDownloader(QMainWindow):
         bg_lb.setFixedWidth(92)
         bg_lb.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY};")
         bg_row.addWidget(bg_lb)
-        bg_path = QLabel(Path(CONFIG["bg_image"]).name if CONFIG.get("bg_image") else "未选择")
+        bg_path = QLabel(CONFIG.get("bg_image_name") or (Path(CONFIG["bg_image"]).name if CONFIG.get("bg_image") else "未选择"))
         bg_path.setStyleSheet(f"font-size: 12px; color: {TEXT_SECONDARY};")
         bg_row.addWidget(bg_path, 1)
 
@@ -11836,7 +11851,26 @@ class PCLDownloader(QMainWindow):
             path, _ = QFileDialog.getOpenFileName(
                 self, "选择背景图片", "", "图片文件 (*.png *.jpg *.jpeg *.webp *.bmp)")
             if path:
-                CONFIG["bg_image"] = path
+                # 复制到程序数据目录，避免原图被移动/删除/换电脑后背景失效
+                stored = path
+                try:
+                    import hashlib, shutil
+                    src = Path(path)
+                    bg_dir = CONFIG_DIR / "backgrounds"
+                    bg_dir.mkdir(parents=True, exist_ok=True)
+                    st = src.stat()
+                    key = f"{src.resolve()}|{st.st_mtime}|{st.st_size}"
+                    digest = hashlib.md5(key.encode("utf-8", "ignore")).hexdigest()[:10]
+                    safe_stem = "".join(ch for ch in src.stem if ch.isalnum() or ch in ("-", "_"))[:30] or "bg"
+                    ext = src.suffix.lower() if src.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".bmp") else ".png"
+                    dst = bg_dir / f"{safe_stem}_{digest}{ext}"
+                    if not dst.exists():
+                        shutil.copy2(src, dst)
+                    stored = str(dst)
+                except Exception:
+                    stored = path
+                CONFIG["bg_image"] = stored
+                CONFIG["bg_image_name"] = Path(path).name
                 CONFIG["bg_enabled"] = True
                 save_config()
                 bg_path.setText(Path(path).name)
@@ -11849,6 +11883,7 @@ class PCLDownloader(QMainWindow):
 
         def _clear_bg():
             CONFIG["bg_image"] = ""
+            CONFIG["bg_image_name"] = ""
             CONFIG["bg_enabled"] = False
             save_config()
             bg_path.setText("未选择")
