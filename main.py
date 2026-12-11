@@ -58,7 +58,7 @@ if sys.platform == "win32":
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.33.0"
+APP_VERSION = "1.34.0"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -6089,6 +6089,168 @@ class RegionMapWidget(QWidget):
 
 
 # ============ 自定义背景容器 ============
+# ============ Minecraft 像素元素（纯代码绘制，无外部图片，契合玻璃主题） ============
+_MC_PIX_CACHE = {}
+
+
+def _mc_noise(i, j, seed):
+    return ((i * 73856093) ^ (j * 19349663) ^ (seed * 83492791)) & 7
+
+
+def _mc_color(hex_color, alpha):
+    c = QColor(hex_color)
+    c.setAlpha(int(max(0, min(255, alpha))))
+    return c
+
+
+def mc_block_pixmap(kind, size, alpha=205):
+    """生成一个 8x8 像素风 MC 方块（草方块/钻石/红石/金块/绿宝石），半透明玻璃化。"""
+    key = (kind, int(size), int(alpha))
+    cached = _MC_PIX_CACHE.get(key)
+    if cached is not None:
+        return cached
+    size = max(8, int(size))
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, False)
+    n = 8
+    cw = size / n
+    seed = {"grass": 1, "diamond": 2, "redstone": 3, "gold": 4, "emerald": 5}.get(kind, 1)
+
+    def cell(i, j, hexc, a=alpha):
+        p.fillRect(QRectF(i * cw, j * cw, cw + 0.6, cw + 0.6), _mc_color(hexc, a))
+
+    if kind == "grass":
+        dirt = ["#7A4E2D", "#6E4526", "#8A5A34"]
+        grass = ["#5FB83A", "#6CC24A", "#4E9E3C"]
+        for j in range(n):
+            for i in range(n):
+                cell(i, j, dirt[_mc_noise(i, j, seed) % 3])
+        for j in (0, 1):
+            for i in range(n):
+                cell(i, j, grass[_mc_noise(i, j, seed + 9) % 3])
+        # 草皮向下的锯齿
+        for i in range(n):
+            if (i * 3 + seed) % 4 == 0:
+                cell(i, 2, grass[_mc_noise(i, 2, seed + 9) % 3])
+    elif kind == "diamond":
+        base = ["#2BB7C9", "#239EAF", "#37C9DA"]
+        for j in range(n):
+            for i in range(n):
+                cell(i, j, base[_mc_noise(i, j, seed) % 3])
+        for (i, j) in [(2, 2), (3, 2), (4, 2), (3, 3), (4, 3), (3, 4), (4, 4), (5, 4), (4, 5)]:
+            cell(i, j, "#BFF7FB", int(alpha * 0.95))
+    elif kind == "redstone":
+        base = ["#C93A2E", "#B02E24", "#D84A3C"]
+        for j in range(n):
+            for i in range(n):
+                cell(i, j, base[_mc_noise(i, j, seed) % 3])
+        for (i, j) in [(3, 3), (4, 3), (3, 4), (4, 4), (2, 5), (5, 2)]:
+            cell(i, j, "#FF8A7A", int(alpha * 0.95))
+    elif kind == "gold":
+        base = ["#D9A92E", "#C29322", "#E8BC45"]
+        for j in range(n):
+            for i in range(n):
+                cell(i, j, base[_mc_noise(i, j, seed) % 3])
+        for (i, j) in [(2, 2), (3, 2), (4, 2), (5, 2), (2, 3), (5, 3), (2, 4), (3, 4), (4, 4), (5, 4)]:
+            cell(i, j, "#FBE88A", int(alpha * 0.9))
+    else:  # emerald
+        base = ["#2FBF86", "#27A674", "#3CD397"]
+        for j in range(n):
+            for i in range(n):
+                cell(i, j, base[_mc_noise(i, j, seed) % 3])
+        for (i, j) in [(3, 2), (4, 2), (2, 3), (3, 3), (4, 3), (5, 3), (3, 4), (4, 4), (3, 5)]:
+            cell(i, j, "#A7F3D0", int(alpha * 0.92))
+
+    # 玻璃反光（左上到右下的白色渐变）
+    gloss = QLinearGradient(0, 0, size, size)
+    gloss.setColorAt(0.0, QColor(255, 255, 255, int(alpha * 0.16)))
+    gloss.setColorAt(0.45, QColor(255, 255, 255, int(alpha * 0.03)))
+    gloss.setColorAt(1.0, QColor(255, 255, 255, 0))
+    p.fillRect(QRectF(0, 0, size, size), gloss)
+    # 像素描边
+    pen = QPen(QColor(255, 255, 255, int(alpha * 0.35)))
+    pen.setWidth(max(1, size / 48))
+    p.setPen(pen)
+    p.drawRect(QRectF(pen.width() / 2, pen.width() / 2, size - pen.width(), size - pen.width()))
+    p.end()
+    _MC_PIX_CACHE[key] = pm
+    return pm
+
+
+class _FloatingBlocks(QWidget):
+    """启动页右侧缓慢漂浮的 MC 方块群（鼠标穿透、随页面销毁）。"""
+
+    _BLOCKS = [
+        ("grass",    0.18, 0.16, 58, 0.0, 1.00, 205),
+        ("diamond",  0.72, 0.08, 44, 1.7, 0.85, 200),
+        ("redstone", 0.78, 0.40, 50, 3.1, 1.15, 200),
+        ("gold",     0.24, 0.58, 40, 4.4, 0.95, 195),
+        ("emerald",  0.52, 0.80, 38, 2.3, 1.10, 200),
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._t = 0.0
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(33)
+
+    def _tick(self):
+        self._t += 0.033
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = self.width(), self.height()
+        for kind, fx, fy, size, phase, speed, alpha in self._BLOCKS:
+            cx = w * fx
+            cy = h * fy + math.sin(self._t * speed + phase) * 11
+            rot = math.sin(self._t * 0.55 + phase) * 4.0
+            # 柔和光晕
+            glow = QRadialGradient(cx, cy, size * 0.95)
+            glow.setColorAt(0.0, QColor(120, 220, 255, 34))
+            glow.setColorAt(1.0, QColor(120, 220, 255, 0))
+            p.fillRect(QRectF(cx - size, cy - size, size * 2, size * 2), glow)
+            pm = mc_block_pixmap(kind, size, alpha)
+            p.save()
+            p.translate(cx, cy)
+            p.rotate(rot)
+            p.drawPixmap(int(-size / 2), int(-size / 2), pm)
+            p.restore()
+        p.end()
+
+
+class _LauncherPage(QWidget):
+    """启动页：宽屏时在卡片右侧显示漂浮 MC 方块，窄屏自动隐藏避免遮挡。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.decor = _FloatingBlocks(self)
+        self.anchor = None
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        QTimer.singleShot(0, self._place)
+
+    def _place(self):
+        try:
+            if self.anchor is None or not self.anchor.isVisible():
+                return
+            right = self.anchor.geometry().right()
+            x = right + 28
+            if self.width() - x < 170:
+                self.decor.hide()
+                return
+            self.decor.show()
+            self.decor.setGeometry(x, 70, self.width() - x - 24, self.height() - 150)
+        except Exception:
+            pass
+
+
 class _BgWidget(QWidget):
     """中心容器：底色 + 可选用户上传背景图（封面裁切、可调不透明度）。"""
 
@@ -11028,15 +11190,22 @@ class PCLDownloader(QMainWindow):
 
     def _show_launcher(self):
         self._clear_results()
-        page = QWidget()
+        page = _LauncherPage()
         page.setStyleSheet("background: transparent;")
         root = QVBoxLayout(page)
         root.setContentsMargins(32, 28, 32, 26)
         root.setSpacing(16)
 
+        title_row = QHBoxLayout()
+        title_row.setSpacing(10)
+        title_icon = QLabel()
+        title_icon.setPixmap(mc_block_pixmap("grass", 28, 235))
+        title_row.addWidget(title_icon)
         title = QLabel("启动器")
         title.setStyleSheet(f"font-size: 20px; font-weight: bold; color: {TEXT_PRIMARY};")
-        root.addWidget(title)
+        title_row.addWidget(title)
+        title_row.addStretch()
+        root.addLayout(title_row)
 
         # 居中主卡片
         hero, hl = self._settings_card("选择版本并启动")
@@ -11148,9 +11317,11 @@ class PCLDownloader(QMainWindow):
         action_row.addWidget(launch_btn)
         hl.addLayout(action_row)
         root.addWidget(hero)
+        page.anchor = hero
 
         # 底部提示卡
         tip_card, tl = self._settings_card("快捷入口")
+        tip_card.setMaximumWidth(760)
         tip_row = QHBoxLayout()
         tip_text = QLabel("需要安装新版本或 MOD / 光影 / 材质包？前往左侧对应页面下载，装好后回到本页启动。")
         tip_text.setWordWrap(True)
@@ -11174,6 +11345,8 @@ class PCLDownloader(QMainWindow):
         root.addStretch()
         self.results_layout.addWidget(page)
         self.results_layout.addStretch()
+        QTimer.singleShot(60, page._place)
+        QTimer.singleShot(320, page._place)
         self._fade_in()
 
     def _launch_from_home(self):
