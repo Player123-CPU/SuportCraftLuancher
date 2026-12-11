@@ -21,3 +21,6 @@ Thumbs.db
 
 # 本地测试产物
 PCLDownloader-linux-test
+.minecraft/
+*.log
+*.bak

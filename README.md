@@ -37,13 +37,21 @@ pyinstaller --noconfirm --onefile --windowed --icon SUCL.ico --name PCLDownloade
 
 产物：`dist\PCLDownloader.exe`
 
-### Linux / macOS
+### Linux
 
 ```bash
-chmod +x build_unix.sh && ./build_unix.sh
+chmod +x build_linux.sh && ./build_linux.sh
 ```
 
-产物：`dist/PCLDownloader`
+产物：`dist/PCLDownloader-linux/PCLDownloader` 与 `dist/PCLDownloader-linux.tar.gz`（详见 `README_LINUX.md`）。
+
+### macOS
+
+```bash
+chmod +x build_macos.sh && ./build_macos.sh
+```
+
+产物：`dist/PCLDownloader.app` 与 `dist/PCLDownloader-macos.zip`（详见 `README_MACOS.md`）。
 
 ## 为什么不能在 Linux 上编出 Windows EXE
 
