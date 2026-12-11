@@ -41,9 +41,24 @@ from PySide6.QtGui import (
     QShortcut, QKeySequence
 )
 
+# Windows 下所有子进程（java -version、解压/下载工具、脚本等）默认不弹黑色控制台；
+# 已显式传入 creationflags 的调用（如游戏启动的 DETACHED_PROCESS）不会被覆盖。
+if sys.platform == "win32":
+    try:
+        _ORIG_SUBPROCESS_POPEN = subprocess.Popen
+
+        class _NoConsolePopen(_ORIG_SUBPROCESS_POPEN):
+            def __init__(self, *args, **kwargs):
+                kwargs.setdefault("creationflags", 0x08000000)  # CREATE_NO_WINDOW
+                super().__init__(*args, **kwargs)
+
+        subprocess.Popen = _NoConsolePopen
+    except Exception:
+        pass
+
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.32.0"
+APP_VERSION = "1.33.0"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -9752,8 +9767,75 @@ class PCLDownloader(QMainWindow):
         except Exception:
             pass
 
+    def _capture_page_transition(self):
+        """切页前抓取当前视口快照，作为旧页向左滑出+淡出的覆盖层，消除旧页瞬间消失的跳变。"""
+        try:
+            if not getattr(self, "_page_transition_enabled", True):
+                return
+            sa = getattr(self, "scroll_area", None)
+            if sa is None or not self.isVisible():
+                return
+            vp = sa.viewport()
+            if vp.width() < 20 or vp.height() < 20:
+                return
+            old = getattr(self, "_page_overlay", None)
+            if old is not None:
+                try:
+                    old.deleteLater()
+                except Exception:
+                    pass
+                self._page_overlay = None
+            pm = vp.grab()
+            if pm.isNull():
+                return
+            from PySide6.QtWidgets import QGraphicsOpacityEffect
+            lab = QLabel(vp)
+            lab.setPixmap(pm)
+            lab.setScaledContents(True)
+            lab.setGeometry(0, 0, vp.width(), vp.height())
+            lab.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            lab.show()
+            lab.raise_()
+            eff = QGraphicsOpacityEffect(lab)
+            eff.setOpacity(1.0)
+            lab.setGraphicsEffect(eff)
+            self._page_overlay = lab
+
+            geo = QPropertyAnimation(lab, b"geometry", lab)
+            geo.setDuration(200)
+            geo.setStartValue(QRect(0, 0, vp.width(), vp.height()))
+            geo.setEndValue(QRect(-26, 0, vp.width(), vp.height()))
+            geo.setEasingCurve(QEasingCurve.OutCubic)
+
+            op = QPropertyAnimation(eff, b"opacity", lab)
+            op.setDuration(200)
+            op.setStartValue(1.0)
+            op.setEndValue(0.0)
+            op.setEasingCurve(QEasingCurve.OutCubic)
+
+            grp = QParallelAnimationGroup(lab)
+            grp.addAnimation(geo)
+            grp.addAnimation(op)
+
+            def _finish():
+                try:
+                    if self._page_overlay is lab:
+                        self._page_overlay = None
+                    lab.deleteLater()
+                except Exception:
+                    pass
+
+            grp.finished.connect(_finish)
+            self._page_anim = grp
+            grp.start()
+        except Exception:
+            pass
+
     def _switch_page(self, page):
         old_page = getattr(self, "current_page", None)
+        # 先抓旧页快照做滑出过渡（必须在移动 AI 面板/清空布局之前）
+        if old_page and old_page != page:
+            self._capture_page_transition()
         # 切离 AI 页前把内嵌面板移到持久容器，避免被 _clear_results 连带销毁
         if old_page == "AI" and page != "AI":
             self._park_ai_panel()
