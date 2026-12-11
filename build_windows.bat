@@ -26,6 +26,8 @@ python -m PyInstaller --noconfirm --onefile --windowed ^
     --hidden-import shiboken6 ^
     --hidden-import nbtlib ^
     --hidden-import requests ^
+    --hidden-import PySide6.QtMultimedia ^
+    --collect-all PySide6.QtMultimedia ^
     main.py
 if errorlevel 1 goto :fail
 

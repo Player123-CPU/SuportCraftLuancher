@@ -58,7 +58,7 @@ if sys.platform == "win32":
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.34.2"
+APP_VERSION = "1.34.3"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -848,8 +848,62 @@ def apply_theme(theme=None, accent=None):
 
 # ============ 背景透明 / 磨砂面板配色 ============
 def _bg_on():
-    """是否启用了有效的自定义背景图。"""
+    """是否启用了有效的自定义背景（静态图或动态视频）。"""
     return bool(CONFIG.get("bg_enabled") and CONFIG.get("bg_image"))
+
+
+# 支持作为动态壁纸的视频扩展名（GIF 仍走静态图片解码，避免后端兼容差异）
+BG_VIDEO_EXTS = {".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v", ".ogv", ".3gp"}
+BG_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+
+# 最近一次动态壁纸播放错误（中文），由 _BgWidget 写入、设置页读取展示；空串表示正常
+_BG_VIDEO_ERR = ""
+
+
+def _is_video_bg(path):
+    """根据扩展名判断背景路径是否为视频。"""
+    try:
+        return bool(path) and Path(str(path)).suffix.lower() in BG_VIDEO_EXTS
+    except Exception:
+        return False
+
+
+def _video_exc_cn(exc):
+    """把启动阶段抛出的英文异常按关键词翻译成中文说明。"""
+    s = str(exc or "").lower()
+    if any(k in s for k in ("no such file", "not found", "cannot open", "could not open",
+                            "open file", "invalid data", "moov", "corrupt", "does not exist")):
+        return "视频文件无法打开或已损坏，请确认文件存在、未被移动或删除，或换用 H.264 编码的 MP4。"
+    if any(k in s for k in ("permission", "access denied", "unauthorized")):
+        return "没有权限读取该视频文件，请检查文件权限或换一个目录。"
+    if any(k in s for k in ("format", "codec", "decode", "unsupported", "invalid media", "demux")):
+        return "视频编码或容器格式不受支持，请转换为 H.264 编码的 MP4 后重试。"
+    return "动态壁纸启动失败，请换用 H.264 编码的 MP4，或改用静态图片。"
+
+
+def _video_error_cn(err, err_str=""):
+    """把 QMediaPlayer 的错误枚举/文本映射为中文说明，避免用户只看到英文报错。"""
+    msg = str(err_str or "").strip()
+    try:
+        from PySide6.QtMultimedia import QMediaPlayer as _QMP
+        mapping = {
+            _QMP.ResourceError: "视频文件无法读取或已损坏，请换一个文件（推荐 H.264 编码的 MP4）。",
+            _QMP.FormatError: "视频编码或容器格式不受支持，请转换为 H.264 编码的 MP4 后重试。",
+            _QMP.NetworkError: "视频加载失败：网络或文件路径异常，请确认文件未被移动或删除。",
+            _QMP.AccessDeniedError: "没有权限读取该视频文件，请检查文件权限或换一个位置。",
+            _QMP.ServiceMissingError: "系统缺少视频播放组件，无法播放动态壁纸；可改用静态图片，或安装系统媒体解码组件。",
+        }
+        for code, text in mapping.items():
+            if err == code:
+                return text
+    except Exception:
+        pass
+    # 错误文本本身是中文就直接展示；否则按关键词翻译，避免英文堆栈暴露给用户
+    if msg and any("\u4e00" <= ch <= "\u9fff" for ch in msg):
+        return f"动态壁纸播放失败：{msg}"
+    if msg:
+        return _video_exc_cn(msg)
+    return "动态壁纸播放失败，请换用 H.264 编码的 MP4 或改用静态图片。"
 
 
 def _is_dark_theme():
@@ -6520,7 +6574,10 @@ class _LauncherPage(QWidget):
 
 
 class _BgWidget(QWidget):
-    """中心容器：底色 + 可选用户上传背景图（封面裁切、可调不透明度）。"""
+    """中心容器：底色 + 可选自定义背景（静态图片或循环动态视频，封面裁切、可调不透明度）。"""
+
+    # 视频加载/播放失败时发出中文说明，设置页据此提示（不弹阻塞对话框）
+    videoError = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -6530,35 +6587,217 @@ class _BgWidget(QWidget):
         # 按 (尺寸, 填充模式) 缓存缩放后的背景帧，避免每次重绘都对大图做平滑缩放
         self._scaled = None
         self._scale_key = None
+        # 动态壁纸（视频）状态
+        self._is_video = False
+        self._player = None
+        self._sink = None
+        self._audio = None
+        self._frame_connected = False
+        self._err_connected = False
+        self._frame = QImage()
+        self._video_size = QSize()
+        self._video_rect = None
+        self._frame_count = 0
         self._aurora_timer = QTimer(self)
         self._aurora_timer.setInterval(50)
         self._aurora_timer.timeout.connect(self._tick)
         self._reload()
 
     def _reload(self):
+        global _BG_VIDEO_ERR
+        # 先释放上一个视频播放器，避免切换背景后仍在后台解码/发声
+        self._stop_video()
         self._pix = QPixmap()
         self._scaled = None
         self._scale_key = None
-        try:
-            if CONFIG.get("bg_enabled") and CONFIG.get("bg_image"):
-                p = QPixmap(str(CONFIG["bg_image"]))
+        self._frame = QImage()
+        self._video_size = QSize()
+        self._video_rect = None
+        self._frame_count = 0
+        self._is_video = False
+        _BG_VIDEO_ERR = ""
+        path = str(CONFIG.get("bg_image") or "")
+        enabled = bool(CONFIG.get("bg_enabled")) and bool(path)
+        if enabled and _is_video_bg(path):
+            # 动态壁纸：交给 QMediaPlayer 解码，帧到达后在 paintEvent 中合成
+            self._is_video = True
+            self._start_video(path)
+        elif enabled:
+            try:
+                p = QPixmap(path)
                 if not p.isNull():
                     # 背景图按长边 3200 降采样，避免 4K/原图（数十 MB 位图）常驻内存
                     if p.width() > 3200 or p.height() > 3200:
                         p = p.scaled(3200, 3200, Qt.KeepAspectRatio, Qt.SmoothTransformation)
                     self._pix = p
-        except Exception:
-            self._pix = QPixmap()
-        # 记录背景平均亮度，供按钮/文字对比度自适应（无图时置空，回退主题）
+            except Exception:
+                self._pix = QPixmap()
+        # 记录背景平均亮度，供按钮/文字对比度自适应（视频在首帧到达后再采样）
         try:
             global _BG_LUM
-            self._lum = self._luminance() if not self._pix.isNull() else None
+            if self._is_video:
+                self._lum = None
+            else:
+                self._lum = self._luminance() if not self._pix.isNull() else None
             _BG_LUM = self._lum
         except Exception:
             self._lum = None
             _BG_LUM = None
         self.update()
         self._sync_aurora()
+
+    def _start_video(self, path):
+        """启动静音循环视频壁纸；QtMultimedia 缺失或加载失败时给出中文说明并回退。"""
+        global _BG_VIDEO_ERR
+        try:
+            from PySide6.QtMultimedia import QMediaPlayer, QVideoSink, QAudioOutput
+        except Exception as e:
+            msg = "当前程序缺少视频播放组件（QtMultimedia），无法使用动态壁纸；请改用静态图片。"
+            _BG_VIDEO_ERR = msg
+            self._is_video = False
+            self.videoError.emit(msg)
+            self.update()
+            self._sync_aurora()
+            return
+        try:
+            self._player = QMediaPlayer(self)
+            self._sink = QVideoSink(self)
+            self._player.setVideoSink(self._sink)
+            # Qt6 静音需通过 QAudioOutput；壁纸默认静音，避免突然出声
+            try:
+                self._audio = QAudioOutput(self)
+                self._audio.setMuted(True)
+                self._player.setAudioOutput(self._audio)
+            except Exception:
+                try:
+                    self._player.setMuted(True)  # 兼容旧版 Qt5 接口
+                except Exception:
+                    pass
+            try:
+                self._player.setLoops(QMediaPlayer.Loops.Infinite)
+            except Exception:
+                try:
+                    self._player.setLoops(QMediaPlayer.Infinite)
+                except Exception:
+                    pass
+            self._sink.videoFrameChanged.connect(self._on_video_frame)
+            self._frame_connected = True
+            self._player.errorOccurred.connect(self._on_video_error)
+            self._err_connected = True
+            self._player.setSource(QUrl.fromLocalFile(path))
+            self._player.play()
+        except Exception as e:
+            msg = _video_exc_cn(e)
+            _BG_VIDEO_ERR = msg
+            self._is_video = False
+            self._stop_video()  # 清理可能已创建的半成品播放器
+            self.videoError.emit(msg)
+            self.update()
+            self._sync_aurora()
+
+    def _stop_video(self):
+        """停止并断开视频播放，释放解码器；重复调用安全。"""
+        if self._player is not None:
+            if self._err_connected:
+                try:
+                    self._player.errorOccurred.disconnect(self._on_video_error)
+                except Exception:
+                    pass
+                self._err_connected = False
+            try:
+                self._player.stop()
+                self._player.setSource(QUrl())
+            except Exception:
+                pass
+        if self._sink is not None and self._frame_connected:
+            try:
+                self._sink.videoFrameChanged.disconnect(self._on_video_frame)
+            except Exception:
+                pass
+            self._frame_connected = False
+        self._player = None
+        self._sink = None
+        self._audio = None
+
+    def _on_video_frame(self, frame):
+        """每解码出一帧：转成 QImage、按需采样亮度并请求重绘。"""
+        try:
+            if frame is None or not frame.isValid():
+                return
+            img = frame.toImage()
+            if img.isNull():
+                return
+            self._frame = img
+            self._video_size = frame.size()
+            self._video_rect = None  # 视频尺寸可能变化，几何缓存失效
+            self._frame_count += 1
+            # 首帧与每 60 帧采样一次平均亮度（16x16，开销极小），让遮罩随画面自适应
+            if self._frame_count == 1 or self._frame_count % 60 == 0:
+                self._lum = self._sample_image_lum(img)
+                global _BG_LUM
+                _BG_LUM = self._lum
+            if self._frame_count == 1:
+                self._sync_aurora()  # 首帧到达，停掉加载期极光
+            self.update()
+        except Exception:
+            pass
+
+    def _on_video_error(self, err, err_str=""):
+        global _BG_VIDEO_ERR
+        # 切换背景后旧播放器的延迟错误直接忽略，避免覆盖当前状态
+        try:
+            sender = self.sender()
+            if sender is not None and self._player is not None and sender is not self._player:
+                return
+        except Exception:
+            pass
+        msg = _video_error_cn(err, err_str)
+        _BG_VIDEO_ERR = msg
+        # 播放失败：停止解码并回退到极光/底色，避免卡在黑屏
+        self._is_video = False
+        self._frame = QImage()
+        self._video_rect = None
+        self._stop_video()
+        self.videoError.emit(msg)
+        self.update()
+        self._sync_aurora()
+
+    def _sample_image_lum(self, img):
+        """对任意 QImage 采样平均亮度（0–255）。"""
+        try:
+            small = img.scaled(16, 16, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            total, count = 0, 0
+            for y in range(small.height()):
+                for x in range(small.width()):
+                    c = small.pixelColor(x, y)
+                    total += (c.red() * 299 + c.green() * 587 + c.blue() * 114) // 1000
+                    count += 1
+            return total // count if count else 128
+        except Exception:
+            return 128
+
+    def _video_geometry(self, w, h, mode):
+        """按填充模式计算视频帧的目标绘制矩形（视频尺寸不变时缓存）。"""
+        vs = self._video_size if self._video_size.isValid() else self._frame.size()
+        if not vs.isValid() or vs.width() <= 0 or vs.height() <= 0:
+            return QRectF(0, 0, w, h)
+        key = (w, h, mode, vs.width(), vs.height())
+        if self._video_rect is not None and getattr(self, "_video_key", None) == key:
+            return self._video_rect
+        vw, vh = vs.width(), vs.height()
+        if mode == "stretch":
+            rect = QRectF(0, 0, w, h)
+        elif mode == "cover":
+            scale = max(w / vw, h / vh)  # 铺满并裁切
+            dw, dh = vw * scale, vh * scale
+            rect = QRectF((w - dw) / 2, (h - dh) / 2, dw, dh)
+        else:  # contain 完整适应、留白
+            scale = min(w / vw, h / vh)
+            dw, dh = vw * scale, vh * scale
+            rect = QRectF((w - dw) / 2, (h - dh) / 2, dw, dh)
+        self._video_rect = rect
+        self._video_key = key
+        return rect
 
     def refresh(self, reload_image=True):
         # 透明度/填充方式/压暗等纯绘制参数变化时，只需重绘，不必重新解码图片
@@ -6571,18 +6810,30 @@ class _BgWidget(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._sync_aurora()
+        # 窗口重新可见时恢复视频播放（隐藏期间已暂停以省 CPU/解码）；重复 play 无害
+        try:
+            if self._is_video and self._player is not None:
+                self._player.play()
+        except Exception:
+            pass
 
     def hideEvent(self, event):
         super().hideEvent(event)
         self._aurora_timer.stop()
+        try:
+            if self._player is not None:
+                self._player.pause()
+        except Exception:
+            pass
 
     def _tick(self):
         self._t += 0.012
         self.update()
 
     def _sync_aurora(self):
-        """仅在无自定义背景图、开关开启且控件可见时运行极光动画，省电。"""
-        active = (self._pix.isNull()
+        """仅在无自定义背景内容（图片/视频帧）、开关开启且控件可见时运行极光动画，省电。"""
+        video_ready = self._is_video and not self._frame.isNull()
+        active = (self._pix.isNull() and not video_ready
                   and CONFIG.get("aurora_bg", True)
                   and self.isVisible())
         if active and not self._aurora_timer.isActive():
@@ -6659,25 +6910,30 @@ class _BgWidget(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
         shell = QPainterPath()
         shell.addRoundedRect(QRectF(self.rect()), WINDOW_RADIUS, WINDOW_RADIUS)
         painter.save()
         painter.setClipPath(shell)
-        if self._pix.isNull():
-            painter.fillRect(self.rect(), QColor(BG_COLOR))
-        else:
-            # 先铺不透明底色，保证 contain 留白区域与窗口底色一致（不被图片透明度影响）
-            painter.fillRect(self.rect(), QColor(BG_COLOR))
+        has_image = not self._pix.isNull()
+        has_video = self._is_video and not self._frame.isNull()
+        # 先铺不透明底色，保证 contain 留白区域与窗口底色一致（不被壁纸透明度影响）
+        painter.fillRect(self.rect(), QColor(BG_COLOR))
+        if has_image or has_video:
             opacity = float(CONFIG.get("bg_opacity", 0.35) or 0.35)
             opacity = max(0.1, min(1.0, opacity))
             mode = str(CONFIG.get("bg_mode", "cover") or "cover")
             w, h = self.width(), self.height()
             painter.setOpacity(opacity)
-            scaled, x, y = self._bg_frame(w, h, mode)
-            painter.drawPixmap(x, y, scaled)
+            if has_video:
+                # 视频每帧不同，按缓存的目标矩形绘制（缩放由平滑变换完成）
+                painter.drawImage(self._video_geometry(w, h, mode), self._frame)
+            else:
+                scaled, x, y = self._bg_frame(w, h, mode)
+                painter.drawPixmap(x, y, scaled)
             painter.setOpacity(1.0)
             # 自适应遮罩按当前主题方向：深色 UI 用黑压亮图、浅色 UI 用白提亮暗图，
-            # 保证卡片外的纯文字与磨砂面板对比足够。亮度在加载时采样并缓存。
+            # 保证卡片外的纯文字与磨砂面板对比足够。亮度在加载/首帧时采样并缓存。
             lum = self._lum if self._lum is not None else 128
             dark_ui = _is_dark_theme()
             if dark_ui:
@@ -6699,8 +6955,8 @@ class _BgWidget(QWidget):
                 scrim_color = QColor(0, 0, 0) if dark_ui else QColor(255, 255, 255)
                 scrim_color.setAlpha(int(255 * scrim))
                 painter.fillRect(self.rect(), scrim_color)
-        # 无自定义背景图时叠加缓慢流动的极光（在圆角裁剪内、磨砂卡片之下）
-        if self._pix.isNull() and CONFIG.get("aurora_bg", True):
+        elif CONFIG.get("aurora_bg", True):
+            # 无任何自定义背景内容（图片/视频帧）时叠加缓慢流动的极光
             self._paint_aurora(painter)
         painter.restore()
 
@@ -13346,7 +13602,7 @@ class PCLDownloader(QMainWindow):
 
         bg_row = QHBoxLayout()
         bg_row.setSpacing(10)
-        bg_lb = QLabel("背景图片")
+        bg_lb = QLabel("背景图片/视频")
         bg_lb.setFixedWidth(92)
         bg_lb.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY};")
         bg_row.addWidget(bg_lb)
@@ -13356,7 +13612,9 @@ class PCLDownloader(QMainWindow):
 
         def _choose_bg():
             path, _ = QFileDialog.getOpenFileName(
-                self, "选择背景图片", "", "图片文件 (*.png *.jpg *.jpeg *.webp *.bmp)")
+                self, "选择背景图片或动态视频", "",
+                "图片/视频文件 (*.png *.jpg *.jpeg *.webp *.bmp *.gif "
+                "*.mp4 *.webm *.mov *.mkv *.avi *.m4v *.ogv)")
             if path:
                 # 复制到程序数据目录，避免原图被移动/删除/换电脑后背景失效
                 stored = path
@@ -13371,17 +13629,21 @@ class PCLDownloader(QMainWindow):
                     safe_stem = "".join(ch for ch in src.stem if ch.isalnum() or ch in ("-", "_"))[:30] or "bg"
                     # 按文件真实编码修正扩展名（如 WebP 内容被命名为 .jpg），
                     # 避免复制到数据目录后外部程序按后缀误判；探测失败再回退原后缀。
+                    # 视频不做图片解码探测，直接保留容器后缀（否则 .mp4 会被误改成 .png）。
+                    _suf = src.suffix.lower()
                     ext = ""
-                    try:
-                        from PySide6.QtGui import QImageReader as _QIR
-                        _fmt = bytes(_QIR(str(src)).format()).decode("ascii", "ignore").lower()
-                        ext = {"jpeg": ".jpg", "jpg": ".jpg", "png": ".png",
-                               "webp": ".webp", "bmp": ".bmp", "gif": ".gif"}.get(_fmt, "")
-                    except Exception:
-                        ext = ""
-                    if not ext:
-                        _suf = src.suffix.lower()
-                        ext = _suf if _suf in (".png", ".jpg", ".jpeg", ".webp", ".bmp") else ".png"
+                    if _suf in BG_VIDEO_EXTS:
+                        ext = _suf
+                    else:
+                        try:
+                            from PySide6.QtGui import QImageReader as _QIR
+                            _fmt = bytes(_QIR(str(src)).format()).decode("ascii", "ignore").lower()
+                            ext = {"jpeg": ".jpg", "jpg": ".jpg", "png": ".png",
+                                   "webp": ".webp", "bmp": ".bmp", "gif": ".gif"}.get(_fmt, "")
+                        except Exception:
+                            ext = ""
+                        if not ext:
+                            ext = _suf if _suf in BG_IMAGE_EXTS else ".png"
                     dst = bg_dir / f"{safe_stem}_{digest}{ext}"
                     if not dst.exists():
                         shutil.copy2(src, dst)
@@ -13393,6 +13655,11 @@ class PCLDownloader(QMainWindow):
                 CONFIG["bg_enabled"] = True
                 save_config()
                 bg_path.setText(Path(path).name)
+                if _is_video_bg(stored):
+                    bg_hint.setText("动态壁纸已启用：静音循环播放，窗口隐藏时自动暂停。")
+                else:
+                    bg_hint.setText("已选择静态背景图。")
+                bg_hint.setStyleSheet(f"font-size:11px; color:{TEXT_SECONDARY};")
                 bg_check.setChecked(True)
                 if hasattr(self, "_bg_widget"):
                     self._bg_widget.refresh()
@@ -13406,6 +13673,8 @@ class PCLDownloader(QMainWindow):
             CONFIG["bg_enabled"] = False
             save_config()
             bg_path.setText("未选择")
+            bg_hint.setText("支持静态图片与 MP4/WebM/MOV 等动态视频：静音循环播放，窗口隐藏时自动暂停；推荐 H.264 编码的 MP4。")
+            bg_hint.setStyleSheet(f"font-size:11px; color:{TEXT_SECONDARY};")
             bg_check.setChecked(False)
             if hasattr(self, "_bg_widget"):
                 self._bg_widget.refresh()
@@ -13433,6 +13702,30 @@ class PCLDownloader(QMainWindow):
         bg_row.addWidget(choose_btn)
         bg_row.addWidget(clear_btn)
         cbg.addLayout(bg_row)
+
+        # 动态壁纸说明 + 播放错误中文提示（错误时变红，不弹阻塞对话框）
+        bg_hint = QLabel()
+        bg_hint.setWordWrap(True)
+        if _BG_VIDEO_ERR:
+            bg_hint.setText(_BG_VIDEO_ERR)
+            bg_hint.setStyleSheet("font-size:11px; color:#F87171;")
+        else:
+            bg_hint.setText("支持静态图片与 MP4/WebM/MOV 等动态视频：静音循环播放，窗口隐藏时自动暂停；推荐 H.264 编码的 MP4。")
+            bg_hint.setStyleSheet(f"font-size:11px; color:{TEXT_SECONDARY};")
+        cbg.addWidget(bg_hint)
+
+        def _on_bg_video_err(msg):
+            try:
+                bg_hint.setText(str(msg))
+                bg_hint.setStyleSheet("font-size:11px; color:#F87171;")
+            except Exception:
+                pass
+
+        if hasattr(self, "_bg_widget"):
+            try:
+                self._bg_widget.videoError.connect(_on_bg_video_err)
+            except Exception:
+                pass
 
         self._settings_combo_row(
             cbg, "背景不透明度",

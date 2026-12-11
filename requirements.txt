@@ -1,4 +1,6 @@
 PySide6-Essentials==6.8.1
+# 动态壁纸（QMediaPlayer/QVideoSink/QAudioOutput）位于 Addons，Essentials 不含
+PySide6-Addons==6.8.1
 requests>=2.31.0
 nbtlib>=2.0.4
 pyinstaller>=6.0

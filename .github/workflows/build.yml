@@ -58,6 +58,8 @@ jobs:
             --hidden-import shiboken6 ^
             --hidden-import nbtlib ^
             --hidden-import requests ^
+            --hidden-import PySide6.QtMultimedia ^
+            --collect-all PySide6.QtMultimedia ^
             --collect-all llama_cpp ^
             main.py
 
@@ -107,6 +109,8 @@ jobs:
             --hidden-import shiboken6 \
             --hidden-import nbtlib \
             --hidden-import requests \
+            --hidden-import PySide6.QtMultimedia \
+            --collect-all PySide6.QtMultimedia \
             --collect-all llama_cpp \
             main.py
 
@@ -159,6 +163,8 @@ jobs:
             --hidden-import shiboken6 \
             --hidden-import nbtlib \
             --hidden-import requests \
+            --hidden-import PySide6.QtMultimedia \
+            --collect-all PySide6.QtMultimedia \
             --collect-all llama_cpp \
             main.py
 

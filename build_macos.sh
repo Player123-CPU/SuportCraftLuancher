@@ -36,6 +36,8 @@ python3 -m PyInstaller --noconfirm --onedir --windowed \
     --hidden-import shiboken6 \
     --hidden-import nbtlib \
     --hidden-import requests \
+    --hidden-import PySide6.QtMultimedia \
+    --collect-all PySide6.QtMultimedia \
     main.py
 
 echo
