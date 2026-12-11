@@ -934,27 +934,61 @@ def danger_glass_bg():
             "stop:0 rgba(232,17,35,0.92),stop:1 rgba(197,15,31,0.90))")
 
 
-def glass_button_qss(radius=RADIUS_BUTTON, padding="6px 14px",
-                     font_size=FS_BODY, variant="default", bold=False):
-    """生成一套完整的玻璃按钮 QSS（default/hover/pressed/disabled）。
+# 多彩语义按钮色板：(顶部高光, 主色, 按下深色, 文字色)
+BTN_SEMANTIC = {
+    "primary": ("#3B9DF6", "#0078D7", "#005A9E", "#FFFFFF"),
+    "success": ("#34D399", "#16A34A", "#15803D", "#FFFFFF"),
+    "warning": ("#FCD34D", "#F59E0B", "#B45309", "#3A2A00"),
+    "danger":  ("#FB7185", "#E11D48", "#BE123C", "#FFFFFF"),
+    "info":    ("#22D3EE", "#0891B2", "#0E7490", "#FFFFFF"),
+    "ai":      ("#A78BFA", "#7C3AED", "#5B21B6", "#FFFFFF"),
+}
 
-    variant: default 普通玻璃 / primary 主色玻璃 / danger 危险玻璃。
-    尺寸（padding/font_size/radius）由调用方按控件覆盖。
+
+def _btn_gradient(top, bottom):
+    return ("qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+            f"stop:0 {top},stop:0.55 {bottom},stop:1 {bottom})")
+
+
+def color_button_qss(kind="primary", radius=RADIUS_BUTTON, padding="6px 14px",
+                     font_size=FS_BODY, bold=True, soft=False):
+    """生成多彩语义按钮 QSS。
+
+    kind: primary/success/warning/danger/info/ai/ghost/default
+    soft=True 时改为彩色浅底 + 彩字（次级操作），实心为强操作。
     """
-    text = glass_text()
-    weight = "600" if bold else "500"
-    if variant == "primary":
-        bg, hover_bg, pressed_bg = primary_glass_bg(), primary_glass_bg(), _rgba_hex(PRIMARY_DARK, 0.95)
-        border, hover_border = primary_glass_border(), primary_glass_border()
-        color = "#FFFFFF"
-    elif variant == "danger":
-        bg, hover_bg, pressed_bg = danger_glass_bg(), danger_glass_bg(), "rgba(160,10,24,0.95)"
-        border, hover_border = "rgba(255,255,255,0.28)", "rgba(255,255,255,0.4)"
-        color = "#FFFFFF"
-    else:
+    weight = "700" if bold else "500"
+    dark = _effective_dark()
+
+    if kind == "default":
         bg, hover_bg, pressed_bg = glass_btn_bg(), glass_btn_hover_bg(), glass_btn_pressed_bg()
         border, hover_border = glass_btn_border(), glass_btn_hover_border()
-        color = text
+        color = glass_text()
+    elif kind == "ghost":
+        line = _rgba_hex(PRIMARY_COLOR, 0.40)
+        bg = _rgba_hex(PRIMARY_COLOR, 0.10 if dark else 0.07)
+        hover_bg = _rgba_hex(PRIMARY_COLOR, 0.20 if dark else 0.14)
+        pressed_bg = _rgba_hex(PRIMARY_COLOR, 0.26 if dark else 0.18)
+        border, hover_border = line, _rgba_hex(PRIMARY_COLOR, 0.75)
+        color = PRIMARY_COLOR
+    else:
+        top, base, pressed, txt = BTN_SEMANTIC.get(kind, BTN_SEMANTIC["primary"])
+        if soft:
+            # 浅底彩字：深色主题用亮彩字+较高透明底，浅色主题用深彩字
+            txt = top if dark else base
+            bg = _rgba_hex(base, 0.20 if dark else 0.12)
+            hover_bg = _rgba_hex(base, 0.30 if dark else 0.20)
+            pressed_bg = _rgba_hex(base, 0.36 if dark else 0.26)
+            border = _rgba_hex(base, 0.42)
+            hover_border = _rgba_hex(base, 0.75)
+        else:
+            bg = _btn_gradient(top, base)
+            hover_bg = _btn_gradient(_lighten_hex(top, 10), _lighten_hex(base, 8))
+            pressed_bg = pressed
+            border = "rgba(255,255,255,0.30)"
+            hover_border = "rgba(255,255,255,0.55)"
+            color = txt
+
     return f"""
         QPushButton {{
             background: {bg};
@@ -977,6 +1011,45 @@ def glass_button_qss(radius=RADIUS_BUTTON, padding="6px 14px",
         }}
         QPushButton:focus {{ border: 1px solid {PRIMARY_COLOR}; }}
     """
+
+
+def _lighten_hex(hex_color, amount=12):
+    """把 #RRGGBB 向白色提亮 amount(0-255)，用于按钮 hover 高光。"""
+    try:
+        h = hex_color.lstrip("#")
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        r = min(255, r + amount); g = min(255, g + amount); b = min(255, b + amount)
+        return f"#{r:02X}{g:02X}{b:02X}"
+    except Exception:
+        return hex_color
+
+
+def apply_btn(btn, kind="primary", radius=None, padding=None, font_size=None,
+              bold=None, soft=False):
+    """一键给按钮套用多彩语义样式（不改变 fixedHeight/尺寸属性）。"""
+    try:
+        btn.setStyleSheet(color_button_qss(
+            kind=kind,
+            radius=RADIUS_BUTTON if radius is None else radius,
+            padding="6px 14px" if padding is None else padding,
+            font_size=FS_BODY if font_size is None else font_size,
+            bold=True if bold is None else bold,
+            soft=soft))
+    except Exception:
+        pass
+
+
+def glass_button_qss(radius=RADIUS_BUTTON, padding="6px 14px",
+                     font_size=FS_BODY, variant="default", bold=False):
+    """生成一套完整的玻璃按钮 QSS（default/primary/danger）。
+
+    兼容旧调用；新代码建议直接用 color_button_qss / apply_btn。
+    """
+    if variant == "primary":
+        return color_button_qss("primary", radius, padding, font_size, bold)
+    if variant == "danger":
+        return color_button_qss("danger", radius, padding, font_size, bold)
+    return color_button_qss("default", radius, padding, font_size, bold)
 
 
 def _rgba(r, g, b, a):
@@ -7927,8 +8000,8 @@ class AIAssistantPanel(QWidget):
         lr1.addWidget(self.local_model_combo, 1)
         ll.addLayout(lr1)
         lr2 = QHBoxLayout()
-        self.dl_btn = QPushButton("下载模型")
-        self.dl_cancel_btn = QPushButton("停止")
+        self.dl_btn = QPushButton("⬇  下载模型")
+        self.dl_cancel_btn = QPushButton("■  停止")
         self.dl_cancel_btn.setEnabled(False)
         self.open_dir_btn = QPushButton("模型目录")
         self.import_btn = QPushButton("导入 GGUF")
@@ -7980,6 +8053,7 @@ class AIAssistantPanel(QWidget):
         for text in ("帮我找优化帧率的模组", "游戏崩溃了怎么办", "打开下载中心", "你能做什么"):
             b = QPushButton(text)
             b.setFixedHeight(28)
+            apply_btn(b, "ghost", radius=14, padding="0 14px", font_size=12)
             b.clicked.connect(lambda _=False, t=text: self._send_text(t))
             chips.addWidget(b)
         chips.addStretch()
@@ -7991,7 +8065,7 @@ class AIAssistantPanel(QWidget):
         self.input_edit.setPlaceholderText("输入问题，回车发送，Shift+回车换行")
         self.input_edit.installEventFilter(self)
         input_row.addWidget(self.input_edit, 1)
-        self.send_btn = QPushButton("发送")
+        self.send_btn = QPushButton("发送  →")
         self.send_btn.setFixedSize(72, 58)
         self.send_btn.setStyleSheet(f"""
             QPushButton {{
@@ -8003,6 +8077,16 @@ class AIAssistantPanel(QWidget):
         self.send_btn.clicked.connect(self._on_send_clicked)
         input_row.addWidget(self.send_btn)
         root.addLayout(input_row)
+
+        # 多彩语义按钮：发送=AI紫、下载=绿、停止=红、测试=青、保存=蓝、目录/导入=幽灵
+        apply_btn(self.send_btn, "ai", radius=10, padding="0 12px", font_size=13)
+        apply_btn(self.test_btn, "info", radius=8, padding="0 14px", font_size=12)
+        apply_btn(self.save_btn, "primary", radius=8, padding="0 14px", font_size=12)
+        apply_btn(self.dl_btn, "success", radius=8, padding="0 14px", font_size=12)
+        apply_btn(self.dl_cancel_btn, "danger", radius=8, padding="0 14px", font_size=12)
+        apply_btn(self.open_dir_btn, "ghost", radius=8, padding="0 14px", font_size=12)
+        apply_btn(self.import_btn, "ghost", radius=8, padding="0 14px", font_size=12)
+        apply_btn(self.settings_btn, "info", soft=True, radius=14, padding="0 14px", font_size=12)
 
     def eventFilter(self, obj, event):
         if obj is self.input_edit and event.type() == QEvent.KeyPress:
@@ -9770,9 +9854,9 @@ class PCLDownloader(QMainWindow):
         # 工具行
         tools = QHBoxLayout()
         tools.setSpacing(8)
-        self._dl_pause_all_btn = QPushButton("全部暂停")
-        self._dl_resume_all_btn = QPushButton("全部继续")
-        self._dl_clear_btn = QPushButton("清除已完成")
+        self._dl_pause_all_btn = QPushButton("❚❚  全部暂停")
+        self._dl_resume_all_btn = QPushButton("▶  全部继续")
+        self._dl_clear_btn = QPushButton("✕  清除已完成")
         for b in (self._dl_pause_all_btn, self._dl_resume_all_btn, self._dl_clear_btn):
             b.setFixedHeight(30)
             b.setCursor(QCursor(Qt.PointingHandCursor))
@@ -9786,6 +9870,9 @@ class PCLDownloader(QMainWindow):
                 QPushButton:disabled {{ color:{TEXT_SECONDARY}; border-color:{BORDER_COLOR}; }}
             """)
             tools.addWidget(b)
+        apply_btn(self._dl_pause_all_btn, "warning", radius=8, padding="0 14px", font_size=12)
+        apply_btn(self._dl_resume_all_btn, "success", radius=8, padding="0 14px", font_size=12)
+        apply_btn(self._dl_clear_btn, "danger", soft=True, radius=8, padding="0 14px", font_size=12)
         tools.addStretch()
         outer.addLayout(tools)
         self._dl_pause_all_btn.clicked.connect(self._dl_pause_all)
@@ -11101,6 +11188,7 @@ class PCLDownloader(QMainWindow):
             QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
         """)
         ms_btn.clicked.connect(self._open_ms_login)
+        apply_btn(ms_btn, "info", radius=10, padding="0 18px", font_size=13)
         ms_btn_row.addWidget(ms_btn)
         ms_btn_row.addStretch()
         ms_lay.addLayout(ms_btn_row)
@@ -13061,6 +13149,7 @@ class PCLDownloader(QMainWindow):
             QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
         """)
         check_btn.clicked.connect(lambda: self._check_updates(auto=False))
+        apply_btn(check_btn, "primary", radius=10, padding="0 18px", font_size=13)
         upd_row.addWidget(check_btn)
         upd_row.addStretch()
         cl_u.addLayout(upd_row)
@@ -14040,6 +14129,7 @@ class PCLDownloader(QMainWindow):
             QPushButton:disabled {{ background: {DISABLED_BTN}; color: {TEXT_SECONDARY}; }}
         """)
         self.detail_dl_btn.clicked.connect(lambda: self._on_detail_download())
+        apply_btn(self.detail_dl_btn, "success", radius=10, padding="0 24px", font_size=13)
         layout.addWidget(self.detail_dl_btn)
 
         # 依赖区（选中版本后填充）
