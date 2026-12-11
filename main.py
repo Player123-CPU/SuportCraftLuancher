@@ -43,7 +43,7 @@ from PySide6.QtGui import (
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.29.0"
+APP_VERSION = "1.29.1"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -1056,6 +1056,12 @@ def build_global_qss():
     各页面内联样式会覆盖对应控件，本 QSS 主要补齐原生类型的默认态、浮层与控件状态。
     """
     btn_qss = glass_button_qss()
+    # 科技玻璃浮层派生色：主色半透明底/描边、青色高亮、主色渐变（下拉项/菜单项选中态）
+    primary_soft = _rgba(0, 120, 215, 0.16)
+    primary_line = _rgba(0, 120, 215, 0.55)
+    cyan_accent = "#39E0FF"
+    grad_primary = ("qlineargradient(x1:0, y1:0, x2:1, y2:1, "
+                    "stop:0 #2F9BF2, stop:1 #0067C0)")
     return f"""
     * {{ outline: none; }}
 
@@ -1082,8 +1088,23 @@ def build_global_qss():
     }}
     QComboBox QAbstractItemView {{
         background: {overlay_surface_bg()}; color: {TEXT_PRIMARY};
-        border: 1px solid {BORDER_COLOR}; border-radius: {RADIUS_SM}px; padding: 4px;
-        selection-background-color: {NAV_SELECTED}; selection-color: {PRIMARY_COLOR};
+        border: 1px solid {primary_line}; border-radius: 12px; padding: 6px;
+        outline: 0; selection-background-color: transparent; selection-color: #FFFFFF;
+    }}
+    QComboBox QAbstractItemView::item {{
+        min-height: 30px; padding: 6px 12px 6px 14px; margin: 1px 2px;
+        border-radius: 8px; border-left: 3px solid transparent;
+        color: {TEXT_PRIMARY};
+    }}
+    QComboBox QAbstractItemView::item:hover {{
+        background: {primary_soft}; color: {PRIMARY_COLOR};
+    }}
+    QComboBox QAbstractItemView::item:selected {{
+        background: {grad_primary}; color: #FFFFFF;
+        border-left: 3px solid {cyan_accent};
+    }}
+    QComboBox QAbstractItemView::item:selected:hover {{
+        background: {grad_primary}; color: #FFFFFF;
     }}
 
     QCheckBox, QRadioButton {{ spacing: 8px; color: {TEXT_PRIMARY}; }}
@@ -1100,16 +1121,25 @@ def build_global_qss():
     QRadioButton::indicator:checked {{ background: {PRIMARY_COLOR}; border: 5px solid {CARD_BG}; }}
 
     QMenu {{
-        background: {overlay_surface_bg()}; border: 1px solid {BORDER_COLOR};
-        border-radius: {RADIUS_MD}px; padding: 6px;
+        background: {overlay_surface_bg()}; border: 1px solid {primary_line};
+        border-radius: 12px; padding: 6px;
     }}
-    QMenu::item {{ background: transparent; color: {TEXT_PRIMARY}; border-radius: {RADIUS_SM}px; padding: 7px 18px; }}
-    QMenu::item:selected {{ background: {NAV_SELECTED}; color: {PRIMARY_COLOR}; }}
+    QMenu::item {{
+        background: transparent; color: {TEXT_PRIMARY}; border-radius: 8px;
+        padding: 7px 18px 7px 14px; margin: 1px 2px;
+        border-left: 3px solid transparent;
+    }}
+    QMenu::item:hover {{ background: {primary_soft}; color: {PRIMARY_COLOR}; }}
+    QMenu::item:selected {{
+        background: {grad_primary}; color: #FFFFFF;
+        border-left: 3px solid {cyan_accent};
+    }}
     QMenu::separator {{ height: 1px; background: {BORDER_COLOR}; margin: 6px 8px; }}
 
     QToolTip {{
         background: {overlay_surface_bg()}; color: {TEXT_PRIMARY};
-        border: 1px solid {BORDER_COLOR}; border-radius: {RADIUS_SM}px; padding: 5px 8px;
+        border: 1px solid {primary_line}; border-radius: 10px;
+        padding: 7px 11px; font-size: 12px;
     }}
 
     QScrollBar:vertical {{ width: 10px; background: transparent; margin: 4px 2px; }}
@@ -5886,6 +5916,9 @@ class _BgWidget(QWidget):
             if CONFIG.get("bg_enabled") and CONFIG.get("bg_image"):
                 p = QPixmap(str(CONFIG["bg_image"]))
                 if not p.isNull():
+                    # 背景图按长边 3200 降采样，避免 4K/原图（数十 MB 位图）常驻内存
+                    if p.width() > 3200 or p.height() > 3200:
+                        p = p.scaled(3200, 3200, Qt.KeepAspectRatio, Qt.SmoothTransformation)
                     self._pix = p
         except Exception:
             self._pix = QPixmap()
@@ -7929,8 +7962,10 @@ class PCLDownloader(QMainWindow):
                 border-top: 5px solid {PRIMARY_COLOR}; margin-right: 8px;
             }}
             QComboBox QAbstractItemView {{
-                background: {overlay_surface_bg()}; color: {TEXT_PRIMARY}; border: 1px solid {BORDER_COLOR};
-                border-radius: {RADIUS_SM}px; selection-background-color: {PRIMARY_COLOR}; selection-color: white;
+                background: {overlay_surface_bg()}; color: {TEXT_PRIMARY};
+                border: 1px solid rgba(0,120,215,0.55);
+                border-radius: 12px; padding: 6px; outline: 0;
+                selection-background-color: transparent; selection-color: #FFFFFF;
             }}
             QCheckBox {{ spacing: 8px; spacing: 8px; }}
             QCheckBox::indicator {{
@@ -7941,8 +7976,9 @@ class PCLDownloader(QMainWindow):
             QCheckBox::indicator:checked {{
                 background: {PRIMARY_COLOR}; border: 1px solid {PRIMARY_COLOR};
             }}
-            QToolTip {{ background: {card_surface_bg()}; color: {TEXT_PRIMARY}; border: 1px solid {BORDER_COLOR};
-                border-radius: 6px; padding: 5px 8px; }}
+            QToolTip {{ background: {overlay_surface_bg()}; color: {TEXT_PRIMARY};
+                border: 1px solid rgba(0,120,215,0.55);
+                border-radius: 10px; padding: 7px 11px; font-size: 12px; }}
         """)
         main_layout = QVBoxLayout(central)
         main_layout.setContentsMargins(0, 0, 0, 0)
@@ -9352,9 +9388,20 @@ class PCLDownloader(QMainWindow):
             pass
         try:
             self._retired_threads.append(t)
-            # 限制保留数量，线程已结束的可以安全释放
-            if len(self._retired_threads) > 40:
-                self._retired_threads = [x for x in self._retired_threads if x.isRunning()]
+            # 已结束的线程立即排队释放，运行中的保留引用避免 GC 导致原生崩溃；
+            # 运行中线程最多保留 16 个，超出丢弃最旧的（其请求中断已发出）。
+            alive = []
+            for x in self._retired_threads:
+                if x.isRunning():
+                    alive.append(x)
+                else:
+                    try:
+                        x.deleteLater()
+                    except Exception:
+                        pass
+            self._retired_threads = alive
+            if len(self._retired_threads) > 16:
+                self._retired_threads = self._retired_threads[-16:]
         except Exception:
             pass
         try:
@@ -10454,9 +10501,22 @@ class PCLDownloader(QMainWindow):
             thumb = QLabel()
             thumb.setFixedHeight(130)
             thumb.setAlignment(Qt.AlignCenter)
-            pm = QPixmap(str(f))
+            # 解码阶段就按缩略图尺寸降采样，避免把整张大截图（数 MB 位图）读进内存
+            pm = QPixmap()
+            try:
+                from PySide6.QtGui import QImageReader
+                reader = QImageReader(str(f))
+                reader.setAutoTransform(True)
+                orig_size = reader.size()
+                if orig_size.isValid() and (orig_size.width() > 240 or orig_size.height() > 130):
+                    reader.setScaledSize(orig_size.scaled(240, 130, Qt.KeepAspectRatio))
+                img = reader.read()
+                if not img.isNull():
+                    pm = QPixmap.fromImage(img)
+            except Exception:
+                pm = QPixmap(str(f))
             if not pm.isNull():
-                thumb.setPixmap(pm.scaled(240, 130, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                thumb.setPixmap(pm)
             else:
                 thumb.setText("（图片无法预览）")
             cl.addWidget(thumb)
