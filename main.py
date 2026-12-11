@@ -9371,8 +9371,50 @@ class PCLDownloader(QMainWindow):
         except Exception:
             pass
 
+    def _apply_bg_text_outlines(self):
+        """自定义壁纸开启时，给当前页加粗标题/强调文字加一圈细对比光晕（近似描边），
+        避免复杂背景上文字发糊；关闭壁纸时移除。只处理可见的加粗标题，卡片正文与按钮
+        已有磨砂承托，不重复加效果（避免大量控件离屏渲染影响滚动性能）。"""
+        try:
+            on = _bg_on()
+            dark = _is_dark_theme()
+            for lb in self.findChildren(QLabel):
+                try:
+                    marked = bool(lb.property("_bgOutline"))
+                    if not on:
+                        if marked:
+                            lb.setGraphicsEffect(None)
+                            lb.setProperty("_bgOutline", False)
+                        continue
+                    if not lb.isVisible():
+                        # 切到其他页后释放旧页的描边效果，避免跨页累积
+                        if marked:
+                            lb.setGraphicsEffect(None)
+                            lb.setProperty("_bgOutline", False)
+                        continue
+                    if marked or lb.graphicsEffect() is not None:
+                        continue
+                    f = lb.font()
+                    # QSS 的 px 字号不会回写 QFont（point/pixel 均为 -1），
+                    # 故以粗体作为标题/强调文字判定；普通正文在磨砂卡片内，不重复加效果。
+                    if not f.bold():
+                        continue
+                    eff = QGraphicsDropShadowEffect(lb)
+                    eff.setBlurRadius(2.2)
+                    eff.setOffset(0, 0)
+                    eff.setColor(QColor(0, 0, 0, 175) if dark else QColor(255, 255, 255, 215))
+                    lb.setGraphicsEffect(eff)
+                    lb.setProperty("_bgOutline", True)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     def _switch_page(self, page):
         self.current_page = page
+        # 各页在本函数内同步构建；QSS 字体 polish 可能晚于首轮事件，故立即+延迟各扫一次
+        QTimer.singleShot(0, self._apply_bg_text_outlines)
+        QTimer.singleShot(180, self._apply_bg_text_outlines)
         self._sync_toolbar(page)
         for key, btn in self.nav_buttons.items():
             btn.setChecked(key == page)
@@ -12383,6 +12425,7 @@ class PCLDownloader(QMainWindow):
             if hasattr(self, "_bg_widget"):
                 self._bg_widget.refresh()
             self._refresh_panel_style()
+            self._apply_bg_text_outlines()
 
         choose_btn = QPushButton("浏览…")
         choose_btn.setFixedHeight(30)
