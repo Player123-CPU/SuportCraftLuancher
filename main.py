@@ -259,7 +259,7 @@ UPDATE_REPO_API = "https://api.github.com/repos/{repo}/releases/latest"
 
 CONFIG = {
     "minecraft_dir": "",        # 空则自动检测
-    "theme": "tech",            # tech / dark / light
+    "theme": "light",           # tech / dark / light（首次启动默认浅色）
     "accent": "cyan",           # cyan / blue / green / purple / orange / pink
     "asset_threads": 24,        # 资源下载并发线程
     "source_mode": "auto",      # auto 智能测速 / mirror 国内镜像 / official 官方源
@@ -807,10 +807,10 @@ def apply_theme(theme=None, accent=None):
     global TEXT_PRIMARY, TEXT_SECONDARY, NAV_BG, NAV_SELECTED, NAV_HOVER
     global BORDER_COLOR, TITLE_BAR_GRADIENT, NAV_SELECTED_BG, NAV_SELECTED_TEXT
 
-    theme = theme or CONFIG.get("theme", "tech")
+    theme = theme or CONFIG.get("theme", "light")
     accent = accent or CONFIG.get("accent", "cyan")
     if theme not in THEME_VALUES:
-        theme = "tech"
+        theme = "light"
     if accent not in ACCENTS:
         accent = "cyan"
 
@@ -838,7 +838,7 @@ def _bg_on():
 
 
 def _is_dark_theme():
-    return str(CONFIG.get("theme", "tech")) in ("dark", "tech")
+    return str(CONFIG.get("theme", "light")) in ("dark", "tech")
 
 
 # 当前自定义背景的平均亮度（0–255），由 _BgWidget 加载图片时写入；None 表示无背景图。
@@ -12251,7 +12251,7 @@ class PCLDownloader(QMainWindow):
         row.addWidget(lb)
         theme_row = QHBoxLayout()
         theme_row.setSpacing(8)
-        cur_theme = CONFIG.get("theme", "tech")
+        cur_theme = CONFIG.get("theme", "light")
         for key, text in (("tech", "深空科技"), ("dark", "深色"), ("light", "浅色")):
             b = self._settings_chip(text, key == cur_theme)
             b.clicked.connect(lambda _=False, k=key: self._set_theme(k))
