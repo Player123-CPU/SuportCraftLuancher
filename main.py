@@ -43,7 +43,7 @@ from PySide6.QtGui import (
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.30.1"
+APP_VERSION = "1.31.0"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -1048,6 +1048,33 @@ def button_surface_bg():
     return _frost("button", (255, 255, 255), (38, 40, 45), CARD_BG)
 
 
+def nav_pill_qss():
+    """侧边导航“滑动选中胶囊”的玻璃渐变 + 左侧青色发光指示条。
+
+    选中态不再由每个按钮各自绘制（那样无法平滑滑动），而是由一个独立的
+    QFrame 承载，QPropertyAnimation 在导航项之间移动它。
+    """
+    if _effective_dark():
+        c0 = _rgba_hex(PRIMARY_COLOR, 64)
+        c1 = _rgba_hex(PRIMARY_COLOR, 22)
+        bd = _rgba_hex(PRIMARY_COLOR, 96)
+        glow = _rgba_hex(PRIMARY_HOVER, 235)
+    else:
+        c0 = _rgba_hex(PRIMARY_COLOR, 42)
+        c1 = _rgba_hex(PRIMARY_COLOR, 14)
+        bd = _rgba_hex(PRIMARY_COLOR, 78)
+        glow = _rgba_hex(PRIMARY_COLOR, 220)
+    return f"""
+        QFrame#navPill {{
+            background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                stop:0 {c0}, stop:0.55 {c1}, stop:1 {c1});
+            border: 1px solid {bd};
+            border-left: 3px solid {glow};
+            border-radius: {RADIUS_MD}px;
+        }}
+    """
+
+
 def build_global_qss():
     """全局基础控件样式：统一圆角档位、描边、材质层级与 default/hover/pressed/focus/selected/disabled 状态。
 
@@ -1081,9 +1108,30 @@ def build_global_qss():
     QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{ border: 1px solid {PRIMARY_COLOR}; }}
     QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {{ background: {BG_COLOR}; color: {TEXT_SECONDARY}; }}
 
+    /* 多行文本/日志/浏览器：与输入框同一套玻璃材质，避免深色主题下出现白底 */
+    QPlainTextEdit, QTextBrowser {{
+        background: {input_surface_bg()}; color: {TEXT_PRIMARY};
+        border: 1px solid {BORDER_COLOR}; border-radius: {RADIUS_INPUT}px;
+        padding: 8px 10px; selection-background-color: {PRIMARY_COLOR};
+        selection-color: #FFFFFF;
+    }}
+    QPlainTextEdit:focus, QTextBrowser:focus {{ border: 1px solid {PRIMARY_COLOR}; }}
+    QPlainTextEdit:disabled, QTextBrowser:disabled {{
+        background: {BG_COLOR}; color: {TEXT_SECONDARY};
+    }}
+    QSpinBox::up-button, QDoubleSpinBox::up-button,
+    QSpinBox::down-button, QDoubleSpinBox::down-button {{
+        width: 20px; border: none; background: transparent;
+    }}
+    QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+    QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{
+        background: {primary_soft};
+    }}
+
     QComboBox::drop-down {{ border: none; width: 22px; }}
     QComboBox::down-arrow {{
-        image: none; border-left: 4px solid transparent; border-right: 4px solid transparent;
+        image: none; width: 0; height: 0;
+        border-left: 4px solid transparent; border-right: 4px solid transparent;
         border-top: 5px solid {PRIMARY_COLOR}; margin-right: 8px;
     }}
     QComboBox QAbstractItemView {{
@@ -8326,7 +8374,7 @@ class PCLDownloader(QMainWindow):
             QComboBox:focus {{ border: 1px solid {PRIMARY_COLOR}; }}
             QComboBox::drop-down {{ border: none; width: 24px; }}
             QComboBox::down-arrow {{
-                image: none;
+                image: none; width: 0; height: 0;
                 border-left: 4px solid transparent; border-right: 4px solid transparent;
                 border-top: 5px solid {PRIMARY_COLOR}; margin-right: 8px;
             }}
@@ -8548,6 +8596,9 @@ class PCLDownloader(QMainWindow):
         super().resizeEvent(event)
         self._apply_window_mask()
         self._set_titlebar_floating(not self.isMaximized())
+        # 首次布局/显示前胶囊几何可能为 0，窗口尺寸变化时补一次无动画定位
+        if not getattr(self, "_nav_pill_ready", True):
+            self._move_nav_pill(self.current_page, animate=False)
 
     def _refresh_panel_style(self):
         """背景开关/主题变化后，重刷导航、工具栏、状态栏与内容层底色，让背景图透出。"""
@@ -8558,6 +8609,8 @@ class PCLDownloader(QMainWindow):
             if getattr(self, "_nav", None) is not None:
                 self._nav.setStyleSheet(
                     f"background: {nav_bg}; border-right: 1px solid {BORDER_COLOR};")
+            if getattr(self, "_nav_pill", None) is not None:
+                self._nav_pill.setStyleSheet(nav_pill_qss())
             if getattr(self, "toolbar", None) is not None:
                 self.toolbar.setStyleSheet(
                     f"background: {tb_bg}; border-bottom: 1px solid {BORDER_COLOR};")
@@ -8602,6 +8655,16 @@ class PCLDownloader(QMainWindow):
         layout.setSpacing(4)
 
         self.nav_buttons = {}
+
+        # 滑动选中胶囊：先于按钮创建，保证位于按钮下层（按钮文字/涟漪在上）。
+        # 不加入布局，由 _move_nav_pill 按目标按钮几何绝对定位并做位移动画。
+        self._nav_pill = QFrame(nav)
+        self._nav_pill.setObjectName("navPill")
+        self._nav_pill.setStyleSheet(nav_pill_qss())
+        self._nav_pill.hide()
+        self._nav_pill_anim = None
+        self._nav_pill_ready = False
+
         nav_items = [
             ("启动", "启动器"),
             ("游戏版本", "游戏版本"),
@@ -8618,6 +8681,10 @@ class PCLDownloader(QMainWindow):
             ("设置", "设置"),
         ]
 
+        # 悬停/按下的半透明主色底（玻璃感），所有状态左内边距固定，
+        # 避免旧版 hover 时 padding 变化导致文字左右抖动。
+        hover_bg = _rgba_hex(PRIMARY_COLOR, 26)
+        press_bg = _rgba_hex(PRIMARY_COLOR, 42)
         for key, text in nav_items:
             btn = RippleButton(text)
             btn.setFixedHeight(42)
@@ -8626,7 +8693,7 @@ class PCLDownloader(QMainWindow):
             btn.setStyleSheet(f"""
                 QPushButton {{
                     text-align: left;
-                    padding-left: 15px;
+                    padding-left: 16px;
                     border: none;
                     border-left: 3px solid transparent;
                     background: transparent;
@@ -8637,26 +8704,21 @@ class PCLDownloader(QMainWindow):
                     margin: 2px 0px;
                 }}
                 QPushButton:hover {{
-                    background: {NAV_HOVER};
+                    background: {hover_bg};
                     color: {TEXT_PRIMARY};
-                    border-left: 3px solid {PRIMARY_COLOR};
-                    padding-left: 17px;
                 }}
                 QPushButton:pressed {{
-                    background: {BORDER_COLOR};
-                    padding-left: 17px;
+                    background: {press_bg};
                 }}
                 QPushButton:checked {{
-                    background: {NAV_SELECTED};
-                    border-left: 3px solid {PRIMARY_COLOR};
+                    background: transparent;
+                    border-left: 3px solid transparent;
                     color: {PRIMARY_COLOR};
                     font-weight: 600;
-                    padding-left: 17px;
                 }}
                 QPushButton:checked:hover {{
-                    background: {NAV_HOVER};
+                    background: transparent;
                     color: {PRIMARY_COLOR};
-                    padding-left: 17px;
                 }}
             """)
             btn.clicked.connect(lambda checked, k=key: self._switch_page(k))
@@ -8674,7 +8736,45 @@ class PCLDownloader(QMainWindow):
         # 默认选中 启动器
         self.nav_buttons["启动"].setChecked(True)
         self.current_page = "启动"
+        # 布局完成后再定位胶囊（首次无动画）；窗口首次显示时 showEvent 会兜底。
+        QTimer.singleShot(0, lambda: self._move_nav_pill(self.current_page, animate=False))
         return nav
+
+    def _move_nav_pill(self, key, animate=True):
+        """把滑动选中胶囊移动到指定导航项；几何未就绪时只记录待定位项。"""
+        pill = getattr(self, "_nav_pill", None)
+        btn = self.nav_buttons.get(key) if hasattr(self, "nav_buttons") else None
+        if pill is None or btn is None:
+            return
+        g = btn.geometry()
+        if g.width() <= 2 or g.height() <= 2:
+            self._nav_pill_pending = key
+            return
+        self._nav_pill_pending = None
+        # 首次定位：直接落到目标，不做动画，避免从左上角飞入的突兀感
+        if not getattr(self, "_nav_pill_ready", False) or not animate:
+            if getattr(self, "_nav_pill_anim", None) is not None:
+                try:
+                    self._nav_pill_anim.stop()
+                except Exception:
+                    pass
+            pill.setGeometry(g)
+            pill.show()
+            self._nav_pill_ready = True
+            return
+        if getattr(self, "_nav_pill_anim", None) is not None:
+            try:
+                self._nav_pill_anim.stop()
+            except Exception:
+                pass
+        from PySide6.QtCore import QPropertyAnimation
+        anim = QPropertyAnimation(pill, b"geometry", self)
+        anim.setDuration(DUR_NORMAL)
+        anim.setStartValue(pill.geometry())
+        anim.setEndValue(g)
+        anim.setEasingCurve(easing_curve(EASE_TECH))
+        anim.start()
+        self._nav_pill_anim = anim
 
     def _create_content(self):
         container = QVBoxLayout()
@@ -8699,7 +8799,8 @@ class PCLDownloader(QMainWindow):
             QComboBox:focus {{ border: 1px solid {PRIMARY_COLOR}; }}
             QComboBox::drop-down {{ border: none; width: 22px; }}
             QComboBox::down-arrow {{
-                image: none; border-left: 4px solid transparent; border-right: 4px solid transparent;
+                image: none; width: 0; height: 0;
+                border-left: 4px solid transparent; border-right: 4px solid transparent;
                 border-top: 5px solid {TEXT_SECONDARY}; margin-right: 7px;
             }}
             QComboBox QAbstractItemView {{
@@ -8944,11 +9045,15 @@ class PCLDownloader(QMainWindow):
         self.ai_assistant_btn.setCursor(QCursor(Qt.PointingHandCursor))
         self.ai_assistant_btn.setStyleSheet(f"""
             QPushButton {{
-                background:{primary_glass_bg()}; color:{PRIMARY_COLOR};
+                background:{primary_glass_bg()}; color:#FFFFFF;
                 border:1px solid {primary_glass_border()}; border-radius:8px;
                 padding:0 12px; font-size:11px; font-weight:700;
             }}
-            QPushButton:hover {{ background:{glass_btn_hover_bg()}; }}
+            QPushButton:hover {{
+                background:{primary_glass_bg()};
+                border:1px solid rgba(255,255,255,0.55);
+            }}
+            QPushButton:pressed {{ background:{_rgba_hex(PRIMARY_DARK, 0.95)}; }}
         """)
         self.ai_assistant_btn.clicked.connect(self._open_ai_assistant)
         layout.addWidget(self.ai_assistant_btn)
@@ -8996,6 +9101,8 @@ class PCLDownloader(QMainWindow):
     def showEvent(self, event):
         """首屏自动载入当前页内容：打开就能看到版本列表，而不是空白提示"""
         super().showEvent(event)
+        # 窗口真正显示后导航几何才稳定，确保滑动胶囊落在选中项上
+        QTimer.singleShot(0, lambda: self._move_nav_pill(self.current_page, animate=False))
         if not getattr(self, "_first_shown", False):
             self._first_shown = True
             QTimer.singleShot(120, self._on_first_show)
@@ -9259,6 +9366,8 @@ class PCLDownloader(QMainWindow):
         self._sync_toolbar(page)
         for key, btn in self.nav_buttons.items():
             btn.setChecked(key == page)
+        # 滑动选中胶囊跟随到当前导航项（首次几何未就绪时内部自动延迟定位）
+        self._move_nav_pill(page)
         # 切页即作废还没回来的详情页渲染，避免它晚到后覆盖新页面
         self._detail_seq = getattr(self, "_detail_seq", 0) + 1
 
@@ -9332,12 +9441,15 @@ class PCLDownloader(QMainWindow):
             btn.setStyleSheet(f"""
                 QPushButton {{
                     background: {primary_glass_bg()};
-                    color: {PRIMARY_COLOR};
+                    color: #FFFFFF;
                     border: 1px solid {primary_glass_border()};
                     border-radius: 8px; padding: 0 12px;
                     font-size: 11px; font-weight: 700;
                 }}
-                QPushButton:hover {{ background: {glass_btn_hover_bg()}; }}
+                QPushButton:hover {{
+                    background: {primary_glass_bg()};
+                    border: 1px solid rgba(255,255,255,0.55);
+                }}
             """)
         else:
             btn.setText("下载中心")
