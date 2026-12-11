@@ -612,7 +612,7 @@ body.light .cmdk-box{background:#fff}
         <div class="log-b">
           <h4>拉取失败自动切换推荐备选线路</h4>
           <ul>
-            <li><span class="tag t-fix">修复</span>网页分片 / 流式下载失败，或某镜像因跨域无法在网页内读取时，不再空等超时，自动改用浏览器原生方式下载推荐线路（ghfast 优先），并保留全部备用线路可手动切换。</li>
+            <li><span class="tag t-opt">优化</span>下载过程中不再弹出红色报错；网页分片 / 流式下载失败或镜像受跨域限制时，静默切换并直接通过 ghfast 走浏览器原生下载，仅保留低调的备用线路按钮。</li>
             <li><span class="tag t-opt">优化</span>版本列表拉取遇到网络抖动、429 限流或 5xx 时自动退避重试 3 次；404 等确定性错误不重复请求。</li>
           </ul>
         </div>
@@ -1402,9 +1402,10 @@ async function downloadAsset(asset){
       if(e && e.name === "AbortError") break;
       lastErr = e;
       console.warn("线路失败：", s.name, e);
-      hint.className = "hint err";
-      hint.textContent = "【" + s.name + "】" + friendlyErr(e) + "，自动切换下一线路…";
-      await sleep(600);
+      // 不显示红色报错，静默切换下一线路
+      hint.className = "hint";
+      hint.textContent = "正在切换备用下载线路…";
+      await sleep(400);
     }
   }
 
@@ -1420,26 +1421,16 @@ async function downloadAsset(asset){
   }else{
     const rawUrl = asset.browser_download_url;
     const selId = (document.getElementById("mirrorSelect") || {}).value;
-    const links = nativeSources(rawUrl, selId && selId !== "auto" ? selId : null);
+    // 自动模式直接用 ghfast；用户手动指定线路时尊重其选择
+    const preferred = (selId && selId !== "auto") ? selId : "ghfast";
+    const links = nativeSources(rawUrl, preferred);
     const esc = u => String(u).replace(/"/g, "%22");
-    const reason = lastErr
-      ? friendlyErr(lastErr)
-      : (nativeFallback.length
-          ? "当前线路不允许网页直接读取（跨域限制）"
-          : "下载失败");
-    // 自动用推荐线路走浏览器原生下载：隐藏 iframe 不弹窗、不跳走当前页，
-    // 比 await 之后的 window.open 更不容易被浏览器拦截。
-    let autoStarted = false;
-    if(links.length){
-      autoStarted = nativeTrigger(links[0].url, asset.name);
-    }
-    hint.className = "hint err";
+    const first = links[0] || {name:"ghfast", url:mirrorUrl("https://ghfast.top/", rawUrl)};
+    // 直接交给浏览器原生下载（隐藏 iframe，不弹窗、不跳走页面）
+    nativeTrigger(first.url, asset.name);
+    hint.className = "hint";
     hint.innerHTML =
-      "网页内下载未成功（" + reason + "）。" +
-      (autoStarted
-        ? "已自动改用浏览器下载推荐线路【" + esc(links[0].name) + "】，请留意浏览器下载栏；若没有开始，可点下面任一线路。"
-        : "可点下面任一线路用浏览器直接下载。") +
-      "也可复制直链到 IDM / aria2 / 迅雷多线程下载，或使用 EXE 内置下载中心（支持暂停、分片与断点续传）。" +
+      "正在通过【" + esc(first.name) + "】下载，请留意浏览器下载栏；若没有自动开始，可点下方按钮。" +
       '<div class="dl-fallback-links">' +
       links.map((l, i) =>
         '<a class="dl-fallback-link" href="' + esc(l.url) + '" target="_blank" rel="noopener">' +
