@@ -29,10 +29,10 @@ from PySide6.QtWidgets import (
     QCheckBox, QRadioButton, QTableWidget, QTableWidgetItem,
     QSpinBox, QListWidget, QListWidgetItem, QInputDialog, QHeaderView,
     QDialog, QGridLayout, QDialogButtonBox, QMenu, QToolTip, QSizeGrip,
-    QPlainTextEdit
+    QPlainTextEdit, QTextBrowser
 )
 from PySide6.QtCore import (
-    Qt, QThread, QObject, Signal, QSize, QPoint, QTimer, QUrl, Property, QRect, QRectF,
+    Qt, QThread, QObject, QEvent, Signal, QSize, QPoint, QTimer, QUrl, Property, QRect, QRectF,
     QEasingCurve, QPropertyAnimation, QParallelAnimationGroup
 )
 from PySide6.QtGui import (
@@ -43,7 +43,7 @@ from PySide6.QtGui import (
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.28.0"
+APP_VERSION = "1.29.0"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -7107,6 +7107,670 @@ class BackupWorker(QThread):
 
 
 # ============ 主窗口 ============
+# ================= 本地 AI 助手（小模型 + 离线工具路由） =================
+AI_SYSTEM_PROMPT = (
+    "你是 PCLDownloader 启动器内置的中文助手。回答要简洁、可执行，"
+    "基于用户提供的工具结果，不要编造不存在的功能或链接。"
+    "如果工具结果不足，明确说明并给出可操作的下一步。"
+)
+
+# 意图关键词（顺序敏感：更具体的在前）
+_AI_INTENT_RULES = [
+    ("crash", ("崩溃", "闪退", "启动失败", "打不开游戏", "无法启动", "报错", "异常",
+               "exit code", "退出码", "crash", "报错了", "进不去", "黑屏", "卡住")),
+    ("update", ("更新", "升级", "新版本", "检查更新", "新版")),
+    ("java", ("java", "jdk", "jre", "运行环境", "java 缺失")),
+    ("download", ("下载中心", "暂停下载", "停止下载", "下载任务", "断点续传")),
+    ("open", ("打开", "进入", "去一下", "切换到", "跳到", "页面")),
+    ("search", ("找", "搜", "有没有", "推荐", "模组", "mod", "材质", "光影",
+                "整合包", "资源包", "shader", "texture", "modpack", "优化", "帧率", "性能")),
+    ("help", ("你能做什么", "会什么", "帮助", "怎么用", "功能", "help", "使用说明")),
+]
+
+_AI_PAGE_ALIASES = {
+    "下载": "下载", "下载中心": "下载", "备份": "备份", "存档": "存档",
+    "截图": "截图", "设置": "设置", "账号": "账号", "版本": "版本管理",
+    "游戏版本": "游戏版本", "模组": "MOD", "mod": "MOD", "光影": "光影",
+    "材质": "材质包", "整合包": "整合包", "启动": "启动", "主页": "启动",
+}
+
+_AI_SEARCH_STOPWORDS = {
+    "帮我", "帮忙", "一下", "有没有", "推荐", "找个", "找一", "搜索", "搜一下",
+    "请问", "我想", "需要", "适合", "的", "了", "和", "与", "给我", "这个", "那种",
+    "模组", "mod", "mods", "材质包", "光影", "整合包", "资源包", "游戏", "版本",
+    "可以", "能够", "什么", "哪些", "最好", "好用", "找", "搜",
+}
+
+
+def ai_detect_intent(text):
+    """返回 (intent, query)。query 为提取出的检索词（仅 search 意图使用）。"""
+    low = (text or "").lower()
+    for intent, kws in _AI_INTENT_RULES:
+        if any(k in low for k in kws):
+            return intent, text
+    return "chat", text
+
+
+def ai_extract_query(text):
+    """从自然语言里去掉停用词，留下核心检索词；保留英文 token 与中文片段。"""
+    t = text or ""
+    for w in _AI_SEARCH_STOPWORDS:
+        t = t.replace(w, " ")
+    t = re.sub(r"[，。！？、,.!?；;：:~\"'“”（）()\[\]【】]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t or text
+
+
+def ai_search_mods(query, res_type="mod", mc_version="", loader=""):
+    """调用 Modrinth 检索，返回给模型/用户的结构化文本。"""
+    try:
+        hits = fetch_search_hits(query, res_type, mc_version, loader, limit=5)
+    except Exception as e:
+        return None, friendly_error(e, "联网搜索模组失败")
+    if not hits:
+        return [], "没有检索到匹配的模组，可换个更短的关键词（如“优化”“背包”“光影”），或在 MOD 页手动搜索。"
+    lines = []
+    for h in hits[:5]:
+        name = h.get("title") or h.get("slug") or "未命名"
+        desc = (h.get("description") or "").strip()
+        slug = h.get("slug") or ""
+        downloads = h.get("downloads")
+        dl = f"，下载量 {downloads:,}" if isinstance(downloads, int) else ""
+        lines.append(f"· {name}{dl}：{desc[:120]}" + (f"（slug: {slug}）" if slug else ""))
+    return lines, ""
+
+
+def diagnose_latest_crash(mc_dir):
+    """读取最新崩溃报告/日志尾部，给出中文原因与建议。"""
+    mc = Path(mc_dir) if mc_dir else None
+    if mc is None or not mc.exists():
+        return "还没有设置游戏目录，无法读取崩溃日志。请先在设置里选择 .minecraft 目录。"
+    candidates = []
+    crash_dir = mc / "crash-reports"
+    if crash_dir.exists():
+        candidates += sorted(crash_dir.glob("*.txt"), key=lambda p: p.stat().st_mtime, reverse=True)[:1]
+    latest = mc / "logs" / "latest.log"
+    if latest.exists():
+        candidates.append(latest)
+    if not candidates:
+        return "没有找到崩溃报告或游戏日志。若游戏是直接闪退且未生成报告，可能是 Java 环境、显卡驱动或内存设置问题。"
+    path = candidates[0]
+    try:
+        raw = path.read_text(encoding="utf-8", errors="ignore")[-20000:]
+    except Exception as e:
+        return f"读取日志失败：{friendly_error(e)}"
+
+    rules = [
+        ("OutOfMemoryError|Java heap space|GC overhead",
+         "内存不足（Java 堆溢出）",
+         "在启动设置里调大分配给游戏的内存（建议 4–8GB，按物理内存调整），并关闭占用内存的后台程序；整合包建议至少 6GB。"),
+        ("UnsatisfiedLinkError|GLFW|OpenGL|libGL|显卡|renderer|GPU",
+         "显卡驱动 / OpenGL 图形环境异常",
+         "更新显卡驱动；若为核显或老显卡，尝试降低画质、关闭光影/高清材质；必要时在启动参数中加入软件渲染相关参数。"),
+        ("ClassNotFoundException|NoClassDefFoundError|ClassNotFound",
+         "缺少模组依赖或模组版本不匹配",
+         "通常是某个模组缺少前置库，或模组与游戏/加载器版本不一致。打开 MOD 页检查“必需前置”，并确认游戏版本与 Fabric/Forge 版本匹配。"),
+        ("Missing dependency|ModResolutionException|requires|dependency.*not found",
+         "模组前置依赖缺失",
+         "按日志里的模组名安装对应前置（如 Fabric API、Kotlin for Forge、Architectury 等），或使用启动器的“依赖安装”功能。"),
+        ("UnsupportedClassVersionError|Java version|requires Java|JRE version",
+         "Java 版本不满足要求",
+         "新版 MC/加载器需要更高版本 Java（如 1.20.5+ 常需 Java 21）。可在启动器中使用“自动下载 Java”，或在设置里指定正确的 Java 路径。"),
+        ("AccessDeniedException|Permission denied|拒绝访问|文件正在被另一个进程使用|另一个程序",
+         "文件权限或被占用",
+         "关闭正在运行的游戏/启动器/杀毒扫描，检查游戏目录是否需要管理员权限，或更换到非系统保护目录。"),
+        ("No space left|磁盘空间不足|Disk full",
+         "磁盘空间不足",
+         "清理磁盘，或在“清理临时文件/旧版本”中释放空间。"),
+        ("Connection reset|SocketTimeout|UnknownHost|网络|timed out|Connection refused",
+         "网络连接问题",
+         "检查网络与代理；下载源可在设置中切换镜像/加速节点。"),
+        ("exit code 13|exit code 13|SIGSEGV|EXCEPTION_ACCESS_VIOLATION",
+         "原生崩溃（常与显卡驱动/内存/杀毒有关）",
+         "更新显卡驱动、调低内存与画质、暂时关闭杀毒的实时扫描后重试；若仍复现，把完整崩溃报告发给开发者。"),
+    ]
+    hit_title, hit_advice = "", ""
+    for pat, title, advice in rules:
+        if re.search(pat, raw, re.IGNORECASE):
+            hit_title, hit_advice = title, advice
+            break
+
+    # 提取最有信息量的异常行
+    key_lines = []
+    for line in raw.splitlines():
+        if re.search(r"(Exception|Error|Caused by|at \w+\.)", line) and len(line) < 300:
+            key_lines.append(line.strip())
+        if len(key_lines) >= 6:
+            break
+    snippet = "\n".join(key_lines[-6:]) if key_lines else raw[-600:]
+
+    head = f"检测到的问题：{hit_title}\n建议：{hit_advice}\n" if hit_title else (
+        "日志中没有匹配到常见崩溃类型，下面是关键异常片段，可据此进一步排查：\n")
+    return f"{head}\n关键日志：\n{snippet}"
+
+
+def ai_plan_action(intent, text):
+    """返回需要在主线程执行的界面动作（switch 页面等），无则 None。"""
+    if intent == "open":
+        for alias, page in _AI_PAGE_ALIASES.items():
+            if alias in text.lower() or alias in text:
+                return ("switch", page)
+        return ("switch", "下载")
+    if intent == "download":
+        return ("switch", "下载")
+    if intent == "update":
+        return ("update", None)
+    if intent == "java":
+        return ("java", None)
+    return None
+
+
+def ai_offline_answer(intent, text, mc_dir, mc_version="", loader=""):
+    """模型不可用时的确定性工具回答。返回 (answer, action)。"""
+    action = ai_plan_action(intent, text)
+    if intent == "search":
+        q = ai_extract_query(text)
+        res_type = "mod"
+        if any(k in text for k in ("光影", "shader")):
+            res_type = "shader"
+        elif any(k in text for k in ("材质", "资源包", "texture")):
+            res_type = "resourcepack"
+        elif any(k in text for k in ("整合包", "modpack", "整合")):
+            res_type = "modpack"
+        lines, err = ai_search_mods(q, res_type, mc_version, loader)
+        if err:
+            return f"我尝试联网搜索，但{err}。", action
+        if not lines:
+            return err or "没有找到匹配结果。", action
+        return ("我按“" + q + "”找到了这些资源（来自 Modrinth）：\n"
+                + "\n".join(lines)
+                + "\n\n需要的话可以在 MOD/资源页查看详情并安装。"), action
+    if intent == "crash":
+        return diagnose_latest_crash(mc_dir), action
+    if intent == "update":
+        return ("可以在「设置 → 检查更新」升级，或直接打开下载中心查看更新包下载进度。",
+                ("switch", "下载"))
+    if intent == "java":
+        return ("如果提示缺少 Java，可在启动时让启动器自动下载内置 Java；也可以在设置里手动指定 Java 路径。",
+                None)
+    if intent == "download":
+        return ("已为你打开下载中心。暂停会保留分片并在继续时续传；停止会删除已下载的临时文件。",
+                ("switch", "下载"))
+    if intent == "open":
+        if action and action[0] == "switch":
+            return f"好的，已为你切换到「{action[1]}」页面。", action
+        return "你可以告诉我要打开的页面，例如“打开备份”“去设置”“进入下载中心”。", None
+    if intent == "help":
+        return ("我可以帮你：\n"
+                "1. 搜索模组/光影/材质/整合包并看简介；\n"
+                "2. 读取崩溃日志并给出中文原因与修复建议；\n"
+                "3. 打开下载中心、备份、设置等页面；\n"
+                "4. 引导更新与 Java 下载。\n"
+                "连接本地小模型（Ollama）后还能自由对话和总结。"), None
+    return ("我现在运行在离线规则模式，能处理找模组、崩溃诊断、打开页面等指令。"
+            "连接 Ollama 本地模型后可以进行更自由的对话。你可以试试“帮我找优化帧率的模组”"
+            "或“游戏崩溃了怎么办”。"), None
+
+
+def ai_ollama_stream(base_url, model, messages, stop_event, on_chunk):
+    url = (base_url or "http://127.0.0.1:11434").rstrip("/") + "/api/chat"
+    payload = {"model": model, "messages": messages, "stream": True}
+    with requests.post(url, json=payload, stream=True, timeout=(5, 120)) as r:
+        r.raise_for_status()
+        for raw in r.iter_lines():
+            if stop_event is not None and stop_event.is_set():
+                break
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw.decode("utf-8", "ignore"))
+            except Exception:
+                continue
+            piece = (obj.get("message") or {}).get("content") or ""
+            if piece:
+                on_chunk(piece)
+            if obj.get("done"):
+                break
+
+
+def ai_openai_stream(base_url, api_key, model, messages, stop_event, on_chunk):
+    url = (base_url or "https://api.openai.com/v1").rstrip("/") + "/chat/completions"
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    payload = {"model": model, "messages": messages, "stream": True}
+    with requests.post(url, json=payload, headers=headers, stream=True, timeout=(5, 120)) as r:
+        r.raise_for_status()
+        for raw in r.iter_lines():
+            if stop_event is not None and stop_event.is_set():
+                break
+            if not raw:
+                continue
+            line = raw.decode("utf-8", "ignore").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                obj = json.loads(data)
+                piece = obj["choices"][0]["delta"].get("content", "")
+            except Exception:
+                continue
+            if piece:
+                on_chunk(piece)
+
+
+class AIWorker(QThread):
+    chunk = Signal(str)
+    done = Signal(str, object)   # 完整回复, action
+    failed = Signal(str)
+
+    def __init__(self, text, history, mc_dir, mc_version="", loader="",
+                 provider="ollama", model="qwen2.5:1.5b", base_url="", api_key=""):
+        super().__init__()
+        self.text = text
+        self.history = history or []
+        self.mc_dir = mc_dir
+        self.mc_version = mc_version
+        self.loader = loader
+        self.provider = provider
+        self.model = model
+        self.base_url = base_url
+        self.api_key = api_key
+        import threading
+        self._stop = threading.Event()
+
+    def stop(self):
+        self._stop.set()
+
+    def run(self):
+        try:
+            intent, _q = ai_detect_intent(self.text)
+            tool_answer, action = ai_offline_answer(
+                intent, self.text, self.mc_dir, self.mc_version, self.loader)
+
+            # 离线规则模式：不调用大模型
+            if self.provider == "offline" or not self.model:
+                self.done.emit(tool_answer, action)
+                return
+
+            messages = [{"role": "system", "content": AI_SYSTEM_PROMPT}]
+            messages += self.history[-8:]
+            # 把工具结果作为上下文（模型不可用时上面的模板答案就是最终回复）
+            if intent != "chat":
+                messages.append({
+                    "role": "system",
+                    "content": "以下是工具返回的真实信息，请据此用中文简洁回答：\n" + tool_answer,
+                })
+            messages.append({"role": "user", "content": self.text})
+
+            parts = []
+
+            def on_chunk(piece):
+                parts.append(piece)
+                self.chunk.emit(piece)
+
+            if self.provider == "openai":
+                ai_openai_stream(self.base_url, self.api_key, self.model,
+                                 messages, self._stop, on_chunk)
+            else:
+                ai_ollama_stream(self.base_url, self.model, messages,
+                                  self._stop, on_chunk)
+
+            full = "".join(parts).strip()
+            if not full:
+                # 模型返回空（可能是不支持工具/模型异常），回退模板
+                full = tool_answer
+            self.done.emit(full, action)
+        except Exception as e:
+            # 模型连不上时，优雅降级到离线规则，而不是报错卡死
+            try:
+                intent, _ = ai_detect_intent(self.text)
+                fallback, action = ai_offline_answer(
+                    intent, self.text, self.mc_dir, self.mc_version, self.loader)
+                hint = friendly_error(e, "本地模型连接失败")
+                self.done.emit(
+                    f"{fallback}\n\n（本地模型未响应：{hint} 已使用离线规则回答。"
+                    "可在设置中检查 Ollama 是否启动、模型是否已拉取。）", action)
+            except Exception:
+                self.failed.emit(friendly_error(e, "AI 助手出错"))
+
+
+class _AIConnTest(QThread):
+    ok = Signal(str)
+    fail = Signal(str)
+
+    def __init__(self, provider, base_url, api_key):
+        super().__init__()
+        self.provider = provider
+        self.base_url = base_url
+        self.api_key = api_key
+
+    def run(self):
+        try:
+            if self.provider == "openai":
+                url = self.base_url.rstrip("/") + "/models"
+                headers = {"Authorization": f"Bearer {self.api_key}"}
+                r = requests.get(url, headers=headers, timeout=(5, 15))
+                r.raise_for_status()
+                self.ok.emit("连接成功，云端接口可用。")
+            else:
+                url = self.base_url.rstrip("/") + "/api/tags"
+                r = requests.get(url, timeout=(3, 8))
+                r.raise_for_status()
+                models = [m.get("name", "") for m in r.json().get("models", [])]
+                self.ok.emit("已连接 Ollama。" + ("已安装模型：" + "、".join(models[:6]) if models else "尚未拉取模型。"))
+        except Exception as e:
+            self.fail.emit(friendly_error(e, "连接失败"))
+
+
+class AIAssistantDialog(QDialog):
+    """本地 AI 助手：小模型流式对话 + 离线工具路由，非模态悬浮窗口。"""
+
+    def __init__(self, parent=None, mc_dir="", mc_version="", loader="", action_cb=None):
+        super().__init__(parent)
+        self.setWindowTitle("本地 AI 助手")
+        self.resize(780, 620)
+        self.setMinimumSize(620, 480)
+        self.mc_dir = mc_dir
+        self.mc_version = mc_version
+        self.loader = loader
+        self.action_cb = action_cb
+        self.messages = []
+        self.worker = None
+        self.conn_test = None
+        self._stream_buf = ""
+        self._build_ui()
+        self._load_settings()
+        self._render()
+
+    def _build_ui(self):
+        self.setStyleSheet(f"""
+            QDialog {{ background: {soft_surface_bg()}; }}
+            QLabel {{ color: {TEXT_PRIMARY}; }}
+            QPushButton {{
+                background:{glass_btn_bg()}; color:{TEXT_PRIMARY};
+                border:1px solid {glass_btn_border()}; border-radius:8px;
+                padding:5px 12px; font-size:12px; font-weight:600;
+            }}
+            QPushButton:hover {{ background:{glass_btn_hover_bg()}; border:1px solid {PRIMARY_COLOR}; color:{PRIMARY_COLOR}; }}
+            QPushButton:disabled {{ color:{TEXT_SECONDARY}; }}
+            QLineEdit, QComboBox, QPlainTextEdit {{
+                background:rgba(0,0,0,0.18); color:{TEXT_PRIMARY};
+                border:1px solid {glass_btn_border()}; border-radius:8px;
+                padding:6px 10px; font-size:12px;
+            }}
+            QLineEdit:focus, QPlainTextEdit:focus {{ border:1px solid {PRIMARY_COLOR}; }}
+            QComboBox QAbstractItemView {{
+                background:{soft_surface_bg()}; color:{TEXT_PRIMARY};
+                selection-background-color:{PRIMARY_COLOR};
+            }}
+        """)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        top = QHBoxLayout()
+        title = QLabel("AI 助手")
+        title.setStyleSheet(f"font-size:17px;font-weight:800;")
+        self.status_dot = QLabel("●")
+        self.status_dot.setStyleSheet(f"color:{TEXT_SECONDARY};font-size:12px;")
+        self.status_text = QLabel("未检测模型")
+        self.status_text.setStyleSheet(f"color:{TEXT_SECONDARY};font-size:11px;")
+        top.addWidget(title)
+        top.addWidget(self.status_dot)
+        top.addWidget(self.status_text)
+        top.addStretch()
+        self.settings_btn = QPushButton("模型设置")
+        self.settings_btn.clicked.connect(self._toggle_settings)
+        top.addWidget(self.settings_btn)
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(self.reject)
+        top.addWidget(close_btn)
+        root.addLayout(top)
+
+        # 设置面板
+        self.settings_box = QFrame()
+        self.settings_box.setVisible(False)
+        self.settings_box.setStyleSheet(f"""
+            QFrame {{ background:rgba(0,0,0,0.08); border:1px solid {glass_btn_border()};
+                      border-radius:10px; }}
+        """)
+        sl = QVBoxLayout(self.settings_box)
+        sl.setContentsMargins(12, 10, 12, 10)
+        sl.setSpacing(8)
+        row1 = QHBoxLayout()
+        row1.addWidget(QLabel("引擎"))
+        self.provider_combo = QComboBox()
+        self.provider_combo.addItems(["ollama", "openai", "offline"])
+        row1.addWidget(self.provider_combo)
+        row1.addWidget(QLabel("模型"))
+        self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        self.model_combo.addItems(["qwen2.5:1.5b", "qwen2.5:0.5b", "qwen2.5:3b"])
+        row1.addWidget(self.model_combo, 1)
+        sl.addLayout(row1)
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("地址"))
+        self.base_edit = QLineEdit()
+        self.base_edit.setPlaceholderText("Ollama: http://127.0.0.1:11434")
+        row2.addWidget(self.base_edit, 1)
+        sl.addLayout(row2)
+        row3 = QHBoxLayout()
+        row3.addWidget(QLabel("API Key"))
+        self.key_edit = QLineEdit()
+        self.key_edit.setEchoMode(QLineEdit.Password)
+        self.key_edit.setPlaceholderText("仅云端 OpenAI 兼容接口需要；本地 Ollama 留空")
+        row3.addWidget(self.key_edit, 1)
+        sl.addLayout(row3)
+        row4 = QHBoxLayout()
+        self.test_btn = QPushButton("测试连接")
+        self.test_btn.clicked.connect(self._test_conn)
+        self.save_btn = QPushButton("保存")
+        self.save_btn.clicked.connect(self._save_settings)
+        row4.addWidget(self.test_btn)
+        row4.addWidget(self.save_btn)
+        row4.addStretch()
+        self.conn_msg = QLabel("")
+        self.conn_msg.setStyleSheet(f"color:{TEXT_SECONDARY};font-size:11px;")
+        row4.addWidget(self.conn_msg, 1)
+        sl.addLayout(row4)
+        hint = QLabel(
+            "本地小模型（推荐 qwen2.5:1.5b，约 1GB）：\n"
+            "1. 安装 Ollama：https://ollama.com/download\n"
+            "2. 命令行执行：ollama pull qwen2.5:1.5b\n"
+            "3. 保持 Ollama 运行，回到这里发送消息。\n"
+            "不想装模型可把引擎切到 offline，仍可使用找模组/崩溃诊断/打开页面等工具。"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color:{TEXT_SECONDARY};font-size:11px;line-height:1.6;")
+        sl.addWidget(hint)
+        root.addWidget(self.settings_box)
+
+        self.chat_view = QTextBrowser()
+        self.chat_view.setOpenExternalLinks(True)
+        self.chat_view.setStyleSheet(f"""
+            QTextBrowser {{
+                background:rgba(0,0,0,0.18); color:{TEXT_PRIMARY};
+                border:1px solid {glass_btn_border()};
+                border-radius:12px; padding:10px; font-size:13px;
+            }}
+        """)
+        root.addWidget(self.chat_view, 1)
+
+        chips = QHBoxLayout()
+        for text in ("帮我找优化帧率的模组", "游戏崩溃了怎么办", "打开下载中心", "你能做什么"):
+            b = QPushButton(text)
+            b.setFixedHeight(28)
+            b.clicked.connect(lambda _=False, t=text: self._send_text(t))
+            chips.addWidget(b)
+        chips.addStretch()
+        root.addLayout(chips)
+
+        input_row = QHBoxLayout()
+        self.input_edit = QPlainTextEdit()
+        self.input_edit.setFixedHeight(58)
+        self.input_edit.setPlaceholderText("输入问题，回车发送，Shift+回车换行")
+        self.input_edit.installEventFilter(self)
+        input_row.addWidget(self.input_edit, 1)
+        self.send_btn = QPushButton("发送")
+        self.send_btn.setFixedSize(72, 58)
+        self.send_btn.setStyleSheet(f"""
+            QPushButton {{
+                background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {PRIMARY_HOVER},stop:1 {PRIMARY_COLOR});
+                color:white;border:1px solid {primary_glass_border()};
+                border-radius:10px;font-weight:700;
+            }}
+        """)
+        self.send_btn.clicked.connect(self._on_send_clicked)
+        input_row.addWidget(self.send_btn)
+        root.addLayout(input_row)
+
+    def eventFilter(self, obj, event):
+        if obj is self.input_edit and event.type() == QEvent.KeyPress:
+            if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not event.modifiers() & Qt.ShiftModifier:
+                self._on_send_clicked()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _toggle_settings(self):
+        self.settings_box.setVisible(not self.settings_box.isVisible())
+
+    def _load_settings(self):
+        self.provider_combo.setCurrentText(str(CONFIG.get("ai_provider", "ollama")))
+        self.model_combo.setCurrentText(str(CONFIG.get("ai_model", "qwen2.5:1.5b")))
+        self.base_edit.setText(str(CONFIG.get("ai_base_url", "http://127.0.0.1:11434")))
+        self.key_edit.setText(str(CONFIG.get("ai_api_key", "")))
+        try:
+            self.provider_combo.currentIndexChanged.disconnect(self._update_status)
+        except Exception:
+            pass
+        self.provider_combo.currentIndexChanged.connect(self._update_status)
+        self._update_status()
+
+    def _save_settings(self):
+        CONFIG["ai_provider"] = self.provider_combo.currentText()
+        CONFIG["ai_model"] = self.model_combo.currentText().strip()
+        CONFIG["ai_base_url"] = self.base_edit.text().strip()
+        CONFIG["ai_api_key"] = self.key_edit.text().strip()
+        save_config()
+        self._update_status()
+        self.conn_msg.setText("已保存。")
+
+    def _update_status(self):
+        prov = self.provider_combo.currentText()
+        if prov == "offline":
+            self.status_dot.setStyleSheet("color:#8A8F98;")
+            self.status_text.setText("离线规则模式")
+        elif prov == "openai":
+            self.status_dot.setStyleSheet("color:#E0A33E;")
+            self.status_text.setText("云端 API（需 Key）")
+        else:
+            self.status_dot.setStyleSheet("color:#8A8F98;")
+            self.status_text.setText("Ollama 本地模型（发送时连接）")
+
+    def _test_conn(self):
+        self._save_settings()
+        self.test_btn.setEnabled(False)
+        self.conn_msg.setText("正在连接…")
+        self.conn_test = _AIConnTest(
+            self.provider_combo.currentText(),
+            self.base_edit.text().strip(),
+            self.key_edit.text().strip())
+        self.conn_test.ok.connect(lambda m: (self.conn_msg.setText(m),
+                                             self.test_btn.setEnabled(True)))
+        self.conn_test.fail.connect(lambda m: (self.conn_msg.setText(m),
+                                              self.test_btn.setEnabled(True)))
+        self.conn_test.start()
+
+    def _render(self):
+        import html as _html
+        parts = []
+        for role, text in self.messages:
+            body = _html.escape(text or "").replace("\n", "<br>")
+            if role == "user":
+                parts.append(
+                    f'<div style="text-align:right;margin:6px 0;">'
+                    f'<span style="background:{PRIMARY_COLOR};'
+                    f'border-radius:10px;padding:7px 11px;display:inline-block;'
+                    f'max-width:82%;text-align:left;">'
+                    f'<font color="#ffffff">{body}</font></span></div>')
+            else:
+                parts.append(
+                    f'<div style="text-align:left;margin:6px 0;">'
+                    f'<span style="background:rgba(128,128,128,0.20);'
+                    f'border-radius:10px;padding:7px 11px;display:inline-block;'
+                    f'max-width:88%;text-align:left;">'
+                    f'<font color="{TEXT_PRIMARY}">{body}</font></span></div>')
+        self.chat_view.setHtml("".join(parts))
+        self.chat_view.verticalScrollBar().setValue(
+            self.chat_view.verticalScrollBar().maximum())
+
+    def _send_text(self, text):
+        self.input_edit.setPlainText(text)
+        self._on_send_clicked()
+
+    def _on_send_clicked(self):
+        if self.worker and self.worker.isRunning():
+            self.worker.stop()
+            self.send_btn.setText("停止")
+            return
+        text = self.input_edit.toPlainText().strip()
+        if not text:
+            return
+        self.input_edit.clear()
+        self.messages.append(("user", text))
+        self.messages.append(("ai", ""))
+        self._stream_buf = ""
+        self._render()
+        self.send_btn.setText("停止")
+
+        self.worker = AIWorker(
+            text, self.messages[:-2], self.mc_dir, self.mc_version, self.loader,
+            provider=self.provider_combo.currentText(),
+            model=self.model_combo.currentText().strip(),
+            base_url=self.base_edit.text().strip(),
+            api_key=self.key_edit.text().strip())
+        self.worker.chunk.connect(self._on_chunk)
+        self.worker.done.connect(self._on_done)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.start()
+
+    def _on_chunk(self, piece):
+        self._stream_buf += piece
+        if self.messages:
+            self.messages[-1] = ("ai", self._stream_buf)
+        self._render()
+
+    def _on_done(self, full, action):
+        self.send_btn.setText("发送")
+        if self.messages and not self.messages[-1][1]:
+            self.messages[-1] = ("ai", full)
+        elif full and self._stream_buf.strip() and full.strip() != self._stream_buf.strip():
+            # 流式已显示，避免重复；若模型最终给了更完整文本则替换
+            self.messages[-1] = ("ai", full)
+        self._render()
+        if action and self.action_cb:
+            try:
+                self.action_cb(action)
+            except Exception:
+                pass
+
+    def _on_failed(self, msg):
+        self.send_btn.setText("发送")
+        if self.messages:
+            self.messages[-1] = ("ai", f"出错了：{msg}")
+        self._render()
+
+    def closeEvent(self, event):
+        try:
+            if self.worker and self.worker.isRunning():
+                self.worker.stop()
+                self.worker.wait(800)
+        except Exception:
+            pass
+        super().closeEvent(event)
+
+
 class PCLDownloader(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -7869,6 +8533,20 @@ class PCLDownloader(QMainWindow):
         """)
         self.download_center_btn.clicked.connect(lambda: self._switch_page("下载"))
         layout.addWidget(self.download_center_btn)
+
+        self.ai_assistant_btn = QPushButton("AI 助手")
+        self.ai_assistant_btn.setFixedHeight(26)
+        self.ai_assistant_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.ai_assistant_btn.setStyleSheet(f"""
+            QPushButton {{
+                background:{primary_glass_bg()}; color:{PRIMARY_COLOR};
+                border:1px solid {primary_glass_border()}; border-radius:8px;
+                padding:0 12px; font-size:11px; font-weight:700;
+            }}
+            QPushButton:hover {{ background:{glass_btn_hover_bg()}; }}
+        """)
+        self.ai_assistant_btn.clicked.connect(self._open_ai_assistant)
+        layout.addWidget(self.ai_assistant_btn)
         try:
             self.dm = download_manager()
             self.dm.overall.connect(lambda _n: self._update_download_entry())
@@ -8626,6 +9304,35 @@ class PCLDownloader(QMainWindow):
         if tid:
             self._dl_url_edit.clear()
             self._dl_refresh_list()
+
+    def _open_ai_assistant(self):
+        """打开非模态本地 AI 助手（复用同一窗口）。"""
+        try:
+            dlg = getattr(self, "_ai_dlg", None)
+            if dlg is None:
+                mc_ver = getattr(self, "current_mc_version", "") or ""
+                loader = getattr(self, "current_loader", "") or ""
+                dlg = AIAssistantDialog(
+                    self, self.minecraft_dir, mc_ver, loader, self._ai_action)
+                self._ai_dlg = dlg
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+        except Exception as e:
+            QMessageBox.warning(self, "AI 助手", f"无法打开 AI 助手：{e}")
+
+    def _ai_action(self, action):
+        """AI 工具请求在主线程执行的界面动作。"""
+        try:
+            kind, val = action
+            if kind == "switch":
+                self._switch_page(val)
+            elif kind == "update":
+                self._check_updates(False)
+            elif kind == "java":
+                self._switch_page("设置")
+        except Exception:
+            pass
 
     def _stop_thread(self, name, wait_ms=0):
         """安全停掉并"退休"指定线程（默认不阻塞等待）：
@@ -11811,6 +12518,9 @@ class PCLDownloader(QMainWindow):
             {"group": "工具", "title": "检查更新",
              "keywords": "update 升级 新版本",
              "cb": lambda: self._check_updates(False)},
+            {"group": "工具", "title": "本地 AI 助手",
+             "keywords": "ai 助手 对话 找模组 崩溃诊断 本地模型 ollama",
+             "cb": self._open_ai_assistant},
             {"group": "工具", "title": "打开设置",
              "keywords": "settings 配置 偏好",
              "cb": self._show_settings},
