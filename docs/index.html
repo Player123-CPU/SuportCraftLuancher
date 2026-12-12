@@ -608,6 +608,16 @@ body.light .cmdk-box{background:#fff}
     </div>
     <div id="logList" class="reveal">
       <div class="log-item">
+        <div class="log-v">v1.34.8<small>2026-12-13</small></div>
+        <div class="log-b">
+          <h4>下载刷新节流与日志轮转</h4>
+          <ul>
+            <li><span class="tag t-opt">优化</span>单连接高速下载时，进度回调由“每读取一块（约 128KB）一次”收敛为约 120ms 一次，减少高频跨线程界面刷新，下载过程中按钮、动画与滚动更跟手；下载字节统计、断点续传、取消与完成回调不受影响，分片下载原有节流保持一致。</li>
+            <li><span class="tag t-opt">优化</span>全局异常日志 <code>PCL下载器_error.log</code> 增加 2MB 大小轮转，自动保留最近 2 份历史，避免长期使用后日志文件持续膨胀占用磁盘。</li>
+          </ul>
+        </div>
+      </div>
+      <div class="log-item">
         <div class="log-v">v1.34.7<small>2026-12-12</small></div>
         <div class="log-b">
           <h4>分片续传与校验失败清理加固</h4>

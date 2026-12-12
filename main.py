@@ -58,7 +58,7 @@ if sys.platform == "win32":
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.34.7"
+APP_VERSION = "1.34.8"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -1649,6 +1649,7 @@ def _stream_download(url, dest, headers=None, timeout=60, on_progress=None,
         h["Range"] = f"bytes={existing}-"
     t0 = time.time()
     got = 0
+    last_cb = 0.0  # 进度回调节流：高速下载时避免每 128KB 一次跨线程 UI 刷新
     read_to = min(int(timeout or 30), 20)   # 单块读超时，卡死源快速失败
     with HTTP_SESSION.get(url, stream=True, headers=h, timeout=(8, read_to)) as r:
         r.raise_for_status()
@@ -1667,10 +1668,13 @@ def _stream_download(url, dest, headers=None, timeout=60, on_progress=None,
                 f.write(chunk)
                 got += len(chunk)
                 if on_progress:
-                    try:
-                        on_progress(existing + got, (expected + existing) if expected else None)
-                    except Exception:
-                        pass
+                    now = time.time()
+                    if now - last_cb >= 0.12:
+                        last_cb = now
+                        try:
+                            on_progress(existing + got, (expected + existing) if expected else None)
+                        except Exception:
+                            pass
                 # 慢源早退：前几秒吞吐过低直接放弃，交给下一个候选源
                 if low_speed_abort and expected and got < expected * 0.9:
                     el = time.time() - t0
@@ -15413,14 +15417,35 @@ class PCLDownloader(QMainWindow):
 def _setup_error_log():
     """全局异常兜底：任何未捕获异常写入日志文件，避免打包后静默闪退"""
     import traceback
+    import threading
     log_dir = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
     log_path = log_dir / "PCL下载器_error.log"
+    log_lock = threading.Lock()
+    max_log_bytes = 2 * 1024 * 1024  # 单文件 2MB，超出轮转，保留 2 份历史
+
+    def rotate_if_needed():
+        try:
+            if not log_path.exists() or log_path.stat().st_size < max_log_bytes:
+                return
+            # .2 覆盖删除，.1 顺延为 .2，当前文件改名为 .1
+            for i in (2, 1):
+                old = log_path.with_name(log_path.name + f".{i}")
+                if old.exists():
+                    old.unlink()
+            first = log_path.with_name(log_path.name + ".1")
+            if first.exists():
+                first.unlink()
+            log_path.rename(first)
+        except Exception:
+            pass
 
     def hook(exc_type, exc_value, exc_tb):
         try:
-            with open(log_path, "a", encoding="utf-8") as f:
-                f.write("=" * 60 + "\n")
-                f.write("".join(traceback.format_exception(exc_type, exc_value, exc_tb)) + "\n")
+            with log_lock:
+                rotate_if_needed()
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write("=" * 60 + "\n")
+                    f.write("".join(traceback.format_exception(exc_type, exc_value, exc_tb)) + "\n")
         except Exception:
             pass
 
