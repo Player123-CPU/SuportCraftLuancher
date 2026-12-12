@@ -58,7 +58,7 @@ if sys.platform == "win32":
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.34.6"
+APP_VERSION = "1.34.7"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -1750,6 +1750,14 @@ def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=Non
         with HTTP_SESSION.get(url, stream=True, headers=hs, timeout=(8, read_to)) as r:
             if r.status_code not in (206, 200):
                 raise IOError(f"range {r.status_code}")
+            if r.status_code == 200 and have > 0:
+                # 服务器忽略 Range、返回的是整文件而非本片段区间；
+                # 追加会把全量数据拼到已有分片后造成错位/超长。丢弃坏分片并换源重试。
+                try:
+                    pf.unlink()
+                except Exception:
+                    pass
+                raise IOError("range ignored: full body on resume")
             with open(pf, "ab") as f:
                 for chunk in r.iter_content(131072):
                     if not chunk:
@@ -5211,6 +5219,19 @@ class UpdateDownloadThread(QThread):
         try:
             UPDATE_DIR.mkdir(parents=True, exist_ok=True)
             dest = UPDATE_DIR / f"PCLDownloader_new{UPDATE_BIN_SUFFIX}"
+
+            def _discard_bad():
+                # 校验失败时连同分片目录一起清掉，避免损坏分片被反复续传复用
+                import shutil as _shutil
+                for _x in (dest, dest.with_name(dest.name + ".parts")):
+                    try:
+                        if _x.is_dir():
+                            _shutil.rmtree(_x, ignore_errors=True)
+                        elif _x.exists():
+                            _x.unlink()
+                    except Exception:
+                        pass
+
             # 删除上次残留，避免 fast_download 的幂等逻辑跳过无效旧文件
             try:
                 if dest.exists():
@@ -5253,10 +5274,7 @@ class UpdateDownloadThread(QThread):
             # 文件类型校验：确认下到的确实是本平台可执行文件，而不是源码包/错误页面。
             # 这一步能拦住「Release 里误选了 Source code.zip」这类情况。
             if not _is_expected_binary(dest):
-                try:
-                    dest.unlink()
-                except Exception:
-                    pass
+                _discard_bad()
                 self.failed.emit(
                     "下载的文件不是有效的程序包（可能是源码包或错误内容），已删除并停止更新")
                 return
@@ -5269,18 +5287,12 @@ class UpdateDownloadThread(QThread):
                         for chunk in iter(lambda: f.read(1024 * 1024), b""):
                             h.update(chunk)
                 except Exception as e:
-                    try:
-                        dest.unlink()
-                    except Exception:
-                        pass
+                    _discard_bad()
                     self.failed.emit("校验文件失败：" + str(e)[:120])
                     return
                 actual = h.hexdigest()
                 if actual != self.expected_sha256:
-                    try:
-                        dest.unlink()
-                    except Exception:
-                        pass
+                    _discard_bad()
                     self.failed.emit(
                         "文件校验失败，可能下载不完整或被篡改，已删除并停止更新"
                         f"（期望 {self.expected_sha256[:12]}… 实际 {actual[:12]}…）")

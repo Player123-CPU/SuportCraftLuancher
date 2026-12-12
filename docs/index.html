@@ -608,6 +608,16 @@ body.light .cmdk-box{background:#fff}
     </div>
     <div id="logList" class="reveal">
       <div class="log-item">
+        <div class="log-v">v1.34.7<small>2026-12-12</small></div>
+        <div class="log-b">
+          <h4>分片续传与校验失败清理加固</h4>
+          <ul>
+            <li><span class="tag t-fix">修复</span>分片多线程下载在个别加速镜像忽略 Range、返回完整文件时，断点续传会把整文件追加到已有分片后，导致合并后的安装包损坏；现在识别该异常并丢弃坏分片、自动换源重试。</li>
+            <li><span class="tag t-fix">修复</span>更新包 SHA256 完整性校验或文件类型校验失败时，连同残留的分片目录一起清理，避免损坏分片被反复续传、陷入“下载—校验失败”的循环。</li>
+          </ul>
+        </div>
+      </div>
+      <div class="log-item">
         <div class="log-v">v1.34.6<small>2026-12-12</small></div>
         <div class="log-b">
           <h4>更新覆盖加固与一键修复脚本</h4>
