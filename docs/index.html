@@ -608,6 +608,17 @@ body.light .cmdk-box{background:#fff}
     </div>
     <div id="logList" class="reveal">
       <div class="log-item">
+        <div class="log-v">v1.34.6<small>2026-12-12</small></div>
+        <div class="log-b">
+          <h4>更新覆盖加固与一键修复脚本</h4>
+          <ul>
+            <li><span class="tag t-fix">修复</span>旧版在复制重试耗尽后会删除已下载的新包并重启旧程序，导致“更新后仍是旧版本”；现在失败时保留新包，并尽量复制一份 <code>PCLDownloader-new.exe</code> 到安装目录，便于手动覆盖。</li>
+            <li><span class="tag t-fix">修复</span>等待旧进程退出增加超时与强制结束残留进程树；复制重试由 30 次提升到 60 次，改名兜底、工作目录与重启路径保持不变。</li>
+            <li><span class="tag t-new">新增</span>独立的 <code>PCLUpdateHelper.bat</code> 一键更新/修复脚本：不依赖当前程序，自动多线路下载最新固定名版本、关闭占用进程、备份并原地覆盖、重启；失败时保留安装包并给出处理提示。更新卡住或一直停在旧版时，下载该脚本放到 <code>PCLDownloader.exe</code> 同目录双击即可。</li>
+          </ul>
+        </div>
+      </div>
+      <div class="log-item">
         <div class="log-v">下载页<small>2026-12-12</small></div>
         <div class="log-b">
           <h4>拉取失败自动切换推荐备选线路</h4>
@@ -767,6 +778,17 @@ body.light .cmdk-box{background:#fff}
       <div class="card reveal"><div class="step-ico">1</div><h4>下载对应版本</h4><p>Windows 下载固定文件名 <code>PCLDownloader.exe</code>，关闭旧程序后放到原目录同名覆盖即可；Linux / macOS 在下载卡片切换标签获取。应用内“检查更新”会自动在原路径覆盖并重启，无需手动找文件。</p></div>
       <div class="card reveal"><div class="step-ico">2</div><h4>放到任意目录运行</h4><p>单文件绿色版，无需安装。首次启动会自动创建配置目录。</p></div>
       <div class="card reveal"><div class="step-ico">3</div><h4>可选：启用 AI 助手</h4><p>安装 Ollama 后执行 <code>ollama pull qwen2.5:1.5b</code>，保持运行即可对话。</p></div>
+    </div>
+    <div class="card reveal" style="margin-top:16px;border-color:rgba(120,170,255,.35)">
+      <h4 style="margin-bottom:8px">自动更新卡住、或更新后仍是旧版本？</h4>
+      <p style="margin-bottom:12px;opacity:.85;line-height:1.7">
+        下载独立的 <code>PCLUpdateHelper.bat</code>，放到 <code>PCLDownloader.exe</code> 同一目录后双击。它会自动下载最新版、关闭占用进程、备份旧版并原地覆盖重启；若被杀毒或权限拦截，会保留安装包并给出提示。也可以直接下载 <code>PCLDownloader.exe</code>，关闭程序后同名覆盖。
+      </p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <a class="btn btn-primary btn-sm" href="https://ghfast.top/https://github.com/Player123-CPU/SuportCraftLuancher/releases/latest/download/PCLUpdateHelper.bat" download>下载一键修复脚本（国内加速）</a>
+        <a class="btn btn-ghost btn-sm" href="https://github.com/Player123-CPU/SuportCraftLuancher/releases/latest/download/PCLUpdateHelper.bat" download>官方源下载</a>
+        <a class="btn btn-ghost btn-sm" href="https://github.com/Player123-CPU/SuportCraftLuancher/releases/latest/download/PCLDownloader.exe" download>直接下载最新 EXE</a>
+      </div>
     </div>
     <div class="card reveal" style="margin-top:16px">
       <h4 style="margin-bottom:10px">本地 AI 助手（可选）</h4>

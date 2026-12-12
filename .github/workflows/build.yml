@@ -240,6 +240,12 @@ jobs:
           tar -C "$TMPD2" -czf "release/PCLDownloader-linux.tar.gz" "PCLDownloader-linux"
           rm -rf "$TMPD2"
 
+          # 一键更新/修复脚本：转 GBK + CRLF，保证 Windows cmd 下中文与 goto 标签解析稳定
+          if [ -f scripts/PCLUpdateHelper.bat ]; then
+            iconv -f UTF-8 -t GBK scripts/PCLUpdateHelper.bat | sed 's/$/\r/' > release/PCLUpdateHelper.bat
+            echo "PCLUpdateHelper.bat -> GBK/CRLF $(stat -c%s release/PCLUpdateHelper.bat) bytes"
+          fi
+
           # 全资产 SHA256 校验和（release 目录内除 SHA256SUMS.txt 自身外的全部文件）
           (cd release && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 \
             | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
