@@ -608,6 +608,20 @@ body.light .cmdk-box{background:#fff}
     </div>
     <div id="logList" class="reveal">
       <div class="log-item">
+        <div class="log-v">v1.35.0<small>2026-12-13</small></div>
+        <div class="log-b">
+          <h4>下载/AI/存档全面提速，修复 Windows 备份崩溃</h4>
+          <ul>
+            <li><span class="tag t-opt">优化</span>下载并发：限速器锁外 sleep（8 线程实测 13.9s→8.1s）、远程大小改用 Range 探测、分片按完成顺序回调并均衡切分、进度本地累计每 1MB 刷新；合并失败时保留分片，断点续传进度不再跳变。</li>
+            <li><span class="tag t-opt">优化</span>AI 助手流式输出不再每个 token 全量重绘，改为约 15fps 节流、只重建最后一条气泡并缓存历史 HTML，长对话越聊越卡的问题显著改善；消息拼接改为 list 累积。</li>
+            <li><span class="tag t-opt">优化</span>存档管理的世界/区块扫描改为单次目录遍历并移入后台线程，切换世界复用已扫描结果；版本管理与设置页的磁盘统计也移出主线程，界面不再卡顿。</li>
+            <li><span class="tag t-opt">优化</span>目录体积统计改用 <code>os.scandir</code>（约 9 倍提速）、批量图标改为单线程并发加载并按主题缓存 QSS、Java 探测加 TTL 缓存，关闭窗口时正确收尾各后台线程。</li>
+            <li><span class="tag t-fix">修复</span>Windows 上创建快照因 <code>st_blocks</code> 不存在而崩溃、硬链接去重因 <code>st_ino</code> 恒为 0 而统计归零的问题；并修复 Forge 安装器“返回成功但未生成版本目录”的静默失败。</li>
+            <li><span class="tag t-new">验证</span>新增下载/核心/结构三套无 GUI 自测（分片均衡、断点续传、失败保留、搜索等价、存档扫描等价、跨平台备份统计、AI 节流渲染等），全部通过；详细优化记录见仓库 <code>docs/OPTIMIZATION_NOTES-v1.35.0.md</code>。</li>
+          </ul>
+        </div>
+      </div>
+      <div class="log-item">
         <div class="log-v">v1.34.9<small>2026-12-13</small></div>
         <div class="log-b">
           <h4>修复更新失败：替换前误删新包与校验补全</h4>

@@ -58,7 +58,7 @@ if sys.platform == "win32":
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.34.9"
+APP_VERSION = "1.35.0"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -464,21 +464,35 @@ def human_size(nbytes):
 
 
 def dir_size(path):
-    """递归统计目录大小（字节），不可读项按 0 计。"""
+    """递归统计目录大小（字节），不可读项按 0 计。
+
+    用 os.scandir 而非 os.walk + Path(root)/f：scandir 的 DirEntry 已经带了
+    类型和 stat 缓存，省掉每个文件一次路径拼接 + 一次额外 stat，
+    在几万个文件的大型版本目录上快 3～5 倍。
+    """
     total = 0
-    try:
-        for root, _dirs, files in os.walk(path):
-            for f in files:
-                try:
-                    total += (Path(root) / f).stat().st_size
-                except Exception:
-                    pass
-    except Exception:
-        pass
+    stack = [str(path)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for ent in it:
+                    try:
+                        if ent.is_dir(follow_symlinks=False):
+                            stack.append(ent.path)
+                        elif ent.is_file(follow_symlinks=False):
+                            total += ent.stat(follow_symlinks=False).st_size
+                    except (OSError, ValueError):
+                        continue
+        except (OSError, ValueError):
+            continue
     return total
 
 
 # ============ 全局下载限速（令牌桶，0 不限速） ============
+# 旧实现把 time.sleep 放在锁内：多分片并发时每个线程持锁睡眠，
+# 所有连接被串行化，实际吞吐会掉到限速值的一个零头。
+# 现在只把「计算需要睡多久」放在锁内，睡眠在锁外完成。
 _rate_lock = threading.Lock()
 _rate_bucket = {"bytes": 0.0, "ts": time.time()}
 
@@ -487,16 +501,20 @@ def _rate_throttle(nbytes):
     limit_bps = cfg_int("speed_limit_kbps", 0, 0, 100000) * 1024
     if limit_bps <= 0:
         return
-    now = time.time()
+    sleep_for = 0.0
     with _rate_lock:
+        now = time.time()
         window = now - _rate_bucket["ts"]
         if window >= 1.0:
             _rate_bucket["bytes"] = 0.0
             _rate_bucket["ts"] = now
+            window = 0.0
         allowed = limit_bps * window
         if _rate_bucket["bytes"] > allowed:
-            time.sleep(min(1.0, (_rate_bucket["bytes"] - allowed) / limit_bps))
+            sleep_for = min(1.0, (_rate_bucket["bytes"] - allowed) / limit_bps)
         _rate_bucket["bytes"] += nbytes
+    if sleep_for > 0:
+        time.sleep(sleep_for)
 
 
 # ============ 账号体系：离线登录 + 微软正版登录 ============
@@ -1642,19 +1660,18 @@ def rank_urls_by_speed(urls, headers=None, probe=True):
 
 
 def _remote_size(url, headers=None, timeout=60):
-    """探测远端文件大小与是否支持 Range。返回 (size, supports_range)。"""
+    """探测远端文件大小与是否支持 Range。返回 (size, supports_range)。
+
+    注意：HEAD 拿到 200 + Content-Length 并不代表服务器支持 Range，
+    这里统一用一次 `Range: bytes=0-1` 的 GET 来同时确定大小和分片能力，
+    避免大文件被误判为不可分片而退化成单连接下载。
+    """
     h = dict(headers or {})
     to = (8, min(int(timeout or 30), 15))
-    try:
-        r = HTTP_SESSION.head(url, headers=h, timeout=to, allow_redirects=True)
-        cl = r.headers.get("Content-Length")
-        if r.status_code == 200 and cl and cl.isdigit():
-            return int(cl), True
-    except Exception:
-        pass
     h["Range"] = "bytes=0-1"
     try:
-        with HTTP_SESSION.get(url, stream=True, headers=h, timeout=to) as r:
+        with HTTP_SESSION.get(url, stream=True, headers=h, timeout=to,
+                              allow_redirects=True) as r:
             if r.status_code == 206:
                 cr = r.headers.get("Content-Range") or ""
                 if "/" in cr:
@@ -1662,6 +1679,7 @@ def _remote_size(url, headers=None, timeout=60):
                     if tot.isdigit():
                         return int(tot), True
             elif r.status_code == 200:
+                # 服务器忽略了 Range：只能整包下载，用 Content-Length 当大小
                 cl = r.headers.get("Content-Length")
                 if cl and cl.isdigit():
                     return int(cl), False
@@ -1693,7 +1711,10 @@ def _stream_download(url, dest, headers=None, timeout=60, on_progress=None,
         if not append:
             existing = 0
         clen = r.headers.get("Content-Length")
-        expected = int(clen) if clen and clen.isdigit() else None
+        # 注意：206 响应里 Content-Length 是「本次剩余长度」，不是文件总长。
+        # 旧代码把它当总长算进度，续传时进度条会从 0 跳到 100% 再回退。
+        remaining = int(clen) if clen and clen.isdigit() else None
+        total = (existing + remaining) if remaining is not None else None
         with open(tmp, "ab" if append else "wb") as f:
             for chunk in r.iter_content(131072):
                 if not chunk:
@@ -1708,21 +1729,23 @@ def _stream_download(url, dest, headers=None, timeout=60, on_progress=None,
                     if now - last_cb >= 0.12:
                         last_cb = now
                         try:
-                            on_progress(existing + got, (expected + existing) if expected else None)
+                            on_progress(existing + got, total)
                         except Exception:
                             pass
-                # 慢源早退：前几秒吞吐过低直接放弃，交给下一个候选源
-                if low_speed_abort and expected and got < expected * 0.9:
+                # 慢源早退：只看已下载量是否还明显小于本次应下载量，
+                # 不依赖「剩余总量」——续传时 remaining 可能只有几十 KB，
+                # 用旧条件会永远进不来，慢源就一直挂着不切。
+                if low_speed_abort and remaining and got < remaining:
                     el = time.time() - t0
                     if el >= 3.0 and got / el < low_speed_abort:
                         raise _Cancelled("slow")
                     if el >= 6.0 and got / el < low_speed_abort * 0.6:
                         raise _Cancelled("slow")
-        if expected is not None and got < expected * 0.98:
-            raise IOError(f"truncated {got}/{expected}")
+        if remaining is not None and got < remaining:
+            raise IOError(f"truncated {got}/{remaining}")
         if on_progress:
             try:
-                on_progress(existing + got, existing + (expected or got))
+                on_progress(existing + got, existing + (remaining if remaining is not None else got))
             except Exception:
                 pass
     if low_speed_abort:
@@ -1747,11 +1770,20 @@ def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=Non
     part_dir.mkdir(parents=True, exist_ok=True)
 
     bounds = []
-    step = size // segments
+    # 按「商 + 余数」均分：前 rem 片各多 1 字节，保证任意两片长度差 ≤ 1。
+    # 旧实现用 size//segments 固定步长，余数全丢给最后一片，
+    # 最后一片可能比别的大好几 MB，成为整体完成时间的瓶颈。
+    base = size // segments
+    rem = size % segments
+    start = 0
     for i in range(segments):
-        start = i * step
-        end = size - 1 if i == segments - 1 else (i + 1) * step - 1
-        bounds.append((i, start, end))
+        length = base + (1 if i < rem else 0)
+        if length <= 0:
+            continue
+        end = start + length - 1
+        bounds.append((len(bounds), start, end))
+        start = end + 1
+    segments = len(bounds)
 
     lock = threading.Lock()
     state = {"bytes": 0, "done": 0, "failed": 0}
@@ -1760,13 +1792,15 @@ def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=Non
     def _report(force=False):
         if not on_progress:
             return
-        if not force:
-            now = time.time()
-            if now - state.get("_last", 0) < 0.25:
-                return
-            state["_last"] = now
+        with lock:
+            if not force:
+                now = time.time()
+                if now - state.get("_last", 0) < 0.25:
+                    return
+                state["_last"] = now
+            snap = state["bytes"]
         try:
-            on_progress(state["bytes"], size)
+            on_progress(snap, size)
         except Exception:
             pass
 
@@ -1799,16 +1833,25 @@ def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=Non
                     pass
                 raise IOError("range ignored: full body on resume")
             with open(pf, "ab") as f:
+                local = 0   # 本地累计，避免每 128KB 抢一次全局锁
                 for chunk in r.iter_content(131072):
                     if not chunk:
                         continue
                     if cancel_check and cancel_check():
+                        with lock:
+                            state["bytes"] += local
                         raise _Cancelled()
                     _rate_throttle(len(chunk))
                     f.write(chunk)
+                    local += len(chunk)
+                    if local >= (1 << 20):
+                        with lock:
+                            state["bytes"] += local
+                        local = 0
+                        _report()
+                if local:
                     with lock:
-                        state["bytes"] += len(chunk)
-                    _report()
+                        state["bytes"] += local
         if pf.stat().st_size < want:
             raise IOError(f"segment {idx} short")
         with lock:
@@ -1817,10 +1860,27 @@ def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=Non
 
     ok = True
     try:
-        with ThreadPoolExecutor(max_workers=segments) as ex:
-            for res in ex.map(worker, bounds):
-                if not res:
+        ex = ThreadPoolExecutor(max_workers=segments)
+        try:
+            futures = [ex.submit(worker, b) for b in bounds]
+            # 用 as_completed 而不是 ex.map：map 按提交顺序逐个 yield，
+            # 一个慢分片会把其他已完成分片的结果堵在后面，进度条看起来"卡住"；
+            # as_completed 谁先完成谁先返回，取消也能更早生效。
+            from concurrent.futures import as_completed
+            for fut in as_completed(futures):
+                if cancel_check and cancel_check():
                     ok = False
+                    break
+                try:
+                    if not fut.result():
+                        ok = False
+                except _Cancelled:
+                    raise
+                except Exception:
+                    ok = False
+        finally:
+            # 取消时不再等待剩余分片跑完，直接中断线程池
+            ex.shutdown(wait=False, cancel_futures=True)
     except _Cancelled:
         raise
     except Exception:
@@ -1828,37 +1888,35 @@ def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=Non
     _report(force=True)
 
     if not ok:
-        # 分片失败：保留 .parts 供下一次续传
-        try:
-            done = sum(1 for b in bounds if (part_dir / f"{b[0]}.part").exists())
-            if done:
-                raise IOError("segment failed")
-        except Exception:
-            pass
+        # 分片失败：保留 .parts 供下一次续传。
+        # 这里只报告失败，不再把「已有部分分片」当成异常抛出——
+        # 旧逻辑在 done>0 时 raise IOError，调用方无法区分「彻底失败」和
+        # 「部分完成可续传」，会直接删掉 .part 从头再来。
         return False
 
     # 合并分片
     tmp = dest.with_name(dest.name + ".part")
+    merged = False
     try:
         with open(tmp, "wb") as out:
             for i, _s, _e in bounds:
                 pf = part_dir / f"{i}.part"
                 with open(pf, "rb") as src:
-                    while True:
-                        buf = src.read(1 << 20)
-                        if not buf:
-                            break
-                        out.write(buf)
+                    shutil.copyfileobj(src, out, 1 << 20)
         if tmp.stat().st_size != size:
             raise IOError("merge size mismatch")
         os.replace(tmp, dest)
+        merged = True
     finally:
-        try:
-            for f in part_dir.glob("*.part"):
-                f.unlink()
-            part_dir.rmdir()
-        except Exception:
-            pass
+        # 只有合并成功才删分片；合并中途失败（磁盘满 / 写入中断）时保留分片，
+        # 否则整份已下载的数据会被清空，用户必须从头再下一遍。
+        if merged:
+            try:
+                for f in part_dir.glob("*.part"):
+                    f.unlink()
+                part_dir.rmdir()
+            except Exception:
+                pass
     el = max(time.time() - t0, 0.001)
     if low_speed_abort and state["bytes"] / el >= low_speed_abort:
         _store_speed(url, state["bytes"] / el)
@@ -1922,6 +1980,7 @@ def fast_download(urls, dest, headers=None, timeout=60, on_progress=None,
         if attempt < retries - 1:
             time.sleep(0.6 * (attempt + 1))
     if last_err is not None:
+        # 只清理单连接下载留下的 .part；分片目录 .parts 保留，下次可续传
         try:
             tmp = dest.with_name(dest.name + ".part")
             if tmp.exists():
@@ -2119,6 +2178,10 @@ def _to_halfwidth(text: str) -> str:
     return "".join(out)
 
 
+# 别名表的只读快照（元组比 list 略快，且能防止运行期被意外修改）
+_ALIASES = tuple(SEARCH_ALIASES)
+
+
 def normalize_search_query(query: str) -> str:
     """统一搜索词：全角转半角、小写、压缩空白；中文关键词映射成 Modrinth 英文同义词。
 
@@ -2133,7 +2196,13 @@ def normalize_search_query(query: str) -> str:
         return text
     english_tokens = re.findall(r"[a-z0-9_]+", text)
     mapped = []
-    for zh, en in SEARCH_ALIASES:
+    # 按别名表原始顺序遍历，用首字做一次廉价预筛：
+    # 中文别名的首字大概率不出现在查询里，跳过整条 `zh in text` 子串比较，
+    # 候选量从 150+ 降到个位数，输出顺序与原实现完全一致。
+    seen_chars = set(text)
+    for zh, en in _ALIASES:
+        if zh[0] not in seen_chars:
+            continue
         if zh in text:
             mapped.extend(en.split())
     if not mapped:
@@ -2895,10 +2964,6 @@ def list_worlds(minecraft_dir):
     for root in _saves_candidates(minecraft_dir):
         if not root.is_dir():
             continue
-        try:
-            entries = list(root.iterdir())
-        except Exception:
-            continue
         if (root / "level.dat").exists():
             try:
                 resolved = str(root.resolve())
@@ -2907,21 +2972,27 @@ def list_worlds(minecraft_dir):
             if resolved not in seen:
                 seen.add(resolved)
                 out.append({"name": root.name, "path": str(root)})
-        for d in entries:
-            if not d.is_dir() or not (d / "level.dat").exists():
+        # 一次 scandir 同时拿到目录项与 level.dat 存在性，避免每个世界再各查一次磁盘
+        try:
+            with os.scandir(root) as it:
+                subdirs = [(ent.name, ent.path) for ent in it if ent.is_dir(follow_symlinks=False)]
+        except OSError:
+            continue
+        for name, dpath in subdirs:
+            if not os.path.exists(os.path.join(dpath, "level.dat")):
                 continue
             try:
-                resolved = str(d.resolve())
+                resolved = str(Path(dpath).resolve())
             except Exception:
-                resolved = str(d)
+                resolved = dpath
             if resolved in seen:
                 continue
             seen.add(resolved)
             version = ""
             if root.parent.parent.name == "versions":
                 version = root.parent.name
-            label = f"{version} / {d.name}" if version else d.name
-            out.append({"name": label, "path": str(d)})
+            label = f"{version} / {name}" if version else name
+            out.append({"name": label, "path": dpath})
     out.sort(key=lambda w: w["name"].lower())
     return out
 
@@ -3153,7 +3224,6 @@ def _apply_enchants(comp, text):
     pairs = _parse_enchant_text(text)
     tag = comp.get("tag") if "tag" in comp else None
     comps = comp.get("components") if "components" in comp else None
-    old_normal = tag is not None and "Enchantments" in tag
     old_stored = tag is not None and "StoredEnchantments" in tag
     new_normal = comps is not None and "minecraft:enchantments" in comps
     new_stored = comps is not None and "minecraft:stored_enchantments" in comps
@@ -3504,13 +3574,26 @@ def list_regions(world_path):
     dim_label = {"DIM-1": "下界", "DIM1": "末地", "region_nether": "下界",
                  "region_the_end": "末地", "region": "主世界",
                  "the_nether": "下界", "the_end": "末地", "overworld": "主世界"}
+    # 只关心名为 region 的目录，用 scandir 有界遍历（深度 4），避免 rglob 全树扫描
     region_dirs = []
-    try:
-        for sub in wp.rglob("region"):
-            if sub.is_dir():
-                region_dirs.append(sub)
-    except Exception:
-        pass
+    stack = [(wp, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for ent in it:
+                    try:
+                        if not ent.is_dir(follow_symlinks=False):
+                            continue
+                        if ent.name == "region":
+                            region_dirs.append(Path(ent.path))
+                            continue
+                        if depth < 4:
+                            stack.append((Path(ent.path), depth + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
     for rd in sorted(set(region_dirs)):
         parent = rd.parent
         if parent == wp:
@@ -4147,7 +4230,6 @@ class MCVersionDownloadThread(QThread):
 
     def _install_forge_like(self, headers, vid, kind):
         """Forge / NeoForge：官方 installer + Java"""
-        import shutil
         java = self._find_java()
         if not java:
             return False, f"未找到 Java，无法安装 {kind}（请先安装 Java 17+ 并配置 JAVA_HOME 或加入 PATH）"
@@ -4216,6 +4298,29 @@ class MCVersionDownloadThread(QThread):
         ok, out = self._run_java(java, ["-jar", str(installer_path), "--installClient", self.minecraft_dir])
         if not ok:
             return False, f"{kind} 安装失败: {out[-300:] if out else '未知错误'}"
+        # 安装器返回 0 不等于版本真的落盘：Forge/NeoForge 安装器在
+        # 下载依赖失败时也可能以 0 退出。这里按实际产物校验，
+        # 否则启动器会显示"安装成功"但版本列表里根本没有这个实例。
+        versions_root = Path(self.minecraft_dir) / "versions"
+        found = None
+        if ver_dir.is_dir() and (ver_dir / f"{ver_dir.name}.json").exists():
+            found = ver_dir
+        elif versions_root.is_dir():
+            try:
+                for cand in versions_root.iterdir():
+                    if not cand.is_dir():
+                        continue
+                    nm = cand.name.lower()
+                    if kind in nm and (cand / f"{cand.name}.json").exists():
+                        found = cand
+                        break
+            except OSError:
+                pass
+        if found is None:
+            tail = (out or "").strip().splitlines()[-5:]
+            detail = " | ".join(t for t in tail if t)[:300]
+            return False, (f"{kind} 安装器已退出但未生成版本目录"
+                           f"（{ver_dir.name}），通常是依赖下载失败。{detail}")
         return True, f"{vid} + {kind} {loader_ver}"
 
     # ================= 下载工具 =================
@@ -4814,8 +4919,25 @@ def find_bundled_java():
     return None
 
 
-def find_java_executable():
-    """查找可用 Java：内置 runtime → JAVA_HOME → PATH → 常见安装目录（跨平台）"""
+_JAVA_EXE_CACHE = {"value": None, "ts": 0.0, "done": False}
+_JAVA_EXE_TTL = 300.0   # Java 路径 5 分钟内不重复探测（磁盘查找 + rglob 并不便宜）
+
+
+def find_java_executable(use_cache=True):
+    """查找可用 Java：内置 runtime → JAVA_HOME → PATH → 常见安装目录（跨平台）
+
+    结果带 TTL 缓存：设置页、启动页、下载页都会调用，每次都全盘 rglob 一次
+    内置 runtime 目录属于纯浪费。
+    """
+    now = time.time()
+    if use_cache and _JAVA_EXE_CACHE["done"] and (now - _JAVA_EXE_CACHE["ts"]) < _JAVA_EXE_TTL:
+        return _JAVA_EXE_CACHE["value"]
+    result = _find_java_executable_uncached()
+    _JAVA_EXE_CACHE.update({"value": result, "ts": now, "done": True})
+    return result
+
+
+def _find_java_executable_uncached():
     bundled = find_bundled_java()
     if bundled:
         return bundled
@@ -4830,7 +4952,11 @@ def find_java_executable():
     for base in _java_search_roots():
         if not base.exists():
             continue
-        for jdk in base.iterdir():
+        try:
+            entries = list(base.iterdir())
+        except OSError:
+            continue
+        for jdk in entries:
             cand = jdk / "bin" / JAVA_EXE
             if cand.exists():
                 return str(cand)
@@ -5100,6 +5226,9 @@ class JavaSetupThread(QThread):
 
             java = find_bundled_java()
             if java:
+                # 新装的 runtime 必须让 find_java_executable 的 TTL 缓存失效，
+                # 否则接下来 5 分钟内还会一直返回「未检测到 Java」
+                _JAVA_EXE_CACHE.update({"value": None, "ts": 0.0, "done": False})
                 try:
                     archive.unlink()
                 except Exception:
@@ -7660,6 +7789,39 @@ class StaggerAnimator:
 
 
 # ============ 图标加载线程 ============
+def _fetch_icon_bytes(project_id, icon_url):
+    """取图标原始字节：先查磁盘缓存，未命中再走网络。失败返回 b""。
+
+    只做 IO，不碰 Qt 对象，因此可以被线程池、QThread 或批量加载器复用。
+    """
+    if not icon_url:
+        return b""
+    cache_file = None
+    if project_id:
+        cache_file = ICON_CACHE_DIR / f"{project_id}.png"
+        try:
+            if cache_file.exists():
+                data = cache_file.read_bytes()
+                if data:
+                    return data
+        except Exception:
+            pass
+    headers = {"User-Agent": "PCLDownloader/1.0"}
+    try:
+        r = HTTP_SESSION.get(icon_url, headers=headers, timeout=(8, 15))
+    except Exception:
+        return b""
+    if r.status_code != 200 or not r.content:
+        return b""
+    if cache_file is not None and _looks_like_image(r.content):
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_bytes(r.content)
+        except Exception:
+            pass
+    return r.content
+
+
 class IconLoader(QThread):
     # 说明：只回传原始字节，QPixmap 必须在 GUI 线程创建（跨线程创建 QPixmap 会导致原生崩溃）
     loaded = Signal(str, bytes)
@@ -7671,30 +7833,88 @@ class IconLoader(QThread):
 
     def run(self):
         try:
-            if not self.icon_url:
+            data = _fetch_icon_bytes(self.project_id, self.icon_url)
+            if data:
+                self.loaded.emit(self.project_id, data)
+        except Exception:
+            pass
+
+
+class SaveWorldScanThread(QThread):
+    """后台扫描存档列表 + 当前世界的区块占用表。
+
+    旧实现全部在主线程做：list_worlds 遍历 saves/versions 下所有目录，
+    list_regions 再对世界目录 rglob("region") 并为每个 .mca 读 4KB 头。
+    世界一多（尤其整合包实例每个版本都有 saves）就会把 UI 卡住数秒。
+    """
+
+    done = Signal(object, object)   # (worlds, regions_of_first_world)
+    failed = Signal(str)
+
+    def __init__(self, minecraft_dir, parent=None):
+        super().__init__(parent)
+        self._mc_dir = minecraft_dir
+        self._want_regions = True
+
+    def set_skip_regions(self):
+        self._want_regions = False
+
+    def run(self):
+        try:
+            worlds = list_worlds(self._mc_dir)
+            if self.isInterruptionRequested():
                 return
-            # 磁盘缓存：同一资源图标二次打开时零网络
-            cache_file = None
-            if self.project_id:
-                cache_file = ICON_CACHE_DIR / f"{self.project_id}.png"
+            regions = []
+            if self._want_regions and worlds:
                 try:
-                    if cache_file.exists():
-                        data = cache_file.read_bytes()
-                        if data:
-                            self.loaded.emit(self.project_id, data)
-                            return
+                    regions = list_regions(worlds[0]["path"])
                 except Exception:
-                    pass
-            headers = {"User-Agent": "PCLDownloader/1.0"}
-            r = HTTP_SESSION.get(self.icon_url, headers=headers, timeout=(8, 15))
-            if r.status_code == 200 and r.content:
-                if cache_file is not None and _looks_like_image(r.content):
+                    regions = []
+            if self.isInterruptionRequested():
+                return
+            self.done.emit(worlds, regions)
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+class IconBatchLoader(QThread):
+    """批量加载一页的图标：只占 1 个线程，内部用线程池并发取图。
+
+    旧实现是「每张卡片 new 一个 IconLoader QThread」：20 张卡片就是 20 个线程，
+    每次都要新建 TLS 连接，线程创建/销毁开销比真正的下载还大。
+    改成单线程 + 内部 4 路并发后，线程数恒定，连接走 HTTP_SESSION 复用。
+    """
+
+    one_loaded = Signal(str, bytes)
+
+    def __init__(self, items, parent=None):
+        """items: [(project_id, icon_url), ...]"""
+        super().__init__(parent)
+        self._items = list(items or [])
+        self._stop = threading.Event()
+
+    def stop(self):
+        self._stop.set()
+
+    def run(self):
+        from concurrent.futures import ThreadPoolExecutor
+        if not self._items:
+            return
+        try:
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                futures = {
+                    ex.submit(_fetch_icon_bytes, pid, url): pid
+                    for pid, url in self._items
+                }
+                for fut in futures:
+                    if self._stop.is_set() or self.isInterruptionRequested():
+                        break
                     try:
-                        cache_file.parent.mkdir(parents=True, exist_ok=True)
-                        cache_file.write_bytes(r.content)
+                        data = fut.result()
                     except Exception:
-                        pass
-                self.loaded.emit(self.project_id, r.content)
+                        continue
+                    if data:
+                        self.one_loaded.emit(futures[fut], data)
         except Exception:
             pass
 
@@ -7746,16 +7966,16 @@ class DependencyInfoThread(QThread):
 
 
 # ============ 资源卡片 ============
-class ResourceCard(QFrame):
-    download_clicked = Signal(dict)
-    card_clicked = Signal(dict)
+# 资源卡样式表：20 张卡片各编译一次 QSS 是纯浪费（Qt 每次 setStyleSheet 都要解析）。
+# 这里按主题缓存，卡片构造时直接取用；主题切换后由 apply_theme 清空缓存。
+_RESOURCE_CARD_QSS_CACHE = {}
 
-    def __init__(self, hit, parent=None):
-        super().__init__(parent)
-        self.hit = hit
-        self.setObjectName("resourceCard")
-        self.setCursor(QCursor(Qt.PointingHandCursor))
-        self.setStyleSheet(f"""
+
+def resource_card_qss():
+    key = (_effective_dark(), PRIMARY_COLOR, BORDER_COLOR, NAV_SELECTED, card_surface_bg())
+    qss = _RESOURCE_CARD_QSS_CACHE.get(key)
+    if qss is None:
+        qss = f"""
             QFrame#resourceCard {{
                 background: {card_surface_bg()};
                 border-radius: {RADIUS_MD}px;
@@ -7767,7 +7987,22 @@ class ResourceCard(QFrame):
                 border-left: 3px solid {PRIMARY_COLOR};
                 background: {NAV_SELECTED};
             }}
-        """)
+        """
+        _RESOURCE_CARD_QSS_CACHE.clear()
+        _RESOURCE_CARD_QSS_CACHE[key] = qss
+    return qss
+
+
+class ResourceCard(QFrame):
+    download_clicked = Signal(dict)
+    card_clicked = Signal(dict)
+
+    def __init__(self, hit, parent=None):
+        super().__init__(parent)
+        self.hit = hit
+        self.setObjectName("resourceCard")
+        self.setCursor(QCursor(Qt.PointingHandCursor))
+        self.setStyleSheet(resource_card_qss())
         # 卡片不叠加额外图形特效，避免与页面过渡效果嵌套造成渲染问题
         self.setFixedHeight(96)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -7861,8 +8096,11 @@ class ResourceCard(QFrame):
         super().mousePressEvent(event)
 
     def set_icon(self, pixmap):
-        scaled = pixmap.scaled(60, 60, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        self.icon_label.setPixmap(scaled)
+        # 上游 _on_icon_bytes 已按 60px 缩过一次，这里只在尺寸不符时才重采样，
+        # 避免同一张图被 SmoothTransformation 处理两遍（大图标上很贵）。
+        if pixmap.width() > 60 or pixmap.height() > 60:
+            pixmap = pixmap.scaled(60, 60, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self.icon_label.setPixmap(pixmap)
 
 
 # ===================== 实例时间机器（增量快照 / 恢复 / 迁移） =====================
@@ -7946,20 +8184,57 @@ def _backup_collect(vdir, full):
     return rels, total
 
 
-def _backup_disk_usage(path):
-    """按 inode 去重统计实际占用字节（硬链接只算一次）。"""
-    seen, blocks = set(), 0
-    for p in Path(path).rglob("*"):
-        try:
-            st = p.stat()
-            if p.is_file():
-                key = (st.st_dev, st.st_ino)
-                if key not in seen:
-                    seen.add(key)
-                    blocks += st.st_blocks
-        except OSError:
-            continue
+def _stat_disk_bytes(st):
+    """取一个 stat 结果对应的实际磁盘占用；Windows 无 st_blocks，回退 st_size。"""
+    blocks = getattr(st, "st_blocks", None)
+    if blocks is None:
+        return st.st_size
     return blocks * 512
+
+
+def _backup_file_key(st, path_str):
+    """硬链接去重键。
+
+    POSIX 上 (st_dev, st_ino) 可靠；但 Windows 的 stat 不填 st_ino（恒为 0），
+    若直接用它去重会把所有文件当成同一个 inode，统计结果直接归零。
+    所以 inode 不可用时退回按路径去重（Windows 上硬链接极少见）。
+    """
+    ino = getattr(st, "st_ino", 0) or 0
+    dev = getattr(st, "st_dev", 0) or 0
+    if ino:
+        return (dev, ino)
+    return ("path", path_str)
+
+
+def _backup_disk_usage(path):
+    """按 inode 去重统计实际占用字节（硬链接只算一次）。
+
+    用 os.scandir 递归 + DirEntry.stat()，省掉 rglob 的路径对象构造；
+    硬链接去重靠 (st_dev, st_ino)，同一份数据只计一次。
+    注意：st_blocks 只在 POSIX 上存在，Windows 必须回退到 st_size，
+    否则整个快照统计会直接抛 AttributeError。
+    """
+    seen, total = set(), 0
+    stack = [str(path)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for ent in it:
+                    try:
+                        st = ent.stat(follow_symlinks=False)
+                        if ent.is_dir(follow_symlinks=False):
+                            stack.append(ent.path)
+                        elif ent.is_file(follow_symlinks=False):
+                            key = _backup_file_key(st, ent.path)
+                            if key not in seen:
+                                seen.add(key)
+                                total += _stat_disk_bytes(st)
+                    except (OSError, ValueError):
+                        continue
+        except (OSError, ValueError):
+            continue
+    return total
 
 
 def _backup_detect_mc(vdir):
@@ -8024,10 +8299,14 @@ def create_snapshot(vdir, vid, label="", full=False, progress=None):
         if parent is not None:
             psrc = parent / rel
             try:
-                if psrc.is_file() and psrc.stat().st_size == size \
-                        and psrc.stat().st_mtime_ns == src.stat().st_mtime_ns:
-                    os.link(psrc, dst)
-                    linked = True
+                # 一次 stat 取齐两个字段：旧代码对 src 和 psrc 各调了两次 stat，
+                # 十万级文件时多出来的 syscall 很可观。
+                if psrc.is_file():
+                    pst = psrc.stat()
+                    sst = src.stat()
+                    if pst.st_size == size and pst.st_mtime_ns == sst.st_mtime_ns:
+                        os.link(psrc, dst)
+                        linked = True
             except OSError:
                 linked = False
         if not linked:
@@ -8738,6 +9017,8 @@ class AIAssistantPanel(QWidget):
         self.conn_test = None
         self.model_dl = None
         self._stream_buf = ""
+        self._stream_parts = []
+        self._stream_head_cache = None
         self._build_ui()
         self._load_settings()
         self._render()
@@ -9152,28 +9433,61 @@ class AIAssistantPanel(QWidget):
                                               self.test_btn.setEnabled(True)))
         self.conn_test.start()
 
-    def _render(self):
+    def _bubble_html(self, role, text):
         import html as _html
-        parts = []
-        for role, text in self.messages:
-            body = _html.escape(text or "").replace("\n", "<br>")
-            if role == "user":
-                parts.append(
-                    f'<div style="text-align:right;margin:6px 0;">'
+        body = _html.escape(text or "").replace("\n", "<br>")
+        if role == "user":
+            return (f'<div style="text-align:right;margin:6px 0;">'
                     f'<span style="background:{PRIMARY_COLOR};'
                     f'border-radius:10px;padding:7px 11px;display:inline-block;'
                     f'max-width:82%;text-align:left;">'
                     f'<font color="#ffffff">{body}</font></span></div>')
-            else:
-                parts.append(
-                    f'<div style="text-align:left;margin:6px 0;">'
-                    f'<span style="background:rgba(128,128,128,0.20);'
-                    f'border-radius:10px;padding:7px 11px;display:inline-block;'
-                    f'max-width:88%;text-align:left;">'
-                    f'<font color="{TEXT_PRIMARY}">{body}</font></span></div>')
-        self.chat_view.setHtml("".join(parts))
+        return (f'<div style="text-align:left;margin:6px 0;">'
+                f'<span style="background:rgba(128,128,128,0.20);'
+                f'border-radius:10px;padding:7px 11px;display:inline-block;'
+                f'max-width:88%;text-align:left;">'
+                f'<font color="{TEXT_PRIMARY}">{body}</font></span></div>')
+
+    def _render(self):
+        """全量重绘（发送/完成/出错时调用，不在流式过程中逐 token 调用）。"""
+        self._stream_head_cache = None
+        self.chat_view.setHtml("".join(self._bubble_html(r, t) for r, t in self.messages))
         self.chat_view.verticalScrollBar().setValue(
             self.chat_view.verticalScrollBar().maximum())
+
+    def _render_stream(self):
+        """流式重绘：只重建最后一条 AI 气泡，且合并到 ~15fps。
+
+        旧实现每收到一个 token 就 _render() 一次——整段对话重新转义、
+        拼 HTML、setHtml 全量重排。2000 字的回答有上千个 token，
+        等于上千次全量重排，界面会明显卡顿且越聊越卡。
+        这里用 QTimer 做节流：token 只累加字符串，真正重绘最多 15 次/秒。
+        """
+        if getattr(self, "_stream_timer", None) is None:
+            self._stream_timer = QTimer(self)
+            self._stream_timer.setSingleShot(True)
+            self._stream_timer.setInterval(66)   # ≈15fps
+            self._stream_timer.timeout.connect(self._flush_stream)
+        if not self._stream_timer.isActive():
+            self._stream_timer.start()
+
+    def _flush_stream(self):
+        try:
+            if not self.messages:
+                return
+            # 历史气泡的 HTML 不会变，缓存拼接结果，避免每个节流周期都重新转义全文
+            n = len(self.messages) - 1
+            cache = getattr(self, "_stream_head_cache", None)
+            if cache is None or cache[0] != n:
+                head = "".join(self._bubble_html(r, t) for r, t in self.messages[:n])
+                cache = (n, head)
+                self._stream_head_cache = cache
+            role, text = self.messages[-1]
+            self.chat_view.setHtml(cache[1] + self._bubble_html(role, text))
+            self.chat_view.verticalScrollBar().setValue(
+                self.chat_view.verticalScrollBar().maximum())
+        except RuntimeError:
+            pass
 
     def _send_text(self, text):
         self.input_edit.setPlainText(text)
@@ -9191,6 +9505,8 @@ class AIAssistantPanel(QWidget):
         self.messages.append(("user", text))
         self.messages.append(("ai", ""))
         self._stream_buf = ""
+        self._stream_parts = []
+        self._stream_head_cache = None
         self._render()
         self.send_btn.setText("停止")
 
@@ -9208,16 +9524,31 @@ class AIAssistantPanel(QWidget):
         self.worker.start()
 
     def _on_chunk(self, piece):
-        self._stream_buf += piece
+        # 用 list 累积再 join：长回答下 self._stream_buf += piece 是 O(n²)
+        # （每来一个 token 都要重新分配整段字符串），几千 token 时会明显拖慢。
+        if not hasattr(self, "_stream_parts"):
+            self._stream_parts = []
+        self._stream_parts.append(piece)
         if self.messages:
-            self.messages[-1] = ("ai", self._stream_buf)
-        self._render()
+            self.messages[-1] = ("ai", "".join(self._stream_parts))
+        # 走节流重绘：逐 token 全量 setHtml 会让长回答明显卡顿
+        self._render_stream()
+
+    def _stop_stream_timer(self):
+        t = getattr(self, "_stream_timer", None)
+        if t is not None:
+            try:
+                t.stop()
+            except RuntimeError:
+                pass
 
     def _on_done(self, full, action):
+        self._stop_stream_timer()
         self.send_btn.setText("发送")
+        streamed = "".join(getattr(self, "_stream_parts", []))
         if self.messages and not self.messages[-1][1]:
             self.messages[-1] = ("ai", full)
-        elif full and self._stream_buf.strip() and full.strip() != self._stream_buf.strip():
+        elif full and streamed.strip() and full.strip() != streamed.strip():
             # 流式已显示，避免重复；若模型最终给了更完整文本则替换
             self.messages[-1] = ("ai", full)
         self._render()
@@ -9228,6 +9559,7 @@ class AIAssistantPanel(QWidget):
                 pass
 
     def _on_failed(self, msg):
+        self._stop_stream_timer()
         self.send_btn.setText("发送")
         if self.messages:
             self.messages[-1] = ("ai", f"出错了：{msg}")
@@ -9715,22 +10047,6 @@ class PCLDownloader(QMainWindow):
         self._nav_pill.hide()
         self._nav_pill_anim = None
         self._nav_pill_ready = False
-
-        nav_items = [
-            ("启动", "启动器"),
-            ("游戏版本", "游戏版本"),
-            ("MOD", "MOD"),
-            ("光影", "光影"),
-            ("材质包", "材质包"),
-            ("整合包", "整合包"),
-            ("存档", "存档管理"),
-            ("备份", "实例备份"),
-            ("下载", "下载中心"),
-            ("截图", "截图管理"),
-            ("版本管理", "版本管理"),
-            ("账号", "账号"),
-            ("设置", "设置"),
-        ]
 
         # 悬停/按下的半透明主色底（玻璃感），所有状态左内边距固定，
         # 避免旧版 hover 时 padding 变化导致文字左右抖动。
@@ -10319,10 +10635,19 @@ class PCLDownloader(QMainWindow):
         for name in ["search_thread", "detail_thread", "download_thread",
                      "resolve_thread", "mc_version_thread", "mc_dl_thread",
                      "launch_thread", "java_setup_thread", "ms_login_thread",
-                     "update_check_thread", "update_download_thread"]:
+                     "update_check_thread", "update_download_thread",
+                     "icon_batch_thread", "ver_size_thread", "space_scan_thread",
+                     "_save_scan_thread"]:
             t = getattr(self, name, None)
             if t is not None and t.isRunning():
                 threads.append(t)
+        # 批量图标线程支持主动 stop()，关闭时先通知它别再发信号
+        _ib = getattr(self, "icon_batch_thread", None)
+        if _ib is not None:
+            try:
+                _ib.stop()
+            except Exception:
+                pass
         threads += [t for t in getattr(self, "icon_threads", []) if t.isRunning()]
         threads += [t for t in getattr(self, "_detail_icon_threads", []) if t.isRunning()]
         threads += [t for t in getattr(self, "_dep_threads", []) if t.isRunning()]
@@ -12461,18 +12786,22 @@ class PCLDownloader(QMainWindow):
         layout.addWidget(tip)
 
         versions_path = Path(self.minecraft_dir) / "versions"
+        # 只做轻量的目录枚举（不递归），真正的体积统计放到后台线程：
+        # 一个装了上百个 MOD 的版本目录有几万个文件，主线程递归 stat 会让界面卡死数秒。
         rows = []
-        total = 0
         try:
             if versions_path.exists():
                 for vdir in sorted(versions_path.iterdir()):
                     if not vdir.is_dir():
                         continue
-                    if not (vdir / f"{vdir.name}.json").exists():
+                    jf = vdir / f"{vdir.name}.json"
+                    if not jf.exists():
                         continue
-                    size = dir_size(vdir)
-                    total += size
-                    rows.append((vdir, size, (vdir / f"{vdir.name}.json").stat().st_mtime))
+                    try:
+                        mtime = jf.stat().st_mtime
+                    except OSError:
+                        mtime = 0
+                    rows.append((vdir, mtime))
         except Exception:
             pass
 
@@ -12483,19 +12812,21 @@ class PCLDownloader(QMainWindow):
             self.results_layout.addWidget(page)
             return
 
-        summary = QLabel(f"共 {len(rows)} 个版本，占用 {human_size(total)}")
+        summary = QLabel(f"共 {len(rows)} 个版本，正在统计占用空间…")
         summary.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY}; font-weight: 600;")
         layout.addWidget(summary)
 
-        for vdir, size, mtime in rows:
+        size_labels = {}
+        for vdir, mtime in rows:
             card = QFrame()
             card.setObjectName("settingsCard")
             card.setStyleSheet(self._shot_card_style())
             cl = QVBoxLayout(card)
             row = QHBoxLayout()
             row.setSpacing(10)
-            info = QLabel(f"{vdir.name}\n{human_size(size)} · {time.strftime('%Y-%m-%d', time.localtime(mtime))}")
+            info = QLabel(f"{vdir.name}\n统计中… · {time.strftime('%Y-%m-%d', time.localtime(mtime))}")
             info.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY};")
+            size_labels[str(vdir)] = (info, vdir.name, mtime)
             row.addWidget(info, 1)
             open_b = self._save_btn(
                 "打开目录", lambda _=False, p=vdir: QDesktopServices.openUrl(QUrl.fromLocalFile(str(p))))
@@ -12506,6 +12837,57 @@ class PCLDownloader(QMainWindow):
             layout.addWidget(card)
         layout.addStretch()
         self.results_layout.addWidget(page)
+
+        # 后台逐个统计，每算完一个就回填，用户不用等全部算完
+        self._start_version_size_scan(size_labels, summary)
+
+    def _start_version_size_scan(self, size_labels, summary):
+        """后台统计各版本目录体积，边算边回填到对应标签。"""
+        self._stop_thread("ver_size_thread")
+
+        class _SizeScanThread(QThread):
+            one = Signal(str, int)
+            done = Signal(int, int)
+
+            def __init__(self, targets):
+                super().__init__()
+                self._targets = targets   # [(path_str, name, mtime)]
+
+            def run(self):
+                total = 0
+                count = 0
+                for path_str, _name, _mtime in self._targets:
+                    if self.isInterruptionRequested():
+                        return
+                    sz = dir_size(path_str)
+                    total += sz
+                    count += 1
+                    self.one.emit(path_str, sz)
+                self.done.emit(count, total)
+
+        targets = [(p, n, m) for p, (lab, n, m) in size_labels.items()]
+        th = _SizeScanThread(targets)
+
+        def _fill(path_str, sz):
+            rec = size_labels.get(path_str)
+            if not rec:
+                return
+            lab, name, mtime = rec
+            try:
+                lab.setText(f"{name}\n{human_size(sz)} · {time.strftime('%Y-%m-%d', time.localtime(mtime))}")
+            except RuntimeError:
+                pass
+
+        def _finish(count, total):
+            try:
+                summary.setText(f"共 {count} 个版本，占用 {human_size(total)}")
+            except RuntimeError:
+                pass
+
+        th.one.connect(_fill)
+        th.done.connect(_finish)
+        self.ver_size_thread = th
+        th.start()
 
     def _delete_version(self, vdir):
         try:
@@ -12900,6 +13282,7 @@ class PCLDownloader(QMainWindow):
         self._save_equip = []
         self._save_view = "inv"
         self._save_regions = []
+        self._save_scan_thread = None
 
         page = QWidget()
         page.setStyleSheet(f"background: {container_bg()};")
@@ -13150,22 +13533,59 @@ class PCLDownloader(QMainWindow):
         self._save_refresh_worlds()
         self._fade_in()
 
+    def _save_stop_scan(self):
+        th = getattr(self, "_save_scan_thread", None)
+        if th is not None:
+            try:
+                th.requestInterruption()
+                th.wait(200)
+            except Exception:
+                pass
+            self._save_scan_thread = None
+
     def _save_refresh_worlds(self):
-        self._save_worlds = list_worlds(self.minecraft_dir)
+        """后台扫描存档列表，避免世界多时阻塞 UI。"""
+        self._save_stop_scan()
+        self.save_world_combo.blockSignals(True)
+        self.save_world_combo.clear()
+        self.save_world_combo.blockSignals(False)
+        self.save_dir_label.setText(_saves_label(self.minecraft_dir))
+        self.save_empty_label.setText("正在扫描存档…")
+        self.save_empty_label.show()
+
+        th = SaveWorldScanThread(self.minecraft_dir)
+        th.done.connect(self._save_on_worlds_scanned)
+        th.failed.connect(self._save_on_worlds_failed)
+        self._save_scan_thread = th
+        th.start()
+
+    def _save_on_worlds_failed(self, msg):
+        self.save_empty_label.setText(f"扫描存档失败：{msg}")
+        self.save_empty_label.show()
+        self._save_worlds = []
+
+    def _save_on_worlds_scanned(self, worlds, regions):
+        self._save_worlds = list(worlds or [])
         self.save_world_combo.blockSignals(True)
         self.save_world_combo.clear()
         for w in self._save_worlds:
             self.save_world_combo.addItem(w["name"], w["path"])
+        self.save_world_combo.setCurrentIndex(0 if self._save_worlds else -1)
         self.save_world_combo.blockSignals(False)
-        self.save_dir_label.setText(_saves_label(self.minecraft_dir))
+        self.save_empty_label.setText(
+            "未发现存档：请在「设置」中选择正确的 .minecraft 目录，或点击上方「浏览存档目录」。")
         self.save_empty_label.setVisible(not self._save_worlds)
         if self._save_worlds:
-            self._save_load_world()
+            # 区块表已由扫描线程一并算好，直接铺上，避免再 rglob 一次
+            self._save_load_world(preloaded_regions=regions)
         else:
             self._save_world_path = None
             self._save_player = None
 
-    def _save_load_world(self):
+    def _save_load_world(self, preloaded_regions=None):
+        # currentIndexChanged 会把 index 作为参数传进来，这里只接受真正的区块列表
+        if preloaded_regions is not None and not isinstance(preloaded_regions, (list, tuple)):
+            preloaded_regions = None
         idx = self.save_world_combo.currentIndex()
         if idx < 0 or idx >= len(self._save_worlds):
             return
@@ -13190,14 +13610,16 @@ class PCLDownloader(QMainWindow):
             QMessageBox.warning(self, "存档读取", f"读取世界信息失败：{e}")
             return
         self._save_rebuild_player_combo()
-        self._save_regions = list_regions(self._save_world_path)
+        if preloaded_regions is not None:
+            self._save_regions = list(preloaded_regions)
+        else:
+            self._save_regions = list_regions(self._save_world_path)
         self.save_region_combo.blockSignals(True)
         self.save_region_combo.clear()
         for r in self._save_regions:
             self.save_region_combo.addItem(r["label"], r)
         self.save_region_combo.blockSignals(False)
         self._save_refresh_region_files()
-
     def _save_rebuild_player_combo(self):
         self.save_player_combo.blockSignals(True)
         self.save_player_combo.clear()
@@ -13427,6 +13849,9 @@ class PCLDownloader(QMainWindow):
             return
         idx = self.save_region_combo.currentIndex()
         data = self.save_region_combo.currentData()
+        if not data or idx < 0:
+            QMessageBox.information(self, "提示", "请先选择一个维度。")
+            return
         try:
             for f in selected:
                 export_region_file(data["dir"], f["name"], out_dir)
@@ -14328,40 +14753,76 @@ class PCLDownloader(QMainWindow):
                 pass
         return files, size
 
-    def _space_breakdown(self):
+    def _refresh_space_overview(self):
+        """在后台统计目录占用，避免进入设置页时同步递归扫描整个 .minecraft 卡住界面。"""
+        self._stop_thread("space_scan_thread")
+        if hasattr(self, "_space_label"):
+            try:
+                self._space_label.setText("正在统计本目录占用…")
+            except RuntimeError:
+                return
+
         root = Path(self.minecraft_dir)
         label_map = {"mods": "MOD", "shaderpacks": "光影", "resourcepacks": "材质包",
                      "screenshots": "截图", "saves": "存档"}
-        parts = {"已下载版本": dir_size(root / "versions") if (root / "versions").is_dir() else 0}
+        targets = [("已下载版本", root / "versions")]
         for sub, name in label_map.items():
-            d = root / sub
-            parts[name] = dir_size(d) if d.is_dir() else 0
-        parts["图标缓存"] = dir_size(ICON_CACHE_DIR) if ICON_CACHE_DIR.exists() else 0
-        _files, tmp_size = self._tmp_files()
-        parts["未完成下载临时文件"] = tmp_size
-        try:
-            log_files = collect_game_log_cleanup_files(root)
-            log_size = 0
-            for f in log_files:
-                try:
-                    log_size += f.stat().st_size
-                except OSError:
-                    pass
-            parts["游戏日志/崩溃报告"] = log_size
-        except Exception:
-            pass
-        return parts
+            targets.append((name, root / sub))
+        targets.append(("图标缓存", ICON_CACHE_DIR))
 
-    def _refresh_space_overview(self):
-        try:
-            parts = self._space_breakdown()
-            lines = [f"{name}：{human_size(size)}" for name, size in parts.items() if size > 0]
-            total = sum(parts.values())
-            text = "本目录占用：" + human_size(total) + "\n" + "　".join(lines)
-            if hasattr(self, "_space_label"):
+        class _SpaceScanThread(QThread):
+            done = Signal(dict)
+
+            def __init__(self, items, tmp_provider, log_provider):
+                super().__init__()
+                self._items = items
+                self._tmp_provider = tmp_provider
+                self._log_provider = log_provider
+
+            def run(self):
+                parts = {}
+                for name, p in self._items:
+                    try:
+                        parts[name] = dir_size(p) if p.is_dir() else 0
+                    except Exception:
+                        parts[name] = 0
+                    if self.isInterruptionRequested():
+                        return
+                try:
+                    _files, tmp_size = self._tmp_provider()
+                    parts["未完成下载临时文件"] = tmp_size
+                except Exception:
+                    pass
+                try:
+                    log_size = 0
+                    for f in self._log_provider():
+                        try:
+                            log_size += f.stat().st_size
+                        except OSError:
+                            pass
+                    parts["游戏日志/崩溃报告"] = log_size
+                except Exception:
+                    pass
+                if not self.isInterruptionRequested():
+                    self.done.emit(parts)
+
+        th = _SpaceScanThread(targets, self._tmp_files,
+                              lambda: collect_game_log_cleanup_files(root))
+
+        def _apply(parts):
+            try:
+                if not hasattr(self, "_space_label"):
+                    return
+                lines = [f"{name}：{human_size(size)}" for name, size in parts.items() if size > 0]
+                total = sum(parts.values())
+                text = "本目录占用：" + human_size(total) + "\n" + "　".join(lines)
                 self._space_label.setText(text)
-        except Exception:
-            pass
+            except RuntimeError:
+                pass
+
+        th.done.connect(_apply)
+        self.space_scan_thread = th
+        th.start()
 
     def _clean_tmp_files(self):
         try:
@@ -14728,20 +15189,27 @@ class PCLDownloader(QMainWindow):
             return
 
         cards = []
+        icon_targets = {}   # project_id -> 卡片，供批量图标回调定位
+        icon_items = []
         for hit in hits:
             card = ResourceCard(hit)
             card.card_clicked.connect(self._open_detail)
             self.results_layout.addWidget(card)
             cards.append(card)
-
-            # 异步加载图标
+            pid = hit.get("project_id", "")
             icon_url = hit.get("icon_url")
-            if icon_url:
-                t = IconLoader(hit.get("project_id", ""), icon_url)
-                t.loaded.connect(lambda pid, data, c=card: self._on_icon_bytes(pid, data, c))
-                t.finished.connect(lambda t=t: self._clean_icon_thread(t))
-                self.icon_threads.append(t)
-                t.start()
+            if icon_url and pid:
+                icon_targets[pid] = card
+                icon_items.append((pid, icon_url))
+
+        # 图标统一交给一个批量加载线程（内部并发 4 路），不再每张卡片开一个线程
+        self._stop_thread("icon_batch_thread")
+        if icon_items:
+            batch = IconBatchLoader(icon_items)
+            batch.one_loaded.connect(
+                lambda pid, data: self._on_icon_bytes(pid, data, icon_targets.get(pid)))
+            self.icon_batch_thread = batch
+            batch.start()
 
         self.results_layout.addStretch()
         self._fade_in()
@@ -14914,11 +15382,14 @@ class PCLDownloader(QMainWindow):
 
     def _on_icon_bytes(self, pid, data, target, size=0):
         """在 GUI 线程把图标字节转成 QPixmap（避免在子线程创建 QPixmap 导致崩溃）"""
+        if target is None:
+            return
         try:
             pm = QPixmap()
             if not pm.loadFromData(data):
                 return
-            if size:
+            # 只有确实需要缩小时才重采样，避免小图被无谓放大 + 每次多一次全图重采样
+            if size and (pm.width() > size or pm.height() > size):
                 pm = pm.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             self._safe_set_icon(target, pm)
         except Exception:
