@@ -608,6 +608,17 @@ body.light .cmdk-box{background:#fff}
     </div>
     <div id="logList" class="reveal">
       <div class="log-item">
+        <div class="log-v">v1.34.9<small>2026-12-13</small></div>
+        <div class="log-b">
+          <h4>修复更新失败：替换前误删新包与校验补全</h4>
+          <ul>
+            <li><span class="tag t-fix">修复</span>更新下载完成、进入原地替换阶段时，清理旧临时文件的通配逻辑会把刚下载好的 <code>PCLDownloader_new.exe</code> 一并删除，导致后续复制源文件不存在、重试耗尽后更新失败并回滚旧版；现在清理时严格跳过本次新包，仅清理过期分片目录与临时文件。</li>
+            <li><span class="tag t-fix">修复</span>GitHub Release 接口不返回资产哈希，更新完整性校验此前实际为空；现在会从 Release 附带的 <code>SHA256SUMS.txt</code>（直连失败自动走加速镜像）解析当前平台哈希，下载被截断或篡改时能正确拦截；校验清单拉取失败时安全降级，不阻断正常更新。</li>
+            <li><span class="tag t-new">说明</span>v1.34.2 等更早版本内嵌的更新器无法远程修改；若仍停留在旧版且更新失败，请使用下载页的 <code>PCLUpdateHelper.bat</code> 一键覆盖，或手动用最新固定名 <code>PCLDownloader.exe</code> 同名替换一次，之后的自动更新即走本次加固逻辑。</li>
+          </ul>
+        </div>
+      </div>
+      <div class="log-item">
         <div class="log-v">v1.34.8<small>2026-12-13</small></div>
         <div class="log-b">
           <h4>下载刷新节流与日志轮转</h4>

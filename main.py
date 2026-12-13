@@ -58,7 +58,7 @@ if sys.platform == "win32":
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.34.8"
+APP_VERSION = "1.34.9"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -195,6 +195,42 @@ def _pick_release_asset(assets):
         verified = [x for x in bucket if x[1]]
         return verified[0] if verified else bucket[0]
     return "", ""
+
+
+def _fetch_release_sha256(repo, tag, asset_name):
+    """从 Release 附带的 SHA256SUMS.txt 解析指定资产的 SHA256。
+
+    GitHub Release API 的 asset 不保证返回 digest，更新校验因此常为空。
+    直连失败时依次走国内加速代理；任何一步失败都返回 ""，由调用方
+    安全降级为“不强制校验”，绝不因校验清单拉取失败而阻断更新。
+    """
+    if not repo or not tag or not asset_name:
+        return ""
+    base = (f"https://github.com/{repo}/releases/download/"
+            f"{tag}/SHA256SUMS.txt")
+    urls = [base,
+            "https://ghfast.top/" + base,
+            "https://gh-proxy.com/" + base,
+            "https://ghproxy.net/" + base]
+    want = str(asset_name).strip().lstrip("./").split("/")[-1].lower()
+    for url in urls:
+        try:
+            resp = HTTP_SESSION.get(url, timeout=(6, 15))
+            if resp.status_code != 200 or len(resp.content) < 16:
+                continue
+            for raw_line in resp.text.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", line)
+                if not m:
+                    continue
+                fname = m.group(2).strip().lstrip("./").split("/")[-1].lower()
+                if fname == want:
+                    return m.group(1).lower()
+        except Exception:
+            continue
+    return ""
 
 
 def _is_expected_binary(path):
@@ -5188,6 +5224,14 @@ class UpdateCheckThread(QThread):
                 self.failed.emit("Release 信息为空")
                 return
             dl, sha256 = _pick_release_asset(data.get("assets") or [])
+            # GitHub API 通常不返回 asset digest；从 SHA256SUMS.txt 补齐，
+            # 拉取失败则保持空串（下载线程会跳过强制校验，不阻断更新）。
+            if not sha256 and dl:
+                try:
+                    sha256 = _fetch_release_sha256(
+                        self.repo, tag, Path(dl).name)
+                except Exception:
+                    sha256 = ""
             vm = re.match(r"[vV]?(\d+(?:\.\d+){0,2})", tag.strip())
             clean_ver = vm.group(1) if vm else tag.lstrip("vV")
             info = {
@@ -11788,10 +11832,19 @@ class PCLDownloader(QMainWindow):
             "del /F /Q \"%~f0\" >nul 2>&1\r\n"
         )
         try:
-            # 先清理上一轮可能残留的临时文件
+            # 清理上一轮可能残留的分片/临时文件。
+            # 注意：绝不能删除本次刚下载完成的 new_exe 本身——
+            # 旧实现用 PCLDownloader_new* 通配会把新包一起删掉，
+            # 导致后续 copy 源文件不存在、更新必然失败。
+            new_resolved = new.resolve()
             for stale in UPDATE_DIR.glob("PCLDownloader_new*"):
                 try:
-                    stale.unlink()
+                    if stale.resolve() == new_resolved:
+                        continue
+                    if stale.is_dir():
+                        shutil.rmtree(stale, ignore_errors=True)
+                    else:
+                        stale.unlink()
                 except Exception:
                     pass
             bat.write_text(content, encoding="gbk", errors="replace")
