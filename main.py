@@ -21,6 +21,17 @@ import nbtlib
 from nbtlib import Byte, Short, Int, Long, Float, String, Compound, List
 from pathlib import Path
 
+from pcl_updater import (
+    build_windows_update_bat,
+    clear_pending_update,
+    files_identical,
+    launch_windows_updater,
+    mark_pending_dismissed,
+    read_pending_update,
+    sha256_file,
+    write_pending_update,
+)
+
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QLineEdit, QComboBox, QScrollArea,
@@ -58,7 +69,7 @@ if sys.platform == "win32":
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.35.0"
+APP_VERSION = "1.35.1"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -9633,6 +9644,8 @@ class PCLDownloader(QMainWindow):
         self.update_check_thread = None
         self.update_download_thread = None
         self._update_info = None
+        self._pending_update_sha256 = ""
+        self._pending_update_version = ""
         self._ms_dialog = None       # 登录弹窗引用，避免被 GC
 
         self._init_ui()
@@ -10594,8 +10607,12 @@ class PCLDownloader(QMainWindow):
                 self._do_search()
         except Exception:
             pass
-        # 启动后静默检查一次更新；未配置仓库则直接跳过
-        if str(CONFIG.get("update_repo", "")).strip():
+        # 启动后先恢复上次未完成的更新；若有未处理断点，就不并发检查新版本，
+        # 避免两个更新流程同时写同一目录。
+        pending_marker = read_pending_update(UPDATE_DIR)
+        if pending_marker and not pending_marker.get("dismissed"):
+            QTimer.singleShot(500, self._schedule_pending_update_recovery)
+        elif str(CONFIG.get("update_repo", "")).strip():
             QTimer.singleShot(1200, lambda: self._check_updates(auto=True))
 
     def closeEvent(self, event):
@@ -12046,8 +12063,10 @@ class PCLDownloader(QMainWindow):
             return
         self._stop_thread("update_download_thread")
         self._set_update_status("正在下载新版本…")
+        self._pending_update_sha256 = str(info.get("sha256") or "")
+        self._pending_update_version = str(info.get("version") or "")
         self.update_download_thread = UpdateDownloadThread(
-            info["url"], self, expected_sha256=info.get("sha256", ""))
+            info["url"], self, expected_sha256=self._pending_update_sha256)
 
         def _prog(text, pct):
             self._set_update_status(text)
@@ -12057,7 +12076,11 @@ class PCLDownloader(QMainWindow):
                 pass
 
         def _done(path):
-            self._apply_update(path)
+            self._apply_update(
+                path,
+                expected_sha256=self._pending_update_sha256,
+                new_version=self._pending_update_version,
+            )
 
         def _fail(msg):
             self._set_update_status("✗ " + msg)
@@ -12068,12 +12091,13 @@ class PCLDownloader(QMainWindow):
         self.update_download_thread.failed.connect(_fail)
         self.update_download_thread.start()
 
-    def _apply_update(self, new_exe):
+    def _apply_update(self, new_exe, expected_sha256="", new_version=""):
         """等本进程退出后，用新版 exe 原地覆盖当前 exe，然后重启。
 
         Windows 上正在运行的 exe 被系统独占锁住，无法直接改写自己，
-        所以必须借助一个独立进程（cmd + 批处理）在本进程退出后完成替换。
-        替换成功后：新版覆盖旧版（同名同路径），临时文件和批处理自行清理。
+        所以必须借助独立更新脚本在本进程退出后完成替换。脚本通过
+        CREATE_BREAKAWAY_FROM_JOB 或计划任务脱离 PyInstaller 作业对象，
+        避免主进程退出时更新脚本被一起回收。
         """
         if not getattr(sys, "frozen", False):
             QMessageBox.information(self, "更新", "源码模式下不自动替换，请重新打包后分发。")
@@ -12088,79 +12112,25 @@ class PCLDownloader(QMainWindow):
         if not new.exists():
             QMessageBox.warning(self, "更新", "新版文件不存在，请重新下载。")
             return
+        if expected_sha256:
+            try:
+                actual = sha256_file(new)
+            except OSError as e:
+                QMessageBox.warning(self, "更新", f"无法校验更新包：{str(e)[:120]}")
+                return
+            if actual != expected_sha256.lower():
+                QMessageBox.warning(
+                    self, "更新",
+                    "更新包校验失败，已停止替换。请重新下载。")
+                return
+
         pid = os.getpid()
         UPDATE_DIR.mkdir(parents=True, exist_ok=True)
         bat = UPDATE_DIR / "apply_update.bat"
         log = UPDATE_DIR / "apply_update.log"
 
-        cur_dir = str(current.parent)
-        # 批处理用 GBK 编码 + chcp 936：中文用户名/路径下最稳，
-        # 避免 UTF-8 在无窗口 cmd 里被当成乱码导致路径失效。
-        # 用 %ERRORLEVEL% 与 findstr 精确匹配 PID（tasklist 输出的 PID 是独立一列）。
-        content = (
-            "@echo off\r\n"
-            "chcp 936 >nul\r\n"
-            f"set \"NEW={new}\"\r\n"
-            f"set \"CUR={current}\"\r\n"
-            f"set \"CURDIR={cur_dir}\"\r\n"
-            f"set \"CURNAME={current.name}\"\r\n"
-            f"set \"LOG={log}\"\r\n"
-            f"set \"PID={pid}\"\r\n"
-            "echo [%date% %time%] 等待进程退出 >>\"%LOG%\"\r\n"
-            "set /a waits=0\r\n"
-            ":wait\r\n"
-            "tasklist /FI \"PID eq %PID%\" /NH 2>nul | findstr /R /C:\" %PID% \" >nul\r\n"
-            "if errorlevel 1 goto exited\r\n"
-            "set /a waits+=1\r\n"
-            "if %waits% geq 60 (\r\n"
-            "    echo [%date% %time%] 等待超时，强制结束残留进程树 >>\"%LOG%\"\r\n"
-            "    taskkill /F /T /PID %PID% >nul 2>&1\r\n"
-            "    ping 127.0.0.1 -n 3 >nul\r\n"
-            ")\r\n"
-            "ping 127.0.0.1 -n 2 >nul\r\n"
-            "goto wait\r\n"
-            ":exited\r\n"
-            "echo [%date% %time%] 进程已退出，开始替换 >>\"%LOG%\"\r\n"
-            "set /a tries=0\r\n"
-            ":trycopy\r\n"
-            "copy /Y \"%NEW%\" \"%CUR%\" >nul 2>&1\r\n"
-            "if not errorlevel 1 goto ok\r\n"
-            "set /a tries+=1\r\n"
-            "if %tries% lss 60 (\r\n"
-            "    ping 127.0.0.1 -n 2 >nul\r\n"
-            "    goto trycopy\r\n"
-            ")\r\n"
-            # 直接覆盖持续失败（文件句柄/杀软占用）：Windows 允许重命名正在运行的 exe，
-            # 先把旧版改名挪开，再把新版放到原路径；失败则把旧名改回，保证程序不丢。
-            "echo [%date% %time%] 直接覆盖失败，尝试改名旧文件 >>\"%LOG%\"\r\n"
-            "if exist \"%CUR%.old\" del /F /Q \"%CUR%.old\" >nul 2>&1\r\n"
-            "ren \"%CUR%\" \"%CURNAME%.old\" >nul 2>&1\r\n"
-            "if errorlevel 1 goto fail\r\n"
-            "copy /Y \"%NEW%\" \"%CUR%\" >nul 2>&1\r\n"
-            "if errorlevel 1 (\r\n"
-            "    move /Y \"%CUR%.old\" \"%CUR%\" >nul 2>&1\r\n"
-            "    goto fail\r\n"
-            ")\r\n"
-            ":ok\r\n"
-            "echo [%date% %time%] 替换成功，启动新版本 >>\"%LOG%\"\r\n"
-            "if exist \"%CUR%.old\" del /F /Q \"%CUR%.old\" >nul 2>&1\r\n"
-            "del /F /Q \"%NEW%\" >nul 2>&1\r\n"
-            "start \"\" /D \"%CURDIR%\" \"%CUR%\"\r\n"
-            "goto selfdelete\r\n"
-            ":fail\r\n"
-            "echo [%date% %time%] 替换失败（重试 %tries% 次且改名兜底未成功），保留原程序与新包 >>\"%LOG%\"\r\n"
-            # 关键：失败时绝不删除已下载的新包；尽量复制一份到安装目录，方便用户手动覆盖。
-            "copy /Y \"%NEW%\" \"%CURDIR%\\PCLDownloader-new.exe\" >nul 2>&1\r\n"
-            "start \"\" /D \"%CURDIR%\" \"%CUR%\"\r\n"
-            ":selfdelete\r\n"
-            "ping 127.0.0.1 -n 2 >nul\r\n"
-            "del /F /Q \"%~f0\" >nul 2>&1\r\n"
-        )
         try:
-            # 清理上一轮可能残留的分片/临时文件。
-            # 注意：绝不能删除本次刚下载完成的 new_exe 本身——
-            # 旧实现用 PCLDownloader_new* 通配会把新包一起删掉，
-            # 导致后续 copy 源文件不存在、更新必然失败。
+            # 清理上一轮可能残留的分片/临时文件，但绝不能删除本次新包。
             new_resolved = new.resolve()
             for stale in UPDATE_DIR.glob("PCLDownloader_new*"):
                 try:
@@ -12172,17 +12142,91 @@ class PCLDownloader(QMainWindow):
                         stale.unlink()
                 except Exception:
                     pass
-            bat.write_text(content, encoding="gbk", errors="replace")
-            detached = 0x00000008   # DETACHED_PROCESS
-            no_window = 0x08000000  # CREATE_NO_WINDOW
-            subprocess.Popen(["cmd", "/c", str(bat)],
-                             creationflags=detached | no_window,
-                             close_fds=True,
-                             cwd=str(UPDATE_DIR))
+
+            marker = write_pending_update(
+                UPDATE_DIR, new, expected_sha256, new_version)
+            with open(log, "a", encoding="ascii", errors="replace") as lf:
+                lf.write(
+                    f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
+                    f"prepare update pid={pid} version={new_version or 'unknown'}\n"
+                )
+
+            content = build_windows_update_bat(
+                new_exe=new,
+                current_exe=current,
+                update_dir=UPDATE_DIR,
+                pid=pid,
+                marker_path=marker,
+            )
+            # 纯 ASCII 批处理，避免不同代码页下中文路径/日志乱码。
+            bat.write_text(content, encoding="ascii", errors="replace")
+            launch_mode = launch_windows_updater(bat)
+            with open(log, "a", encoding="ascii", errors="replace") as lf:
+                lf.write(f"updater launched via {launch_mode}\n")
         except Exception as e:
-            QMessageBox.warning(self, "更新", f"启动更新程序失败：{str(e)[:120]}")
+            QMessageBox.warning(self, "更新", f"启动更新程序失败：{str(e)[:160]}")
             return
         self.close()
+
+    def _schedule_pending_update_recovery(self):
+        """启动时发现上次更新未完成，提示用户继续替换。"""
+        if not getattr(sys, "frozen", False) or not IS_WIN:
+            return
+        try:
+            marker = read_pending_update(UPDATE_DIR)
+            if not marker:
+                return
+            new = Path(str(marker.get("path") or ""))
+            if not new.is_file():
+                clear_pending_update(UPDATE_DIR)
+                return
+            expected = str(marker.get("sha256") or "").strip().lower()
+            if expected:
+                try:
+                    if sha256_file(new) != expected:
+                        clear_pending_update(UPDATE_DIR)
+                        return
+                except OSError:
+                    return
+            current = Path(sys.executable).resolve()
+            if current.is_file() and files_identical(current, new):
+                # 新包其实已经替换成功，只是脚本没来得及清理。
+                clear_pending_update(UPDATE_DIR)
+                try:
+                    new.unlink()
+                except OSError:
+                    pass
+                return
+            if marker.get("dismissed"):
+                return
+            QTimer.singleShot(
+                500, lambda: self._prompt_pending_update(new, marker))
+        except Exception:
+            pass
+
+    def _prompt_pending_update(self, new_exe, marker):
+        if getattr(self, "_closing", False):
+            return
+        version = str(marker.get("version") or "").strip()
+        text = "检测到上次更新包已下载，但替换没有完成。"
+        if version:
+            text += f"\n目标版本：v{version}"
+        text += "\n\n是否立即完成覆盖并重启？"
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle("继续完成更新")
+        box.setText(text)
+        btn_yes = box.addButton("立即完成更新", QMessageBox.AcceptRole)
+        box.addButton("稍后", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() == btn_yes:
+            self._apply_update(
+                new_exe,
+                expected_sha256=str(marker.get("sha256") or ""),
+                new_version=version,
+            )
+        else:
+            mark_pending_dismissed(UPDATE_DIR)
 
     @staticmethod
     def _account_badge(acc):

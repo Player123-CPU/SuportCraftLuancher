@@ -608,6 +608,19 @@ body.light .cmdk-box{background:#fff}
     </div>
     <div id="logList" class="reveal">
       <div class="log-item">
+        <div class="log-v">v1.35.1<small>2026-12-16</small></div>
+        <div class="log-b">
+          <h4>修复自动更新脚本被回收、更新停在“等待退出”的问题</h4>
+          <ul>
+            <li><span class="tag t-fix">修复</span>PyInstaller onefile 引导器可能把更新脚本放进作业对象，主程序退出时脚本被一起回收，导致新包已下载但始终没有覆盖。现在优先使用 <code>CREATE_BREAKAWAY_FROM_JOB</code> 脱离作业；若系统策略禁止脱离，则自动改用当前用户的一次性计划任务执行。</li>
+            <li><span class="tag t-fix">修复</span>更新超时逻辑不再使用 <code>taskkill /T</code>，避免更新脚本把自己所在的进程树一起结束；改为等待退出、复制重试、旧文件改名兜底和失败回滚。</li>
+            <li><span class="tag t-new">新增</span>更新包校验通过后写入断点标记；下次启动若发现“已下载但未替换”，会提示继续完成更新。若当前 exe 与新包哈希一致，会自动清理残留标记和新包。</li>
+            <li><span class="tag t-opt">优化</span>更新日志改为纯 ASCII，避免不同 Windows 代码页下中文乱码；更新器逻辑拆到 <code>pcl_updater.py</code>，新增批处理生成、断点标记、哈希比较和计划任务兜底测试。</li>
+            <li><span class="tag t-opt">优化</span>Linux Release 不再额外发布 <code>.tar.gz</code>，直接提供可执行裸二进制；Windows 仍只提供 <code>PCLDownloader.exe</code>。macOS 因 <code>.app</code> 是目录，仍需保留一个 zip 分发包。</li>
+          </ul>
+        </div>
+      </div>
+      <div class="log-item">
         <div class="log-v">v1.35.0<small>2026-12-13</small></div>
         <div class="log-b">
           <h4>下载/AI/存档全面提速，修复 Windows 备份崩溃</h4>
@@ -1242,9 +1255,9 @@ function pickAsset(rel, os){
       || a.find(x => /macos|darwin|\.dmg|\.app\.zip/i.test(x.name))
       || a.find(x => /mac/i.test(x.name));
   }
-  return byName("pcldownloader-linux.tar.gz")
+  return byName("pcldownloader-linux")
+    || byName("pcldownloader-linux.tar.gz")
     || a.find(x => /linux/i.test(x.name) && /\.(tar\.gz|tgz|appimage|deb|rpm)$/i.test(x.name))
-    || byName("pcldownloader-linux")
     || a.find(x => /linux/i.test(x.name) && !/\.zip$/i.test(x.name))
     || a.find(x => /linux/i.test(x.name));
 }
@@ -1423,7 +1436,7 @@ function renderOsTip(){
   const tips = {
     win: "Windows：下载后双击 .exe 运行；若弹出 SmartScreen 提示，点「更多信息 → 仍要运行」。",
     mac: "macOS：下载 .zip 解压得到 .app；首次若提示“无法验证开发者”，请右键点「打开」，或在 系统设置 → 隐私与安全性 中选择「仍要打开」。",
-    linux: "Linux：下载 .tar.gz 后执行 tar -xzf 解压，再 chmod +x PCLDownloader-linux 并运行；也可使用 AppImage。"
+    linux: "Linux：优先下载无扩展名的 PCLDownloader-linux 裸二进制，执行 chmod +x PCLDownloader-linux 后运行；旧版本的 .tar.gz 仍可解压使用。"
   };
   el.textContent = tips[currentOS] || "";
 }

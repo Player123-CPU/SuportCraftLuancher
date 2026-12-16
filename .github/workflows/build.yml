@@ -221,27 +221,9 @@ jobs:
           cp artifacts/PCLDownloader-linux/PCLDownloader-linux "release/PCLDownloader-linux"
           cp artifacts/PCLDownloader-macos/PCLDownloader-macos.zip "release/PCLDownloader-macos.zip"
 
-          # Linux 规范分发包：在临时目录组装，避免与同名裸二进制文件冲突
-          TMPD="$(mktemp -d)"
-          STAGE="$TMPD/PCLDownloader-${VER}-linux"
-          mkdir -p "$STAGE"
-          cp artifacts/PCLDownloader-linux/PCLDownloader-linux "$STAGE/PCLDownloader"
-          [ -f README_LINUX.md ] && cp README_LINUX.md "$STAGE/README.md" || true
-          [ -f SUCL.png ] && cp SUCL.png "$STAGE/" || true
-          chmod +x "$STAGE/PCLDownloader"
-          tar -C "$TMPD" -czf "release/PCLDownloader-${VER}-linux.tar.gz" "PCLDownloader-${VER}-linux"
-          rm -rf "$TMPD"
-
-          # 固定名 Linux 分发包（解压后的顶层目录也不带版本号，路径保持一致）
-          TMPD2="$(mktemp -d)"
-          STAGE2="$TMPD2/PCLDownloader-linux"
-          mkdir -p "$STAGE2"
-          cp artifacts/PCLDownloader-linux/PCLDownloader-linux "$STAGE2/PCLDownloader"
-          [ -f README_LINUX.md ] && cp README_LINUX.md "$STAGE2/README.md" || true
-          [ -f SUCL.png ] && cp SUCL.png "$STAGE2/" || true
-          chmod +x "$STAGE2/PCLDownloader"
-          tar -C "$TMPD2" -czf "release/PCLDownloader-linux.tar.gz" "PCLDownloader-linux"
-          rm -rf "$TMPD2"
+          # Linux 直接发布裸 ELF 可执行文件，不再额外打 tar.gz：
+          # 自动更新和手动下载都能直接得到可运行文件，避免压缩包解压/路径问题。
+          chmod +x "release/PCLDownloader-${VER}-linux" "release/PCLDownloader-linux"
 
           # 一键更新/修复脚本：转 GBK + CRLF，保证 Windows cmd 下中文与 goto 标签解析稳定
           if [ -f scripts/PCLUpdateHelper.bat ]; then
