@@ -1,0 +1,130 @@
+name: rebuild-fixed-releases
+
+on:
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: '要重建并覆盖的 tag，空格或逗号分隔；all 表示全部有源码的版本'
+        required: true
+        default: 'all'
+      legacy:
+        description: '是否同时用修复后的 v1.35.1 Windows 产物覆盖无源码的 v1.26.4_on_publish'
+        required: false
+        default: 'yes'
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+      versions: ${{ steps.m.outputs.versions }}
+    steps:
+      - id: m
+        run: |
+          python3 - <<'PY'
+          import json, os
+          all_versions = [
+              "v1.26.7","v1.26.8","v1.26.9","v1.27.0","v1.27.1",
+              "v1.28.0","v1.29.0","v1.29.1","v1.29.2","v1.30.0","v1.30.1",
+              "v1.31.0","v1.32.0","v1.33.0","v1.34.0","v1.34.1","v1.34.2",
+              "v1.34.3","v1.34.4","v1.34.5","v1.34.6","v1.34.7","v1.34.8",
+              "v1.34.9","v1.35.0","v1.35.1",
+          ]
+          raw = (os.environ.get("INPUT_VERSIONS") or "all").replace(",", " ").split()
+          if not raw or raw == ["all"]:
+              versions = all_versions
+          else:
+              versions = [v for v in all_versions if v in raw]
+          inc = []
+          for v in versions:
+              for plat, osname in (("windows", "windows-latest"),
+                                   ("linux", "ubuntu-latest"),
+                                   ("macos", "macos-latest")):
+                  inc.append({"version": v, "platform": plat, "os": osname})
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write("matrix=" + json.dumps({"include": inc}) + "\n")
+              f.write("versions=" + " ".join(versions) + "\n")
+          print("versions:", versions)
+          PY
+        env:
+          INPUT_VERSIONS: ${{ inputs.versions }}
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout tools (main)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: tools
+
+      - name: Checkout version source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.version }}
+          path: src
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Apply update fixes
+        run: python tools/.ci/apply_fixes.py src --fixed-dir tools --version ${{ matrix.version }}
+
+      - name: Install dependencies
+        working-directory: src
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Verify source compiles
+        working-directory: src
+        run: python -m py_compile main.py pcl_updater.py
+
+      - name: Build
+        working-directory: src
+        run: python ../tools/.ci/build.py ${{ matrix.platform }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: out-${{ matrix.version }}-${{ matrix.platform }}
+          path: out/*
+          retention-days: 1
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tools (main)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: tools
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: out-*
+          merge-multiple: false
+
+      - name: Publish (overwrite release assets)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          EXTRA=""
+          if [ "${{ inputs.legacy }}" = "yes" ] && [ "${{ needs.prepare.outputs.versions }}" = "v1.26.7 v1.26.8 v1.26.9 v1.27.0 v1.27.1 v1.28.0 v1.29.0 v1.29.1 v1.29.2 v1.30.0 v1.30.1 v1.31.0 v1.32.0 v1.33.0 v1.34.0 v1.34.1 v1.34.2 v1.34.3 v1.34.4 v1.34.5 v1.34.6 v1.34.7 v1.34.8 v1.34.9 v1.35.0 v1.35.1" ]; then
+            EXTRA="--legacy-tag v1.26.4_on_publish"
+          fi
+          python3 tools/.ci/publish_assets.py artifacts $EXTRA

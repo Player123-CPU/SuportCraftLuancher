@@ -1820,7 +1820,15 @@ def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=Non
         want = end - start + 1
         pf = part_dir / f"{idx}.part"
         have = pf.stat().st_size if pf.exists() else 0
-        if have >= want:
+        if have > want:
+            # 上次残留的分片比本次区间还长（例如更新包换了版本/大小），
+            # 不能当作“已完成分片”直接合并，否则合并体积不匹配会反复失败。
+            try:
+                pf.unlink()
+            except OSError:
+                pass
+            have = 0
+        if have == want:
             with lock:
                 state["bytes"] += want
                 state["done"] += 1
@@ -2377,6 +2385,10 @@ class DownloadManager(QObject):
             if t is None or t.status in ("done", "error", "cancelled"):
                 return
             t.finished_at = time.time()
+            # 用户已点击停止（或线程被外部中断）时，即使下载函数刚好返回成功，
+            # 也必须按取消收尾，不能把状态改成 done 并继续应用更新。
+            if ok and (t.cancel_flag or t.status == "stopping"):
+                ok = False
             if not ok:
                 if t.cancel_flag or t.status == "stopping":
                     t.status = "cancelled"
@@ -2398,7 +2410,8 @@ class DownloadManager(QObject):
             if t is None or t.status in ("done", "error", "cancelled"):
                 return
             cancelled = t.cancel_flag or t.status == "stopping"
-        self.finish(tid, not cancelled, "已停止" if cancelled else "下载中断")
+        # 线程没有显式 finish 就结束，说明是异常退出/中断，绝不能按成功（done）收尾。
+        self.finish(tid, False, "已停止" if cancelled else "下载中断")
 
     # ---------- 控制 ----------
     def check(self, tid, extra=None):
@@ -5404,14 +5417,18 @@ class UpdateDownloadThread(QThread):
         self.expected_sha256 = (expected_sha256 or "").strip().lower()
 
     def run(self):
+        tid = None
+        dm = None
         try:
             UPDATE_DIR.mkdir(parents=True, exist_ok=True)
             dest = UPDATE_DIR / f"PCLDownloader_new{UPDATE_BIN_SUFFIX}"
 
             def _discard_bad():
-                # 校验失败时连同分片目录一起清掉，避免损坏分片被反复续传复用
+                # 校验失败时连同分片/单文件临时块一起清掉，避免损坏分片被反复续传复用
                 import shutil as _shutil
-                for _x in (dest, dest.with_name(dest.name + ".parts")):
+                for _x in (dest,
+                           dest.with_name(dest.name + ".part"),
+                           dest.with_name(dest.name + ".parts")):
                     try:
                         if _x.is_dir():
                             _shutil.rmtree(_x, ignore_errors=True)
@@ -5426,6 +5443,9 @@ class UpdateDownloadThread(QThread):
                     dest.unlink()
             except Exception:
                 pass
+            # 旧的新包已经被删除，旧断点标记随之失效；先清掉，避免下载失败后
+            # 下次启动仍按旧标记去恢复一个并不存在的文件。
+            clear_pending_update(UPDATE_DIR)
 
             dm = download_manager()
             tid = dm.begin("新版本更新包", dest=dest, kind="更新",
@@ -5435,6 +5455,12 @@ class UpdateDownloadThread(QThread):
                 dm.report(tid, done=done_bytes, total=total_bytes)
                 pct = int(done_bytes * 100 / total_bytes) if total_bytes else 0
                 self.progress.emit("正在下载新版本…", max(0, min(100, pct)))
+
+            def _fail(msg, discard=False):
+                if discard:
+                    _discard_bad()
+                dm.finish(tid, False, msg)
+                self.failed.emit(msg)
 
             # GitHub 资产国内易被限速，优先走加速代理，再回退直连
             if "/releases/download/" in self.url:
@@ -5450,21 +5476,21 @@ class UpdateDownloadThread(QThread):
                                    tid, extra=self.isInterruptionRequested))
             if dm.is_cancelled(tid) or self.isInterruptionRequested():
                 dm.finish(tid, False, "已停止")
+                self.progress.emit("已停止下载更新", 0)
                 return
             if not ok:
                 dm.finish(tid, False, "更新包下载失败")
                 self.failed.emit("新版下载失败，请检查网络后重试")
                 return
-            dm.finish(tid, True, "更新包下载完成")
             if not dest.exists() or dest.stat().st_size < 1_000_000:
-                self.failed.emit("下载文件不完整，请重试")
+                _fail("下载文件不完整，请重试", discard=True)
                 return
             # 文件类型校验：确认下到的确实是本平台可执行文件，而不是源码包/错误页面。
             # 这一步能拦住「Release 里误选了 Source code.zip」这类情况。
             if not _is_expected_binary(dest):
-                _discard_bad()
-                self.failed.emit(
-                    "下载的文件不是有效的程序包（可能是源码包或错误内容），已删除并停止更新")
+                _fail(
+                    "下载的文件不是有效的程序包（可能是源码包或错误内容），已删除并停止更新",
+                    discard=True)
                 return
             # SHA256 完整性校验：防止下载被劫持/截断/加速代理返回错误内容
             if self.expected_sha256:
@@ -5475,19 +5501,31 @@ class UpdateDownloadThread(QThread):
                         for chunk in iter(lambda: f.read(1024 * 1024), b""):
                             h.update(chunk)
                 except Exception as e:
-                    _discard_bad()
-                    self.failed.emit("校验文件失败：" + str(e)[:120])
+                    _fail("校验文件失败：" + str(e)[:120], discard=True)
                     return
                 actual = h.hexdigest()
                 if actual != self.expected_sha256:
-                    _discard_bad()
-                    self.failed.emit(
+                    _fail(
                         "文件校验失败，可能下载不完整或被篡改，已删除并停止更新"
-                        f"（期望 {self.expected_sha256[:12]}… 实际 {actual[:12]}…）")
+                        f"（期望 {self.expected_sha256[:12]}… 实际 {actual[:12]}…）",
+                        discard=True)
                     return
+            # 校验大文件期间用户仍可能点停止；再次确认后再把任务标记为完成。
+            if dm.is_cancelled(tid) or self.isInterruptionRequested():
+                dm.finish(tid, False, "已停止")
+                self.progress.emit("已停止下载更新", 0)
+                return
+            # 只有全部校验通过才标记为已完成，失败时下载中心应显示错误而不是“已完成”。
+            dm.finish(tid, True, "更新包下载完成")
             self.done.emit(str(dest))
         except Exception as e:
-            self.failed.emit(friendly_error(e, "更新下载失败"))
+            msg = friendly_error(e, "更新下载失败")
+            if dm is not None and tid is not None:
+                try:
+                    dm.finish(tid, False, msg)
+                except Exception:
+                    pass
+            self.failed.emit(msg)
 
 
 class MSLoginThread(QThread):
@@ -10607,10 +10645,11 @@ class PCLDownloader(QMainWindow):
                 self._do_search()
         except Exception:
             pass
-        # 启动后先恢复上次未完成的更新；若有未处理断点，就不并发检查新版本，
-        # 避免两个更新流程同时写同一目录。
+        # 启动后先恢复上次未完成的更新；只要存在断点标记（包括用户选过“稍后”
+        # 的 dismissed 标记），就交给恢复流程校验/清理，不并发检查新版本，
+        # 避免自动检查触发的新下载覆盖掉尚未替换的更新包。
         pending_marker = read_pending_update(UPDATE_DIR)
-        if pending_marker and not pending_marker.get("dismissed"):
+        if pending_marker:
             QTimer.singleShot(500, self._schedule_pending_update_recovery)
         elif str(CONFIG.get("update_repo", "")).strip():
             QTimer.singleShot(1200, lambda: self._check_updates(auto=True))
@@ -12017,31 +12056,43 @@ class PCLDownloader(QMainWindow):
         """查询 GitHub 最新 Release；auto=True 为启动后静默检查，失败不弹窗。"""
         repo = str(CONFIG.get("update_repo", "") or "").strip()
         self._stop_thread("update_check_thread")
+        self.update_check_thread = None
         if not repo:
             self._set_update_status("未配置更新仓库")
             if not auto:
                 QMessageBox.information(self, "检查更新", "请先在下方填写 GitHub 仓库（owner/name）。")
             return
         self._set_update_status("正在检查更新…")
-        self.update_check_thread = UpdateCheckThread(repo, APP_VERSION, self)
+        th = UpdateCheckThread(repo, APP_VERSION, self)
+        self.update_check_thread = th
+
+        def _stale():
+            # 已被新一次检查替换掉的旧线程，即使还有排队的信号也直接忽略
+            return getattr(self, "update_check_thread", None) is not th
 
         def _available(info):
+            if _stale():
+                return
             self._update_info = info
             self._set_update_status(f"发现新版本 v{info['version']}")
             self._prompt_update(info)
 
         def _latest():
+            if _stale():
+                return
             self._set_update_status("✓ 当前已是最新版本")
 
         def _fail(msg):
+            if _stale():
+                return
             self._set_update_status("✗ " + msg)
             if not auto:
                 QMessageBox.warning(self, "检查更新", msg)
 
-        self.update_check_thread.available.connect(_available)
-        self.update_check_thread.up_to_date.connect(_latest)
-        self.update_check_thread.failed.connect(_fail)
-        self.update_check_thread.start()
+        th.available.connect(_available)
+        th.up_to_date.connect(_latest)
+        th.failed.connect(_fail)
+        th.start()
 
     def _prompt_update(self, info):
         notes = (info.get("notes") or "").strip()
@@ -12061,14 +12112,36 @@ class PCLDownloader(QMainWindow):
         if not info or not info.get("url"):
             QMessageBox.warning(self, "更新", "未在 Release 中找到当前平台可下载的安装包。")
             return
-        self._stop_thread("update_download_thread")
+        if getattr(self, "_closing", False):
+            return
+        old = getattr(self, "update_download_thread", None)
+        if old is not None:
+            # 先让旧线程收尾，避免两个下载线程同时写同一个 PCLDownloader_new.* /
+            # .parts，导致更新包损坏或旧线程的完成信号误触发替换。
+            self._stop_thread("update_download_thread")
+            self.update_download_thread = None
+            if old.isRunning():
+                try:
+                    still_running = not old.wait(3000)
+                except Exception:
+                    still_running = False
+                if still_running:
+                    self._set_update_status("上一轮更新下载正在停止，请稍后重试")
+                    return
+        sha = str(info.get("sha256") or "").strip().lower()
+        version = str(info.get("version") or "").strip()
         self._set_update_status("正在下载新版本…")
-        self._pending_update_sha256 = str(info.get("sha256") or "")
-        self._pending_update_version = str(info.get("version") or "")
-        self.update_download_thread = UpdateDownloadThread(
-            info["url"], self, expected_sha256=self._pending_update_sha256)
+        self._pending_update_sha256 = sha
+        self._pending_update_version = version
+        th = UpdateDownloadThread(info["url"], self, expected_sha256=sha)
+        self.update_download_thread = th
+
+        def _stale():
+            return getattr(self, "update_download_thread", None) is not th
 
         def _prog(text, pct):
+            if _stale():
+                return
             self._set_update_status(text)
             try:
                 self.download_progress_bar.setValue(pct)
@@ -12076,20 +12149,24 @@ class PCLDownloader(QMainWindow):
                 pass
 
         def _done(path):
+            if _stale():
+                return
             self._apply_update(
                 path,
-                expected_sha256=self._pending_update_sha256,
-                new_version=self._pending_update_version,
+                expected_sha256=sha,
+                new_version=version,
             )
 
         def _fail(msg):
+            if _stale():
+                return
             self._set_update_status("✗ " + msg)
             QMessageBox.warning(self, "更新", msg)
 
-        self.update_download_thread.progress.connect(_prog)
-        self.update_download_thread.done.connect(_done)
-        self.update_download_thread.failed.connect(_fail)
-        self.update_download_thread.start()
+        th.progress.connect(_prog)
+        th.done.connect(_done)
+        th.failed.connect(_fail)
+        th.start()
 
     def _apply_update(self, new_exe, expected_sha256="", new_version=""):
         """等本进程退出后，用新版 exe 原地覆盖当前 exe，然后重启。
@@ -12109,7 +12186,11 @@ class PCLDownloader(QMainWindow):
             return
         current = Path(sys.executable).resolve()
         new = Path(new_exe).resolve()
+        expected_sha256 = str(expected_sha256 or "").strip().lower()
+        new_version = str(new_version or "").strip()
         if not new.exists():
+            # 标记指向的新包已不存在，断点失效，避免下次启动反复提示。
+            clear_pending_update(UPDATE_DIR)
             QMessageBox.warning(self, "更新", "新版文件不存在，请重新下载。")
             return
         if expected_sha256:
@@ -12118,7 +12199,13 @@ class PCLDownloader(QMainWindow):
             except OSError as e:
                 QMessageBox.warning(self, "更新", f"无法校验更新包：{str(e)[:120]}")
                 return
-            if actual != expected_sha256.lower():
+            if actual != expected_sha256:
+                # 校验失败的包不可用：清掉坏包和断点，防止下次启动继续拿它恢复。
+                clear_pending_update(UPDATE_DIR)
+                try:
+                    new.unlink()
+                except OSError:
+                    pass
                 QMessageBox.warning(
                     self, "更新",
                     "更新包校验失败，已停止替换。请重新下载。")
@@ -12145,11 +12232,14 @@ class PCLDownloader(QMainWindow):
 
             marker = write_pending_update(
                 UPDATE_DIR, new, expected_sha256, new_version)
-            with open(log, "a", encoding="ascii", errors="replace") as lf:
-                lf.write(
-                    f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
-                    f"prepare update pid={pid} version={new_version or 'unknown'}\n"
-                )
+            try:
+                with open(log, "a", encoding="ascii", errors="replace") as lf:
+                    lf.write(
+                        f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
+                        f"prepare update pid={pid} version={new_version or 'unknown'}\n"
+                    )
+            except OSError:
+                pass
 
             content = build_windows_update_bat(
                 new_exe=new,
@@ -12158,15 +12248,32 @@ class PCLDownloader(QMainWindow):
                 pid=pid,
                 marker_path=marker,
             )
-            # 纯 ASCII 批处理，避免不同代码页下中文路径/日志乱码。
-            bat.write_text(content, encoding="ascii", errors="replace")
+            # 纯 ASCII 路径用 ascii 写入；路径含中文等非 ASCII 字符时改用 UTF-8
+            # 写入（build_windows_update_bat 已切到 chcp 65001），绝不能 errors=replace
+            # 把路径里的中文替换成 ?，否则脚本找不到 exe 必然更新失败。
+            try:
+                content.encode("ascii")
+                bat.write_text(content, encoding="ascii")
+            except UnicodeEncodeError:
+                bat.write_text(content, encoding="utf-8")
             launch_mode = launch_windows_updater(bat)
-            with open(log, "a", encoding="ascii", errors="replace") as lf:
-                lf.write(f"updater launched via {launch_mode}\n")
+            # 更新脚本已经启动，日志写入失败不能阻止关闭主程序（否则脚本会一直等 PID）。
+            try:
+                with open(log, "a", encoding="ascii", errors="replace") as lf:
+                    lf.write(f"updater launched via {launch_mode}\n")
+            except OSError:
+                pass
         except Exception as e:
             QMessageBox.warning(self, "更新", f"启动更新程序失败：{str(e)[:160]}")
             return
         self.close()
+
+    def _resume_auto_update_check(self):
+        """断点标记被判定无效并清理后，恢复启动时的静默更新检查。"""
+        if getattr(self, "_closing", False):
+            return
+        if str(CONFIG.get("update_repo", "") or "").strip():
+            QTimer.singleShot(300, lambda: self._check_updates(auto=True))
 
     def _schedule_pending_update_recovery(self):
         """启动时发现上次更新未完成，提示用户继续替换。"""
@@ -12179,12 +12286,19 @@ class PCLDownloader(QMainWindow):
             new = Path(str(marker.get("path") or ""))
             if not new.is_file():
                 clear_pending_update(UPDATE_DIR)
+                self._resume_auto_update_check()
                 return
             expected = str(marker.get("sha256") or "").strip().lower()
             if expected:
                 try:
                     if sha256_file(new) != expected:
+                        # 新包已损坏/被篡改：清掉标记与坏包，回到正常更新检查。
                         clear_pending_update(UPDATE_DIR)
+                        try:
+                            new.unlink()
+                        except OSError:
+                            pass
+                        self._resume_auto_update_check()
                         return
                 except OSError:
                     return
@@ -12196,6 +12310,7 @@ class PCLDownloader(QMainWindow):
                     new.unlink()
                 except OSError:
                     pass
+                self._resume_auto_update_check()
                 return
             if marker.get("dismissed"):
                 return

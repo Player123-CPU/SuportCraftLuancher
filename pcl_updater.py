@@ -39,6 +39,20 @@ def sha256_file(path: os.PathLike | str, chunk_size: int = 1024 * 1024) -> str:
     return h.hexdigest()
 
 
+def _write_text_atomic(path: Path, text: str) -> None:
+    """先写同目录临时文件再原子替换，避免写入中断留下半截 JSON 标记。"""
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
 def write_pending_update(
     update_dir: os.PathLike | str,
     new_exe: os.PathLike | str,
@@ -56,8 +70,8 @@ def write_pending_update(
         "created_at": time.time(),
         "dismissed": False,
     }
-    marker.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+    _write_text_atomic(
+        marker, json.dumps(data, ensure_ascii=False, indent=2)
     )
     return marker
 
@@ -92,8 +106,8 @@ def mark_pending_dismissed(update_dir: os.PathLike | str) -> None:
         return
     data["dismissed"] = True
     try:
-        marker.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        _write_text_atomic(
+            marker, json.dumps(data, ensure_ascii=False, indent=2)
         )
     except OSError:
         pass
@@ -117,6 +131,14 @@ def _batch_path(path: os.PathLike | str) -> str:
     return str(Path(path).resolve()).replace("%", "%%")
 
 
+def _is_ascii_text(text: str) -> bool:
+    try:
+        str(text).encode("ascii")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 def build_windows_update_bat(
     *,
     new_exe: os.PathLike | str,
@@ -128,7 +150,7 @@ def build_windows_update_bat(
     wait_seconds: int = WAIT_EXIT_SECONDS,
     copy_retries: int = COPY_RETRIES,
 ) -> str:
-    """生成纯 ASCII 的 Windows 更新批处理。
+    """生成 Windows 更新批处理（默认 ASCII；路径含非 ASCII 字符时切 UTF-8 代码页）。
 
     设计要点：
     1. 不使用 ``taskkill /T``：更新脚本本身是主进程的子进程，/T 会把脚本一起杀掉；
@@ -140,10 +162,13 @@ def build_windows_update_bat(
     new = _batch_path(new_exe)
     cur = _batch_path(current_exe)
     cur_dir = _batch_path(Path(current_exe).parent)
-    cur_name = Path(current_exe).name
+    # 文件名同样需要转义 %，否则 ren "%CUR%" "%CURNAME%.old" 的目标会与
+    # 清理/回滚使用的 "%CUR%.old" 不一致，导致旧版备份残留或无法回滚。
+    cur_name = Path(current_exe).name.replace("%", "%%")
     update_dir_b = _batch_path(update_dir)
     log = _batch_path(Path(update_dir) / "apply_update.log")
     marker = _batch_path(marker_path) if marker_path else ""
+    task_name = str(task_name).replace("%", "%%")
     pid_text = str(int(pid or 0))
     wait_seconds = max(10, int(wait_seconds))
     copy_retries = max(10, int(copy_retries))
@@ -152,6 +177,13 @@ def build_windows_update_bat(
         "@echo off",
         "setlocal DisableDelayedExpansion",
         "chcp 437 >nul",
+    ]
+    # 安装目录/用户名含中文等非 ASCII 字符时，437 代码页会把路径解析成乱码。
+    # 在真正执行路径相关命令前切到 UTF-8 代码页（调用方需以 UTF-8 写入批处理）。
+    if not all(_is_ascii_text(v) for v in (
+            new, cur, cur_dir, cur_name, update_dir_b, log, marker, task_name)):
+        lines.append("chcp 65001 >nul")
+    lines += [
         f'set "NEW={new}"',
         f'set "CUR={cur}"',
         f'set "CURDIR={cur_dir}"',
@@ -232,9 +264,16 @@ def launch_windows_updater(
         | DETACHED_PROCESS
         | CREATE_NO_WINDOW
     )
+    # cmd /c 对含 & ^ ( ) % ! 等元字符的绝对路径会错误拆句，导致批处理根本
+    # 没被执行；此时改用同目录相对文件名（cwd 已是批处理所在目录）。
+    bat_str = str(bat_path)
+    if any(ch in bat_str for ch in '&|<>^()%!",;='):
+        cmd_args = ["cmd", "/c", bat_path.name]
+    else:
+        cmd_args = ["cmd", "/c", bat_str]
     try:
         subprocess.Popen(
-            ["cmd", "/c", str(bat_path)],
+            cmd_args,
             cwd=str(bat_path.parent),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
