@@ -76,6 +76,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: src/requirements.txt
 
       - name: Apply update fixes
         run: python tools/.ci/apply_fixes.py src --fixed-dir tools --version ${{ matrix.version }}
