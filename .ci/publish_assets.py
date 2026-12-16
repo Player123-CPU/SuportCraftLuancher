@@ -176,6 +176,13 @@ def main():
             old_txt = api_bytes(f"/repos/{REPO}/releases/assets/{assets['SHA256SUMS.txt']['id']}").decode("utf-8", errors="replace")
             lines_out = []
             seen = set()
+
+            def _norm(name: str) -> str:
+                name = name.strip().lstrip("*")
+                while name.startswith("./"):
+                    name = name[2:]
+                return name
+
             for raw in old_txt.splitlines():
                 line = raw.strip()
                 if not line:
@@ -184,15 +191,18 @@ def main():
                 if len(parts) != 2:
                     lines_out.append(raw)
                     continue
-                fname = parts[1].strip().lstrip("*")
+                raw_fname = parts[1].strip()
+                fname = _norm(raw_fname)
                 if fname in new_hashes:
-                    lines_out.append(f"{new_hashes[fname]}  {fname}")
+                    if fname in seen:
+                        continue
+                    lines_out.append(f"{new_hashes[fname]}  {raw_fname}")
                     seen.add(fname)
                 else:
                     lines_out.append(raw)
             for fname, h in new_hashes.items():
                 if fname not in seen and fname != "SHA256SUMS.txt":
-                    lines_out.append(f"{h}  {fname}")
+                    lines_out.append(f"{h}  ./{fname}")
             sums = tmp_root / "SHA256SUMS.txt"
             sums.write_text("\n".join(lines_out) + "\n", encoding="utf-8")
             gh_upload(tag, sums, "SHA256SUMS.txt")
