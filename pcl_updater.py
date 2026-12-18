@@ -77,15 +77,26 @@ def write_pending_update(
 
 
 def read_pending_update(update_dir: os.PathLike | str) -> Optional[dict]:
-    """读取断点标记；损坏或不存在时返回 None。"""
+    """读取断点标记；损坏或不存在时返回 None（损坏文件会被顺手清理）。"""
     marker = Path(update_dir) / "update_pending.json"
     if not marker.exists():
         return None
     try:
         data = json.loads(marker.read_text(encoding="utf-8"))
     except Exception:
+        # 原子写入下出现损坏说明文件确实异常，清理掉避免每次启动都读到坏标记。
+        try:
+            marker.unlink()
+        except OSError:
+            pass
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+        return None
+    return data
 
 
 def clear_pending_update(update_dir: os.PathLike | str) -> None:
@@ -254,16 +265,17 @@ def launch_windows_updater(
     优先 CREATE_BREAKAWAY_FROM_JOB：PyInstaller onefile 引导器可能把主进程放进
     作业对象，父进程退出时会连带杀掉普通子进程。若作业禁止 breakaway，
     再用当前用户的一次性计划任务启动，任务进程不属于启动器作业。
+
+    注意：不能加 DETACHED_PROCESS。实测 Windows 下 cmd 在 DETACHED_PROCESS
+    （无控制台）模式执行管道（如批处理里的 ``tasklist | findstr``）会永久挂起，
+    更新脚本卡在等待循环里永远不会替换文件。CREATE_NO_WINDOW 已足够隐藏窗口，
+    且保留了批处理可用的控制台与管道。
     """
     bat_path = Path(bat_path).resolve()
     if not bat_path.is_file():
         raise FileNotFoundError(str(bat_path))
 
-    flags = (
-        CREATE_BREAKAWAY_FROM_JOB
-        | DETACHED_PROCESS
-        | CREATE_NO_WINDOW
-    )
+    flags = CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW
     # cmd /c 对含 & ^ ( ) % ! 等元字符的绝对路径会错误拆句，导致批处理根本
     # 没被执行；此时改用同目录相对文件名（cwd 已是批处理所在目录）。
     bat_str = str(bat_path)
@@ -303,7 +315,9 @@ def launch_windows_updater(
         except OSError:
             pass
 
-    tr_value = f'cmd /c "{bat_path}"'
+    # 计划任务 /TR 里的 cmd /c 需要双层引号：路径含 & ^ ( ) 等元字符时，
+    # 单层引号会被 cmd 剥掉导致拆句；""path"" 才能保证路径整体带引号执行。
+    tr_value = f'cmd /c ""{bat_path}""'
     subprocess.run(
         [
             "schtasks", "/Create",
