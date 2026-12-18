@@ -12313,6 +12313,9 @@ class PCLDownloader(QMainWindow):
                 self._resume_auto_update_check()
                 return
             if marker.get("dismissed"):
+                # 用户上次选了“稍后”：本次不再弹恢复提示，但要恢复启动时的静默
+                # 更新检查（与原始行为一致），否则自动检查会被永久跳过。
+                self._resume_auto_update_check()
                 return
             QTimer.singleShot(
                 500, lambda: self._prompt_pending_update(new, marker))
