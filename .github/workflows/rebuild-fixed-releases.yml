@@ -19,6 +19,14 @@ on:
         description: '最大并发构建任务数'
         required: false
         default: '20'
+      macos_runner:
+        description: 'macOS 构建 runner 标签，默认 macos-latest（arm64）'
+        required: false
+        default: 'macos-latest'
+      dry_run:
+        description: '仅构建不发布（yes 时跳过 publish 作业）'
+        required: false
+        default: 'no'
 
 permissions:
   contents: write
@@ -48,11 +56,12 @@ jobs:
               versions = [v for v in all_versions if v in raw]
           plats_raw = (os.environ.get("INPUT_PLATFORMS") or "windows,linux,macos").replace(" ", ",")
           wanted = [p for p in plats_raw.split(",") if p]
+          mac_runner = (os.environ.get("INPUT_MACOS_RUNNER") or "macos-latest").strip()
           inc = []
           for v in versions:
               for plat, osname in (("windows", "windows-latest"),
                                    ("linux", "ubuntu-latest"),
-                                   ("macos", "macos-latest")):
+                                   ("macos", mac_runner)):
                   if wanted and plat not in wanted:
                       continue
                   inc.append({"version": v, "platform": plat, "os": osname})
@@ -64,6 +73,7 @@ jobs:
         env:
           INPUT_VERSIONS: ${{ inputs.versions }}
           INPUT_PLATFORMS: ${{ inputs.platforms }}
+          INPUT_MACOS_RUNNER: ${{ inputs.macos_runner }}
 
   build:
     needs: prepare
@@ -118,7 +128,7 @@ jobs:
 
   publish:
     needs: [prepare, build]
-    if: ${{ always() && needs.prepare.result == 'success' }}
+    if: ${{ always() && needs.prepare.result == 'success' && inputs.dry_run != 'yes' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout tools (main)
