@@ -157,30 +157,57 @@ def _pick_release_asset(assets):
     """从 GitHub Release 资产列表里挑出当前平台的更新包。
 
     规则（从严到宽，命中即返回）：
-      1. 文件名以 UPDATE_ASSET_PREFIX 开头，且后缀在当前平台白名单内
-      2. 排除明显的源码包（source / src / 仅含版本号无平台标识的归档）
-      3. 多个候选时，优先带 sha256 digest 的（可做完整性校验）
+      1. 文件名以 UPDATE_ASSET_PREFIX 开头，排除源码包
+      2. 必须匹配当前平台（win / mac / linux 关键词），并排除其他平台资产；
+         Windows 只认 .exe，macOS 认 .zip/.dmg/.pkg/.app，Linux 认含 linux 的
+         可执行文件（优先不带 .tar.gz/.zip 的裸二进制）
+      3. 固定文件名资产优先；多个候选时优先带 sha256 digest 的
 
+    旧实现只按后缀白名单筛选，macOS 的 .zip 不在白名单里，导致没有固定名资产
+    的 Release 会按资产列表顺序误选 Linux 二进制（或 Windows 的 .exe）。
     返回 (download_url, sha256_hex) 或 ("", "")。
     """
-    suffix_ok, suffix_weak = [], []
-    # 固定文件名资产优先：URL 与本地路径稳定，下载页/更新器都指向同名文件，
-    # 便于“下载到原目录直接覆盖”，也避免版本号资产并存时选到不确定的一个。
+    plat = "win" if IS_WIN else "mac" if IS_MAC else "linux"
+    plat_tokens = {
+        "win": ("win", "windows"),
+        "mac": ("mac", "macos", "osx", "darwin"),
+        "linux": ("linux",),
+    }[plat]
+    other_tokens = {
+        "win": ("mac", "macos", "osx", "darwin", "linux"),
+        "mac": ("win", "windows", "linux"),
+        "linux": ("win", "windows", "mac", "macos", "osx", "darwin"),
+    }[plat]
+    suffixes = {
+        "win": (".exe",),
+        "mac": (".zip", ".dmg", ".pkg", ".app"),
+        "linux": (),
+    }[plat]
     preferred_name = {
         "win": "pcldownloader.exe",
         "mac": "pcldownloader-macos.zip",
         "linux": "pcldownloader-linux",
-    }.get("win" if IS_WIN else "mac" if IS_MAC else "linux", "")
+    }[plat]
     preferred_item = ("", "")
+    suffix_ok, plat_ok, suffix_weak = [], [], []
     for a in assets or []:
         aname = str(a.get("name", "") or "")
         low = aname.lower()
         if not low:
             continue
-        # 硬排除 GitHub 自动生成的源码包
+        # 硬排除 GitHub 自动生成的源码包与手工上传的源码包
         if low.startswith("source code") or "source" in low or low.startswith("src"):
             continue
         if not low.startswith(UPDATE_ASSET_PREFIX):
+            continue
+        has_plat = any(t in low for t in plat_tokens)
+        has_other = any(t in low for t in other_tokens)
+        if has_other and not has_plat:
+            continue
+        if plat != "win" and low.endswith(".exe"):
+            # .exe 永远是 Windows 程序，macOS/Linux 不能拿它当更新包
+            continue
+        if plat == "win" and low.endswith((".zip", ".tar.gz", ".dmg", ".pkg")):
             continue
         digest = str(a.get("digest") or "")
         sha = ""
@@ -190,17 +217,20 @@ def _pick_release_asset(assets):
         if not url:
             continue
         item = (url, sha)
-        if preferred_name and low == preferred_name and not preferred_item[0]:
+        if low == preferred_name and not preferred_item[0]:
             preferred_item = item
-        if any(low.endswith(s) for s in RELEASE_ASSET_SUFFIXES):
+        is_archive = low.endswith((".tar.gz", ".zip"))
+        if any(low.endswith(s) for s in suffixes):
             suffix_ok.append(item)
+        elif has_plat and not is_archive:
+            plat_ok.append(item)
         else:
             suffix_weak.append(item)
     # 固定名资产最优先（内容与版本名资产一致，仅文件名不同）
     if preferred_item[0]:
         return preferred_item
     # 先选带校验的；都带校验则取第一个
-    for bucket in (suffix_ok, suffix_weak):
+    for bucket in (suffix_ok, plat_ok, suffix_weak):
         if not bucket:
             continue
         verified = [x for x in bucket if x[1]]
@@ -1709,63 +1739,75 @@ def _stream_download(url, dest, headers=None, timeout=60, on_progress=None,
     low_speed_abort>0 时，若开头 3 秒实测吞吐低于该值则抛 _Cancelled 以便切换源。"""
     tmp = dest.with_name(dest.name + ".part")
     existing = tmp.stat().st_size if tmp.exists() else 0
-    h = dict(headers or {})
-    if existing > 0:
-        h["Range"] = f"bytes={existing}-"
-    t0 = time.time()
-    got = 0
-    last_cb = 0.0  # 进度回调节流：高速下载时避免每 128KB 一次跨线程 UI 刷新
-    read_to = min(int(timeout or 30), 20)   # 单块读超时，卡死源快速失败
-    with HTTP_SESSION.get(url, stream=True, headers=h, timeout=(8, read_to)) as r:
-        r.raise_for_status()
-        append = r.status_code == 206 and existing > 0
-        if not append:
-            existing = 0
-        clen = r.headers.get("Content-Length")
-        # 注意：206 响应里 Content-Length 是「本次剩余长度」，不是文件总长。
-        # 旧代码把它当总长算进度，续传时进度条会从 0 跳到 100% 再回退。
-        remaining = int(clen) if clen and clen.isdigit() else None
-        total = (existing + remaining) if remaining is not None else None
-        with open(tmp, "ab" if append else "wb") as f:
-            for chunk in r.iter_content(131072):
-                if not chunk:
-                    continue
-                if cancel_check and cancel_check():
-                    raise _Cancelled()
-                _rate_throttle(len(chunk))
-                f.write(chunk)
-                got += len(chunk)
-                if on_progress:
-                    now = time.time()
-                    if now - last_cb >= 0.12:
-                        last_cb = now
-                        try:
-                            on_progress(existing + got, total)
-                        except Exception:
-                            pass
-                # 慢源早退：只看已下载量是否还明显小于本次应下载量，
-                # 不依赖「剩余总量」——续传时 remaining 可能只有几十 KB，
-                # 用旧条件会永远进不来，慢源就一直挂着不切。
-                if low_speed_abort and remaining and got < remaining:
-                    el = time.time() - t0
-                    if el >= 3.0 and got / el < low_speed_abort:
-                        raise _Cancelled("slow")
-                    if el >= 6.0 and got / el < low_speed_abort * 0.6:
-                        raise _Cancelled("slow")
-        if remaining is not None and got < remaining:
-            raise IOError(f"truncated {got}/{remaining}")
-        if on_progress:
-            try:
-                on_progress(existing + got, existing + (remaining if remaining is not None else got))
-            except Exception:
-                pass
-    if low_speed_abort:
-        el = max(time.time() - t0, 0.001)
-        if got / el >= low_speed_abort:
-            _store_speed(url, got / el)
-    if tmp.exists() and tmp.stat().st_size > 0:
-        os.replace(tmp, dest)
-        return True
+    for attempt in range(2):
+        h = dict(headers or {})
+        if existing > 0:
+            h["Range"] = f"bytes={existing}-"
+        t0 = time.time()
+        got = 0
+        last_cb = 0.0  # 进度回调节流：高速下载时避免每 128KB 一次跨线程 UI 刷新
+        read_to = min(int(timeout or 30), 20)   # 单块读超时，卡死源快速失败
+        with HTTP_SESSION.get(url, stream=True, headers=h, timeout=(8, read_to)) as r:
+            # 本地残留 .part 比远端文件还大（例如更新包换了版本/大小），续传 Range
+            # 越界会得到 416；删掉旧临时块并立刻从头重下一次，否则本轮所有源都会
+            # 因同一个坏 .part 反复失败，用户必须手动重试才能恢复。
+            if r.status_code == 416 and existing > 0 and attempt == 0:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                existing = 0
+                continue
+            r.raise_for_status()
+            append = r.status_code == 206 and existing > 0
+            if not append:
+                existing = 0
+            clen = r.headers.get("Content-Length")
+            # 注意：206 响应里 Content-Length 是「本次剩余长度」，不是文件总长。
+            # 旧代码把它当总长算进度，续传时进度条会从 0 跳到 100% 再回退。
+            remaining = int(clen) if clen and clen.isdigit() else None
+            total = (existing + remaining) if remaining is not None else None
+            with open(tmp, "ab" if append else "wb") as f:
+                for chunk in r.iter_content(131072):
+                    if not chunk:
+                        continue
+                    if cancel_check and cancel_check():
+                        raise _Cancelled()
+                    _rate_throttle(len(chunk))
+                    f.write(chunk)
+                    got += len(chunk)
+                    if on_progress:
+                        now = time.time()
+                        if now - last_cb >= 0.12:
+                            last_cb = now
+                            try:
+                                on_progress(existing + got, total)
+                            except Exception:
+                                pass
+                    # 慢源早退：只看已下载量是否还明显小于本次应下载量，
+                    # 不依赖「剩余总量」——续传时 remaining 可能只有几十 KB，
+                    # 用旧条件会永远进不来，慢源就一直挂着不切。
+                    if low_speed_abort and remaining and got < remaining:
+                        el = time.time() - t0
+                        if el >= 3.0 and got / el < low_speed_abort:
+                            raise _Cancelled("slow")
+                        if el >= 6.0 and got / el < low_speed_abort * 0.6:
+                            raise _Cancelled("slow")
+            if remaining is not None and got < remaining:
+                raise IOError(f"truncated {got}/{remaining}")
+            if on_progress:
+                try:
+                    on_progress(existing + got, existing + (remaining if remaining is not None else got))
+                except Exception:
+                    pass
+        if low_speed_abort:
+            el = max(time.time() - t0, 0.001)
+            if got / el >= low_speed_abort:
+                _store_speed(url, got / el)
+        if tmp.exists() and tmp.stat().st_size > 0:
+            os.replace(tmp, dest)
+            return True
+        return False
     return False
 
 
@@ -1871,8 +1913,14 @@ def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=Non
                 if local:
                     with lock:
                         state["bytes"] += local
-        if pf.stat().st_size < want:
-            raise IOError(f"segment {idx} short")
+        if pf.stat().st_size != want:
+            # 分片大小必须与区间严格一致；超长（服务器忽略 Range 的 end 边界）
+            # 同样视为坏分片并清理，避免合并后体积错位或污染后续续传。
+            try:
+                pf.unlink()
+            except OSError:
+                pass
+            raise IOError(f"segment {idx} size mismatch")
         with lock:
             state["done"] += 1
         return True
@@ -1935,6 +1983,14 @@ def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=Non
                     f.unlink()
                 part_dir.rmdir()
             except Exception:
+                pass
+        else:
+            # 合并失败时删掉写了一半/大小不对的 .part，避免后续单流续传把
+            # 这个坏临时块当成有效断点继续拼接，导致后续所有源都失败。
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
                 pass
     el = max(time.time() - t0, 0.001)
     if low_speed_abort and state["bytes"] / el >= low_speed_abort:
@@ -5475,6 +5531,9 @@ class UpdateDownloadThread(QThread):
                                cancel_check=lambda: dm.check(
                                    tid, extra=self.isInterruptionRequested))
             if dm.is_cancelled(tid) or self.isInterruptionRequested():
+                # 用户取消：把已下载的新包/分片一并清掉，避免没有断点标记的
+                # 80MB 孤儿文件留在更新目录里占空间。
+                _discard_bad()
                 dm.finish(tid, False, "已停止")
                 self.progress.emit("已停止下载更新", 0)
                 return
@@ -5512,6 +5571,7 @@ class UpdateDownloadThread(QThread):
                     return
             # 校验大文件期间用户仍可能点停止；再次确认后再把任务标记为完成。
             if dm.is_cancelled(tid) or self.isInterruptionRequested():
+                _discard_bad()
                 dm.finish(tid, False, "已停止")
                 self.progress.emit("已停止下载更新", 0)
                 return
@@ -12278,6 +12338,9 @@ class PCLDownloader(QMainWindow):
     def _schedule_pending_update_recovery(self):
         """启动时发现上次更新未完成，提示用户继续替换。"""
         if not getattr(sys, "frozen", False) or not IS_WIN:
+            # 源码模式/非 Windows 不会走替换流程：若遗留了断点标记，
+            # 不能因此吞掉启动时的静默更新检查。
+            self._resume_auto_update_check()
             return
         try:
             marker = read_pending_update(UPDATE_DIR)
