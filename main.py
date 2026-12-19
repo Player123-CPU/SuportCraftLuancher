@@ -69,7 +69,7 @@ if sys.platform == "win32":
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.35.1"
+APP_VERSION = "1.36.0"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -391,6 +391,10 @@ CONFIG = {
     "bg_scrim": 0.25,           # 背景遮罩强度 0–0.6（深色主题压黑/浅色主题提亮），保证文字可读
     "aurora_bg": True,          # 无自定义背景图时的动态极光流动背景
     "launch_glow": True,        # 首页主启动按钮的呼吸能量光效
+    "bg_video_fps": 0,          # 动态壁纸绘制帧率上限：0 跟随视频原始帧率；30/45/60 可限帧省电
+    "bg_vignette": True,        # 背景四角柔和暗角：提升叠在壁纸上的文字可读性
+    "reduce_motion": False,     # 减少动态效果（无障碍）：关闭页面淡入/滑出与呼吸光，保留必要反馈
+    "compact_layout": False,    # 简洁排版：收紧卡片留白与间距，界面更紧凑清爽
     "update_repo": "Player123-CPU/SuportCraftLuancher",  # GitHub 更新仓库 owner/name，留空不检查更新
     "backup_full": False,       # 实例备份是否默认完整备份（含版本配置）
 }
@@ -1281,6 +1285,23 @@ for _ease_key in (EASE_LIGHT, EASE_ENTER):
 
 def easing_curve(key=EASE_STD):
     return EASING.get(key, QEasingCurve.OutCubic)
+
+
+# --- UI 大更新：统一动效令牌（PCL2 风格：轻、快、连贯） ---
+# 页面滑出与淡入共用同一时长与曲线，避免“先跳后淡”的割裂感。
+DUR_PAGE_OUT = 170     # 旧页滑出/淡出
+DUR_PAGE_IN = 200      # 新页淡入/上移（略长于滑出，形成顺滑接力）
+EASE_PAGE = EASE_STD   # 页面过渡统一用标准缓动，不再各处混用
+
+
+def motion_enabled():
+    """是否启用装饰性动效（尊重“减少动态效果”无障碍设置）。"""
+    return not bool(CONFIG.get("reduce_motion", False))
+
+
+def motion_duration(base_ms):
+    """按动效开关返回时长；关闭动态效果时压缩到极短，保留切换反馈但不拖沓。"""
+    return int(base_ms) if motion_enabled() else 60
 
 
 def _frost(level, light_rgb, dark_rgb, fallback):
@@ -6909,6 +6930,14 @@ class _BgWidget(QWidget):
         self._video_size = QSize()
         self._video_rect = None
         self._frame_count = 0
+        # 流畅度优化：按墙钟时间对视频帧重绘限帧，避免高帧率视频把 GUI 线程压满
+        self._last_draw_ms = 0.0
+        self._draw_interval = 0.0  # ms，0 表示跟随视频原始帧率
+        self._paused = False
+        # 暗角渐变按尺寸缓存，避免每帧重建 QRadialGradient
+        self._vignette = None
+        self._vignette_key = None
+        self._recalc_frame_cap()
         self._aurora_timer = QTimer(self)
         self._aurora_timer.setInterval(50)
         self._aurora_timer.timeout.connect(self._tick)
@@ -7030,8 +7059,16 @@ class _BgWidget(QWidget):
         self._sink = None
         self._audio = None
 
+    def _recalc_frame_cap(self):
+        """读取配置里的动态壁纸限帧上限，换算成最小绘制间隔（ms）。"""
+        try:
+            fps = int(CONFIG.get("bg_video_fps", 0) or 0)
+        except Exception:
+            fps = 0
+        self._draw_interval = (1000.0 / fps) if fps > 0 else 0.0
+
     def _on_video_frame(self, frame):
-        """每解码出一帧：转成 QImage、按需采样亮度并请求重绘。"""
+        """每解码出一帧：转成 QImage、按需采样亮度并请求重绘（带墙钟限帧）。"""
         try:
             if frame is None or not frame.isValid():
                 return
@@ -7042,14 +7079,23 @@ class _BgWidget(QWidget):
             self._video_size = frame.size()
             self._video_rect = None  # 视频尺寸可能变化，几何缓存失效
             self._frame_count += 1
-            # 首帧与每 60 帧采样一次平均亮度（16x16，开销极小），让遮罩随画面自适应
-            if self._frame_count == 1 or self._frame_count % 60 == 0:
+            # 首帧与每 120 帧采样一次平均亮度（16x16，开销极小）。
+            # 采样间隔从 60 放宽到 120：亮度遮罩变化本就缓慢，减半采样可显著降低逐像素遍历。
+            if self._frame_count == 1 or self._frame_count % 120 == 0:
                 self._lum = self._sample_image_lum(img)
                 global _BG_LUM
                 _BG_LUM = self._lum
             if self._frame_count == 1:
                 self._sync_aurora()  # 首帧到达，停掉加载期极光
-            self.update()
+                self._recalc_frame_cap()
+            if self._paused:
+                return
+            # 限帧：仅当距上次绘制超过最小间隔才重绘，且丢弃中间帧直接显示最新帧，
+            # 避免堆积绘制请求造成“越播越卡”；首帧必定绘制，防止黑屏。
+            now = time.monotonic() * 1000.0
+            if self._frame_count == 1 or self._draw_interval <= 0 or (now - self._last_draw_ms) >= self._draw_interval:
+                self._last_draw_ms = now
+                self.update()
         except Exception:
             pass
 
@@ -7112,6 +7158,8 @@ class _BgWidget(QWidget):
 
     def refresh(self, reload_image=True):
         # 透明度/填充方式/压暗等纯绘制参数变化时，只需重绘，不必重新解码图片
+        self._recalc_frame_cap()
+        self._vignette_key = None  # 配置变化后让暗角缓存失效
         if reload_image:
             self._reload()
         else:
@@ -7122,6 +7170,7 @@ class _BgWidget(QWidget):
         super().showEvent(event)
         self._sync_aurora()
         # 窗口重新可见时恢复视频播放（隐藏期间已暂停以省 CPU/解码）；重复 play 无害
+        self._paused = False
         try:
             if self._is_video and self._player is not None:
                 self._player.play()
@@ -7130,6 +7179,7 @@ class _BgWidget(QWidget):
 
     def hideEvent(self, event):
         super().hideEvent(event)
+        self._paused = True
         self._aurora_timer.stop()
         try:
             if self._player is not None:
@@ -7222,8 +7272,13 @@ class _BgWidget(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        shell = QPainterPath()
-        shell.addRoundedRect(QRectF(self.rect()), WINDOW_RADIUS, WINDOW_RADIUS)
+        # 圆角裁剪路径按尺寸缓存：窗口尺寸不变时无需每帧重建 QPainterPath
+        rect = self.rect()
+        if getattr(self, "_shell_key", None) != (rect.width(), rect.height()):
+            self._shell_path = QPainterPath()
+            self._shell_path.addRoundedRect(QRectF(rect), WINDOW_RADIUS, WINDOW_RADIUS)
+            self._shell_key = (rect.width(), rect.height())
+        shell = self._shell_path
         painter.save()
         painter.setClipPath(shell)
         has_image = not self._pix.isNull()
@@ -7266,6 +7321,17 @@ class _BgWidget(QWidget):
                 scrim_color = QColor(0, 0, 0) if dark_ui else QColor(255, 255, 255)
                 scrim_color.setAlpha(int(255 * scrim))
                 painter.fillRect(self.rect(), scrim_color)
+            # 柔和暗角：四周轻微压暗，让浮在壁纸上的白色/主题色文字更清晰。
+            # 渐变按 (宽,高,主题) 缓存，仅尺寸或主题变化时重建，避免每帧分配。
+            if CONFIG.get("bg_vignette", True):
+                vk = (w, h, dark_ui)
+                if self._vignette_key != vk or self._vignette is None:
+                    vg = QRadialGradient(w / 2.0, h / 2.0, max(w, h) * 0.75)
+                    vg.setColorAt(0.45, QColor(0, 0, 0, 0))
+                    vg.setColorAt(1.0, QColor(0, 0, 0, 58 if dark_ui else 40))
+                    self._vignette = vg
+                    self._vignette_key = vk
+                painter.fillRect(self.rect(), self._vignette)
         elif CONFIG.get("aurora_bg", True):
             # 无任何自定义背景内容（图片/视频帧）时叠加缓慢流动的极光
             self._paint_aurora(painter)
@@ -10351,10 +10417,11 @@ class PCLDownloader(QMainWindow):
                 pass
         from PySide6.QtCore import QPropertyAnimation
         anim = QPropertyAnimation(pill, b"geometry", self)
-        anim.setDuration(DUR_NORMAL)
+        anim.setDuration(motion_duration(DUR_NORMAL))
         anim.setStartValue(pill.geometry())
         anim.setEndValue(g)
-        anim.setEasingCurve(easing_curve(EASE_TECH))
+        # 与页面过渡同族缓动，导航与内容动效节奏一致；减少动效时压缩时长
+        anim.setEasingCurve(easing_curve(EASE_PAGE))
         anim.start()
         self._nav_pill_anim = anim
 
@@ -11005,7 +11072,7 @@ class PCLDownloader(QMainWindow):
     def _capture_page_transition(self):
         """切页前抓取当前视口快照，作为旧页向左滑出+淡出的覆盖层，消除旧页瞬间消失的跳变。"""
         try:
-            if not getattr(self, "_page_transition_enabled", True):
+            if not getattr(self, "_page_transition_enabled", True) or not motion_enabled():
                 return
             sa = getattr(self, "scroll_area", None)
             if sa is None or not self.isVisible():
@@ -11037,16 +11104,16 @@ class PCLDownloader(QMainWindow):
             self._page_overlay = lab
 
             geo = QPropertyAnimation(lab, b"geometry", lab)
-            geo.setDuration(200)
+            geo.setDuration(DUR_PAGE_OUT)
             geo.setStartValue(QRect(0, 0, vp.width(), vp.height()))
-            geo.setEndValue(QRect(-26, 0, vp.width(), vp.height()))
-            geo.setEasingCurve(QEasingCurve.OutCubic)
+            geo.setEndValue(QRect(-22, 0, vp.width(), vp.height()))
+            geo.setEasingCurve(easing_curve(EASE_PAGE))
 
             op = QPropertyAnimation(eff, b"opacity", lab)
-            op.setDuration(200)
+            op.setDuration(DUR_PAGE_OUT)
             op.setStartValue(1.0)
             op.setEndValue(0.0)
-            op.setEasingCurve(QEasingCurve.OutCubic)
+            op.setEasingCurve(easing_curve(EASE_PAGE))
 
             grp = QParallelAnimationGroup(lab)
             grp.addAnimation(geo)
@@ -12557,7 +12624,7 @@ class PCLDownloader(QMainWindow):
         """)
         launch_btn.clicked.connect(self._launch_from_home)
         # 仅在可点击（已安装版本）时呼吸发光，禁用态保持安静
-        if CONFIG.get("launch_glow", True) and launch_btn.isEnabled():
+        if CONFIG.get("launch_glow", True) and motion_enabled() and launch_btn.isEnabled():
             apply_breathing_glow(launch_btn)
         action_row.addWidget(launch_btn)
         hl.addLayout(action_row)
@@ -14109,8 +14176,13 @@ class PCLDownloader(QMainWindow):
             }}
         """)
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(22, 18, 22, 20)
-        lay.setSpacing(14)
+        # 简洁排版：收紧留白与间距，界面更清爽紧凑（默认保持宽松）
+        if CONFIG.get("compact_layout", False):
+            lay.setContentsMargins(18, 14, 18, 16)
+            lay.setSpacing(11)
+        else:
+            lay.setContentsMargins(22, 18, 22, 20)
+            lay.setSpacing(14)
         t = QLabel(title_text)
         t.setStyleSheet(f"font-size: 14px; font-weight: bold; color: {TEXT_PRIMARY}; font-family: {FONT_UI};")
         lay.addWidget(t)
@@ -14185,8 +14257,8 @@ class PCLDownloader(QMainWindow):
                 CONFIG[key] = cast(combo.currentData())
                 save_config()
                 if str(key).startswith("bg_"):
-                    # 透明度/填充/压暗只影响绘制，不重新解码图片；其余 bg_ 项才需重载
-                    if key in ("bg_opacity", "bg_mode", "bg_scrim"):
+                    # 透明度/填充/压暗/暗角/限帧只影响绘制，不重新解码图片；其余 bg_ 项才需重载
+                    if key in ("bg_opacity", "bg_mode", "bg_scrim", "bg_vignette", "bg_video_fps"):
                         self._bg_widget.refresh(reload_image=False)
                     else:
                         self._bg_widget.refresh()
@@ -14220,8 +14292,12 @@ class PCLDownloader(QMainWindow):
             CONFIG[key] = bool(v)
             save_config()
             if str(key).startswith("bg_"):
-                self._bg_widget.refresh()
-                self._refresh_panel_style()
+                # 暗角仅重绘；其余背景项重载图片/视频
+                if key in ("bg_vignette",):
+                    self._bg_widget.refresh(reload_image=False)
+                else:
+                    self._bg_widget.refresh()
+                    self._refresh_panel_style()
 
         cb.toggled.connect(on_toggle)
         lay.addWidget(cb)
@@ -14335,6 +14411,17 @@ class PCLDownloader(QMainWindow):
         accent_row.addStretch()
         row2.addLayout(accent_row)
         cl.addLayout(row2)
+
+        # UI 大更新：动效与排版的无障碍/性能开关（参考 PCL2 的克制动效理念）
+        motion_cb = self._settings_check(
+            cl, "减少动态效果（无障碍：关闭页面淡入与滑出）",
+            CONFIG.get("reduce_motion", False), "reduce_motion")
+        motion_cb.setToolTip("开启后页面切换更直接，适合低性能设备或对动画敏感的用户；切回设置页即生效")
+
+        compact_cb = self._settings_check(
+            cl, "简洁排版（收紧卡片留白，界面更紧凑）",
+            CONFIG.get("compact_layout", False), "compact_layout")
+        compact_cb.setToolTip("开启后需重新进入设置页以应用新的卡片间距")
 
         aurora_cb = self._settings_check(
             cl, "动态极光背景（未使用自定义背景图时显示）",
@@ -14506,6 +14593,16 @@ class PCLDownloader(QMainWindow):
             [(0.0, "无遮罩"), (0.15, "15%（轻微）"), (0.25, "25%（推荐）"),
              (0.35, "35%"), (0.5, "50%（较强）")],
             float(CONFIG.get("bg_scrim", 0.25) or 0.25), "bg_scrim", cast=float)
+        # 动态壁纸限帧：高帧率视频在低性能设备上逐帧重绘开销大，可手动设上限省电降发热
+        self._settings_combo_row(
+            cbg, "壁纸帧率上限",
+            [(0, "跟随视频原始帧率"), (30, "30 fps（省电）"),
+             (45, "45 fps（均衡）"), (60, "60 fps（流畅）")],
+            int(CONFIG.get("bg_video_fps", 0) or 0), "bg_video_fps", cast=int)
+        vignette_cb = self._settings_check(
+            cbg, "背景暗角（提升叠在壁纸上的文字可读性）",
+            CONFIG.get("bg_vignette", True), "bg_vignette")
+        vignette_cb.setToolTip("在背景四角叠加柔和暗角；关闭后画面更通透")
         layout.addWidget(card_bg)
 
         # ---------- 下载设置 ----------
@@ -15550,29 +15647,35 @@ class PCLDownloader(QMainWindow):
             except Exception:
                 pass
 
+        # 减少动态效果：直接显示最终态，不做淡入/位移/缩放，保留切换反馈但不拖沓
+        if not motion_enabled():
+            if host.graphicsEffect() is not None:
+                host.setGraphicsEffect(None)
+            return
+
         eff = PageFadeEffect(host)
         eff._opacity = 0.0
-        eff._dy = 10.0
-        eff._scale = 0.985
+        eff._dy = 8.0
+        eff._scale = 0.992
         host.setGraphicsEffect(eff)
 
         oanim = QPropertyAnimation(eff, b"opacity", self)
-        oanim.setDuration(DUR_NORMAL)
+        oanim.setDuration(DUR_PAGE_IN)
         oanim.setStartValue(0.0)
         oanim.setEndValue(1.0)
-        oanim.setEasingCurve(easing_curve(EASE_STD))
+        oanim.setEasingCurve(easing_curve(EASE_PAGE))
 
         yanima = QPropertyAnimation(eff, b"dy", self)
-        yanima.setDuration(DUR_NORMAL)
-        yanima.setStartValue(10.0)
+        yanima.setDuration(DUR_PAGE_IN)
+        yanima.setStartValue(8.0)
         yanima.setEndValue(0.0)
-        yanima.setEasingCurve(easing_curve(EASE_STD))
+        yanima.setEasingCurve(easing_curve(EASE_PAGE))
 
         sanim = QPropertyAnimation(eff, b"scale", self)
-        sanim.setDuration(DUR_NORMAL)
-        sanim.setStartValue(0.985)
+        sanim.setDuration(DUR_PAGE_IN)
+        sanim.setStartValue(0.992)
         sanim.setEndValue(1.0)
-        sanim.setEasingCurve(easing_curve(EASE_STD))
+        sanim.setEasingCurve(easing_curve(EASE_PAGE))
 
         def _done():
             # 动画结束必须移除特效，恢复原始渲染，防止残留半透明/缩放
