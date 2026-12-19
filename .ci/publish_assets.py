@@ -372,15 +372,13 @@ def main():
 
     # --source-only：只刷新带 source.zip 的 Release 源码包与对应 SHA256SUMS 行
     if "--source-only" in sys.argv:
-        for tag in sorted(built, key=ver_key):
-            rel = rel_by_tag.get(tag)
-            if not rel:
-                continue
+        rels = [rel_by_tag[t] for t in sorted(built, key=ver_key) if t in rel_by_tag] if built else releases
+        for rel in rels:
             assets = {a["name"]: a for a in rel["assets"]}
             if not any(n.endswith("-source.zip") for n in assets):
                 continue
-            summary.setdefault(tag, {"overwritten": [], "sha256sums_updated": True})
-            _finish_tag(tag, rel, assets)
+            summary.setdefault(rel["tag_name"], {"overwritten": [], "sha256sums_updated": True})
+            _finish_tag(rel["tag_name"], rel, assets)
 
     print("SUMMARY_JSON=" + json.dumps(summary, ensure_ascii=False), flush=True)
 
