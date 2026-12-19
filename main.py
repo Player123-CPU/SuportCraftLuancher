@@ -69,7 +69,7 @@ if sys.platform == "win32":
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.37.3"
+APP_VERSION = "1.37.4"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -1896,7 +1896,7 @@ def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=Non
     segments = len(bounds)
 
     lock = threading.Lock()
-    state = {"bytes": 0, "done": 0, "failed": 0}
+    state = {"bytes": 0, "done": 0, "failed": 0, "inflight": 0}
     t0 = time.time()
 
     def _report(force=False):
@@ -1908,9 +1908,9 @@ def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=Non
                 if now - state.get("_last", 0) < 0.25:
                     return
                 state["_last"] = now
-            snap = state["bytes"]
+            snap = state["bytes"] + state.get("inflight", 0)
         try:
-            on_progress(snap, size)
+            on_progress(min(snap, size), size)
         except Exception:
             pass
 
@@ -1958,18 +1958,26 @@ def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=Non
                     if cancel_check and cancel_check():
                         with lock:
                             state["bytes"] += local
+                            state["inflight"] = max(0, state.get("inflight", 0) - local)
                         raise _Cancelled()
                     _rate_throttle(len(chunk))
                     f.write(chunk)
                     local += len(chunk)
-                    if local >= (1 << 20):
+                    with lock:
+                        state["inflight"] = state.get("inflight", 0) + len(chunk)
+                    # 256KB 就把本地累计并入全局并尝试上报（_report 自带 0.25s 节流），
+                    # 旧阈值 1MB 在「小文件/多分片」时（如 6MB 分 8 片每片 768KB）
+                    # 永远达不到，导致下载全程进度不刷新、只能等结束才跳 100%。
+                    if local >= (256 << 10):
                         with lock:
                             state["bytes"] += local
+                            state["inflight"] = max(0, state.get("inflight", 0) - local)
                         local = 0
                         _report()
                 if local:
                     with lock:
                         state["bytes"] += local
+                        state["inflight"] = max(0, state.get("inflight", 0) - local)
         if pf.stat().st_size != want:
             # 分片大小必须与区间严格一致；超长（服务器忽略 Range 的 end 边界）
             # 同样视为坏分片并清理，避免合并后体积错位或污染后续续传。
@@ -2071,7 +2079,14 @@ def fast_download(urls, dest, headers=None, timeout=60, on_progress=None,
     if dest.exists() and dest.stat().st_size > 0:
         return True
 
-    cands = rank_urls_by_speed(urls, headers=headers, probe=(len(urls) > 1))
+    # 测速探测会实打实下载每个源的前 256KB：已知是小文件（< 分片阈值）时
+    # 探测成本可能超过下载本身，无意义。此时跳过测速，按原顺序直接下载，
+    # 失败再走后面的换源/重试逻辑（已有重试兜底）。
+    try:
+        small_known = bool(size_hint) and int(size_hint) < seg_min_size()
+    except Exception:
+        small_known = False
+    cands = urls if small_known else rank_urls_by_speed(urls, headers=headers, probe=(len(urls) > 1))
     last_err = None
     retries = cfg_int("retries", 2, 1, 3)
     for attempt in range(retries):
@@ -8305,6 +8320,9 @@ class StaggerAnimator:
                     anim.setStartValue(QPoint(ep.x(), ep.y() + offset))
                     anim.setEndValue(ep)
                     anim.setEasingCurve(easing_curve(EASE_LIGHT))
+                    # 动画用完即从父对象树摘除并延迟释放；否则每次搜索都新增 24 个
+                    # QPropertyAnimation 作为主窗口子对象常驻，累积拖慢事件分发与内存。
+                    anim.finished.connect(anim.deleteLater)
                     anim.start()
                     anims.append(anim)
                 except Exception:
@@ -11131,6 +11149,8 @@ class PCLDownloader(QMainWindow):
         anim.setEndValue(g)
         # 与页面过渡同族缓动，导航与内容动效节奏一致；减少动效时压缩时长
         anim.setEasingCurve(easing_curve(EASE_PAGE))
+        # 动画结束后释放，避免每次切页都在主窗口下累积一个 QPropertyAnimation 子对象
+        anim.finished.connect(anim.deleteLater)
         anim.start()
         self._nav_pill_anim = anim
 
@@ -12141,6 +12161,9 @@ class PCLDownloader(QMainWindow):
                 self._dl_refresh_list()
 
     def _dl_clear_layout(self):
+        if not _qt_alive(getattr(self, "_dl_list_host", None)):
+            self._dl_cards = {}
+            return
         while self._dl_list_layout.count():
             item = self._dl_list_layout.takeAt(0)
             w = item.widget()
@@ -12150,6 +12173,10 @@ class PCLDownloader(QMainWindow):
 
     def _dl_refresh_list(self):
         if not hasattr(self, "_dl_list_layout") or not getattr(self, "dm", None):
+            return
+        # 切离下载中心后宿主控件可能已被 deleteLater，布局亦随之失效；
+        # 此时若 task_added/removed 仍唤起重构会访问野指针抛 RuntimeError。
+        if not _qt_alive(getattr(self, "_dl_list_host", None)):
             return
         self._dl_clear_layout()
         tasks = self.dm.tasks()
@@ -12170,13 +12197,18 @@ class PCLDownloader(QMainWindow):
     def _dl_update_tool_buttons(self):
         if not hasattr(self, "_dl_pause_all_btn"):
             return
-        active = [t for t in self.dm.tasks() if t.status in ("downloading", "paused", "queued")]
+        tasks = self.dm.tasks()
+        active = [t for t in tasks if t.status in ("downloading", "paused", "queued")]
         paused = [t for t in active if t.status == "paused"]
         running = [t for t in active if t.status != "paused"]
-        self._dl_pause_all_btn.setEnabled(bool(running))
-        self._dl_resume_all_btn.setEnabled(bool(paused))
-        self._dl_clear_btn.setEnabled(
-            any(t.status in ("done", "error", "cancelled") for t in self.dm.tasks()))
+        key = (bool(running), bool(paused),
+               any(t.status in ("done", "error", "cancelled") for t in tasks))
+        if getattr(self, "_dl_tool_btn_key", None) == key:
+            return
+        self._dl_tool_btn_key = key
+        self._dl_pause_all_btn.setEnabled(key[0])
+        self._dl_resume_all_btn.setEnabled(key[1])
+        self._dl_clear_btn.setEnabled(key[2])
 
     def _dl_build_card(self, t):
         card = QFrame()
@@ -12284,13 +12316,22 @@ class PCLDownloader(QMainWindow):
                 pass
             return
         st = t.status
-        c["status"].setText(self._DL_STATUS_TEXT.get(st, st))
+        status_text = self._DL_STATUS_TEXT.get(st, st)
+        if c.get("status_text") != status_text:
+            c["status_text"] = status_text
+            c["status"].setText(status_text)
         pct = t.percent()
         if pct < 0 and st in ("downloading", "queued", "stopping"):
-            c["bar"].setRange(0, 0)
+            if c.get("bar_indeterminate") is not True:
+                c["bar_indeterminate"] = True
+                c["bar"].setRange(0, 0)
         else:
-            c["bar"].setRange(0, 100)
-            c["bar"].setValue(max(0, pct))
+            if c.get("bar_indeterminate") is not False:
+                c["bar_indeterminate"] = False
+                c["bar"].setRange(0, 100)
+            if c.get("bar_value") != pct:
+                c["bar_value"] = pct
+                c["bar"].setValue(max(0, pct))
 
         state_key = "run" if st in ("downloading", "queued", "stopping", "paused") else st
         if c.get("bar_state") != state_key:
@@ -12324,18 +12365,27 @@ class PCLDownloader(QMainWindow):
             meta = f"{size_txt} · 已完成"
         else:
             meta = size_txt
-        c["meta"].setText(meta)
+        if c.get("meta_text") != meta:
+            c["meta_text"] = meta
+            c["meta"].setText(meta)
 
         active = st in ("downloading", "paused", "queued")
-        c["pause"].setEnabled(active)
-        c["pause"].setText("继续" if st == "paused" else "暂停")
-        c["stop"].setEnabled(st in ("downloading", "paused", "queued", "stopping"))
-        c["stop"].setText("停止中" if st == "stopping" else "停止")
-        # 仅下载中心自建任务可一键重试；MC 安装等外部任务由各自流程重新发起
-        c["retry"].setEnabled(
-            st in ("error", "cancelled") and not getattr(t, "external", True))
-        c["open"].setEnabled(t.dest is not None)
-        c["remove"].setEnabled(st in ("done", "error", "cancelled"))
+        btn_key = (active, st == "paused",
+                   st in ("downloading", "paused", "queued", "stopping"),
+                   st == "stopping",
+                   st in ("error", "cancelled") and not getattr(t, "external", True),
+                   t.dest is not None,
+                   st in ("done", "error", "cancelled"))
+        if c.get("btn_key") != btn_key:
+            c["btn_key"] = btn_key
+            c["pause"].setEnabled(active)
+            c["pause"].setText("继续" if st == "paused" else "暂停")
+            c["stop"].setEnabled(btn_key[2])
+            c["stop"].setText("停止中" if st == "stopping" else "停止")
+            # 仅下载中心自建任务可一键重试；MC 安装等外部任务由各自流程重新发起
+            c["retry"].setEnabled(btn_key[4])
+            c["open"].setEnabled(btn_key[5])
+            c["remove"].setEnabled(btn_key[6])
         self._dl_update_tool_buttons()
 
     def _dl_retry(self, tid):
@@ -16501,6 +16551,8 @@ class PCLDownloader(QMainWindow):
         group.addAnimation(yanima)
         group.addAnimation(sanim)
         group.finished.connect(_done)
+        # 动画组结束后随其子动画一起释放，避免每次切页在主窗口下累积动画对象
+        group.finished.connect(group.deleteLater)
         group.start()
         self._fx_anim = group
         # 兜底：即便动画异常中断，也要保证画面正常显示
