@@ -233,7 +233,8 @@ def main():
 
     # 收集产物：tag -> {platform: Path}
     built: dict[str, dict[str, Path]] = {}
-    for d in sorted(artifacts_dir.iterdir()):
+    dirs = sorted(artifacts_dir.iterdir()) if artifacts_dir.is_dir() else []
+    for d in dirs:
         if not d.is_dir() or not d.name.startswith("out-"):
             continue
         rest = d.name[len("out-"):]
