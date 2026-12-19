@@ -28,8 +28,11 @@ FIXED_DIR = Path(__file__).resolve().parent.parent
 
 def _gh_api(path: str, method: str = "GET", data: bytes | None = None,
             content_type: str | None = None, accept: str | None = None,
-            raw: bool = False):
-    """调用 GitHub REST API（带重试），用于不依赖 gh CLI 的简单请求。"""
+            raw: bool = False, base: str | None = None):
+    """调用 GitHub REST API（带重试），用于不依赖 gh CLI 的简单请求。
+
+    base 默认 https://api.github.com；上传 release 资产需用 https://uploads.github.com。
+    """
     last = None
     for attempt in range(1, 4):
         try:
@@ -40,7 +43,7 @@ def _gh_api(path: str, method: str = "GET", data: bytes | None = None,
             }
             if content_type:
                 headers["Content-Type"] = content_type
-            req = urllib.request.Request(API + path, method=method, data=data, headers=headers)
+            req = urllib.request.Request((base or API) + path, method=method, data=data, headers=headers)
             with urllib.request.urlopen(req, timeout=180) as r:
                 body = r.read()
             if raw:
@@ -123,7 +126,8 @@ def replace_asset(rel: dict, name: str, payload: bytes) -> dict:
             _gh_api(f"/repos/{REPO}/releases/assets/{a['id']}", method="DELETE")
             time.sleep(1)
     return _gh_api(f"/repos/{REPO}/releases/{rel['id']}/assets?name={name}", method="POST",
-                   data=payload, content_type="application/octet-stream")
+                   data=payload, content_type="application/octet-stream",
+                   base="https://uploads.github.com")
 
 
 def sync_source_zip(rel: dict) -> str | None:
