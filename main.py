@@ -69,7 +69,7 @@ if sys.platform == "win32":
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.36.0"
+APP_VERSION = "1.37.0"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -395,6 +395,7 @@ CONFIG = {
     "bg_vignette": True,        # 背景四角柔和暗角：提升叠在壁纸上的文字可读性
     "reduce_motion": False,     # 减少动态效果（无障碍）：关闭页面淡入/滑出与呼吸光，保留必要反馈
     "compact_layout": False,    # 简洁排版：收紧卡片留白与间距，界面更紧凑清爽
+    "active_version": "",       # 启动页当前游戏版本；资源页顶部版本栏默认与它保持一致
     "update_repo": "Player123-CPU/SuportCraftLuancher",  # GitHub 更新仓库 owner/name，留空不检查更新
     "backup_full": False,       # 实例备份是否默认完整备份（含版本配置）
 }
@@ -8278,6 +8279,358 @@ class ResourceCard(QFrame):
         self.icon_label.setPixmap(pixmap)
 
 
+# ===================== 附加资源下载弹窗（HMCL 风格） =====================
+class _DownloadTaskRow(QFrame):
+    """下载弹窗中的单行任务：图标 + 名称/版本 + 进度条 + 百分比 + 状态。"""
+
+    def __init__(self, task_id, title, version_label, target_dir, parent=None):
+        super().__init__(parent)
+        self.task_id = task_id
+        self.setObjectName("dlTaskRow")
+        self.setStyleSheet(f"""
+            QFrame#dlTaskRow {{ background: {card_surface_bg()}; border: 1px solid {BORDER_COLOR};
+                border-radius: {RADIUS_MD}px; }}
+        """)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(7)
+
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        self.icon = QLabel()
+        self.icon.setFixedSize(40, 40)
+        self.icon.setAlignment(Qt.AlignCenter)
+        self.icon.setText("▣")
+        self.icon.setStyleSheet(f"color: {PRIMARY_COLOR}; font-size: 22px; background: {overlay_surface_bg()}; border-radius: 6px;")
+        top.addWidget(self.icon)
+        info = QVBoxLayout()
+        info.setSpacing(2)
+        self.name_lb = QLabel(title or "资源")
+        self.name_lb.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 13px; font-weight: bold;")
+        info.addWidget(self.name_lb)
+        self.ver_lb = QLabel(version_label or "")
+        self.ver_lb.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px; font-family: {FONT_MONO};")
+        info.addWidget(self.ver_lb)
+        top.addLayout(info, 1)
+        self.pct_lb = QLabel("0%")
+        self.pct_lb.setStyleSheet(f"color: {PRIMARY_COLOR}; font-size: 13px; font-weight: bold; font-family: {FONT_MONO};")
+        self.pct_lb.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        top.addWidget(self.pct_lb)
+        lay.addLayout(top)
+
+        self.bar = QProgressBar()
+        self.bar.setFixedHeight(8)
+        self.bar.setTextVisible(False)
+        self.bar.setRange(0, 100)
+        self.bar.setValue(0)
+        self.bar.setStyleSheet(f"""
+            QProgressBar {{ background: {BG_COLOR}; border: none; border-radius: 4px; }}
+            QProgressBar::chunk {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 {PRIMARY_HOVER},stop:1 {PRIMARY_COLOR}); border-radius: 4px; }}
+        """)
+        lay.addWidget(self.bar)
+
+        self.status_lb = QLabel("准备中…")
+        self.status_lb.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px;")
+        self.status_lb.setWordWrap(True)
+        lay.addWidget(self.status_lb)
+        self._target = target_dir or ""
+
+    def set_icon(self, pixmap):
+        if pixmap and not pixmap.isNull():
+            self.icon.setPixmap(pixmap.scaled(40, 40, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def set_progress(self, pct, text=""):
+        try:
+            v = max(0, min(100, int(pct)))
+            self.bar.setValue(v)
+            self.pct_lb.setText(f"{v}%")
+            if text:
+                self.status_lb.setText(text)
+        except Exception:
+            pass
+
+    def set_status(self, text, ok=None):
+        try:
+            self.status_lb.setText(text)
+            color = PRIMARY_COLOR if ok is True else ("#F87171" if ok is False else TEXT_SECONDARY)
+            self.status_lb.setStyleSheet(f"color: {color}; font-size: 11px;")
+            if ok is True:
+                self.bar.setValue(100)
+                self.pct_lb.setText("100%")
+        except Exception:
+            pass
+
+
+class ResourceDownloadDialog(QDialog):
+    """HMCL 风格附加资源下载弹窗：集中展示下载任务、实时进度与结果，可打开目标目录。
+
+    由主窗口驱动：外部调用 add_task / set_progress / finish_task 更新状态。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("下载管理")
+        self.setObjectName("resourceDownloadDialog")
+        self.setMinimumSize(480, 300)
+        self.setModal(False)
+        self._rows = {}
+        self._seq = 0
+        self._build_ui()
+
+    def _build_ui(self):
+        self.setStyleSheet(f"""
+            QDialog#resourceDownloadDialog {{ background: {container_bg()}; }}
+        """)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(12)
+
+        head = QHBoxLayout()
+        title = QLabel("下载管理")
+        title.setStyleSheet(f"font-size: 17px; font-weight: bold; color: {TEXT_PRIMARY};")
+        head.addWidget(title)
+        head.addStretch()
+        self.count_lb = QLabel("0 个任务")
+        self.count_lb.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+        head.addWidget(self.count_lb)
+        lay.addLayout(head)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setStyleSheet("background: transparent;")
+        self.list_host = QWidget()
+        self.list_host.setStyleSheet("background: transparent;")
+        self.list_lay = QVBoxLayout(self.list_host)
+        self.list_lay.setContentsMargins(0, 0, 0, 0)
+        self.list_lay.setSpacing(10)
+        self.list_lay.addStretch()
+        self.scroll.setWidget(self.list_host)
+        lay.addWidget(self.scroll, 1)
+
+        tip = QLabel("下载到对应游戏版本的资源目录；完成后可点击“打开目录”查看。")
+        tip.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        self.open_dir_btn = QPushButton("打开目录")
+        self.open_dir_btn.setFixedHeight(32)
+        self.open_dir_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.open_dir_btn.setStyleSheet(f"""
+            QPushButton {{ background: {glass_btn_bg()}; color: {PRIMARY_COLOR}; border: 1px solid {glass_btn_border()};
+                border-radius: 8px; padding: 0 16px; font-size: 12px; }}
+            QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; }}
+        """)
+        self.open_dir_btn.clicked.connect(self._open_dir)
+        btns.addWidget(self.open_dir_btn)
+        close_btn = QPushButton("关闭")
+        close_btn.setFixedHeight(32)
+        close_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        close_btn.setStyleSheet(f"""
+            QPushButton {{ background: {glass_btn_bg()}; color: {TEXT_PRIMARY}; border: 1px solid {glass_btn_border()};
+                border-radius: 8px; padding: 0 16px; font-size: 12px; }}
+            QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; }}
+        """)
+        close_btn.clicked.connect(self.hide)
+        btns.addWidget(close_btn)
+        lay.addLayout(btns)
+
+    def add_task(self, title, version_label, target_dir, task_id=None):
+        """新增一个下载任务行，返回 task_id（用于后续 set_progress / finish_task）。"""
+        self._seq += 1
+        tid = task_id or f"task_{self._seq}"
+        row = _DownloadTaskRow(tid, title, version_label, target_dir)
+        # 插到 stretch 之前
+        self.list_lay.insertWidget(self.list_lay.count() - 1, row)
+        self._rows[tid] = row
+        self.count_lb.setText(f"{len(self._rows)} 个任务")
+        row.set_status("准备中…")
+        return tid
+
+    def set_progress(self, task_id, pct, text=""):
+        row = self._rows.get(task_id)
+        if row:
+            row.set_progress(pct, text)
+
+    def finish_task(self, task_id, ok, message, target_path=""):
+        row = self._rows.get(task_id)
+        if row:
+            row.set_status(("✓ " if ok else "✗ ") + str(message), ok=ok)
+            if target_path:
+                row._target = target_path
+
+    def _open_dir(self):
+        # 打开最近一个任务的目录
+        target = ""
+        for row in reversed(list(self._rows.values())):
+            if getattr(row, "_target", ""):
+                target = row._target
+                break
+        if not target or not Path(target).exists():
+            QMessageBox.information(self, "提示", "暂无可打开的下载目录")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+
+# ===================== 前置资源弹窗（PCL2 风格） =====================
+class DependencyDialog(QDialog):
+    """PCL2 风格前置资源弹窗：集中展示某版本所需的全部前置依赖，可逐个下载。"""
+
+    download_requested = Signal(str, str)  # (dep_project_id, dependency_type)
+
+    def __init__(self, project_title, version_label, deps, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("前置资源")
+        self.setObjectName("dependencyDialog")
+        self.setMinimumSize(500, 360)
+        self.setModal(True)
+        self._info_threads = []
+        self._placeholders = {}
+        self._build_ui(project_title, version_label, deps or [])
+
+    def _build_ui(self, project_title, version_label, deps):
+        self.setStyleSheet(f"QDialog#dependencyDialog {{ background: {container_bg()}; }}")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(12)
+
+        title = QLabel("前置资源")
+        title.setStyleSheet(f"font-size: 17px; font-weight: bold; color: {TEXT_PRIMARY};")
+        lay.addWidget(title)
+        src = QLabel(f"{project_title} · {version_label}")
+        src.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+        lay.addWidget(src)
+
+        req = [d for d in deps if d.get("dependency_type") == "required"]
+        opt = [d for d in deps if d.get("dependency_type") == "optional"]
+        info = QLabel(f"安装本模组前，请先安装以下前置资源（必需 {len(req)} · 可选 {len(opt)}）。")
+        info.setWordWrap(True)
+        info.setStyleSheet(f"font-size: 12px; color: {TEXT_SECONDARY};")
+        lay.addWidget(info)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("background: transparent;")
+        host = QWidget()
+        host.setStyleSheet("background: transparent;")
+        hl = QVBoxLayout(host)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(8)
+
+        def section(label_text, items, dtype):
+            if not items:
+                return
+            sec = QLabel(label_text)
+            sec.setStyleSheet(f"font-size: 12px; font-weight: bold; color: {PRIMARY_COLOR}; margin-top: 4px;")
+            hl.addWidget(sec)
+            for d in items:
+                pid = d.get("project_id") or d.get("dependency_id")
+                if not pid:
+                    continue
+                row = self._make_row(pid, dtype, d.get("title") or pid)
+                hl.addWidget(row)
+                self._placeholders[pid] = row
+                t = DependencyInfoThread(pid)
+                t.loaded.connect(self._on_info)
+                self._info_threads.append(t)
+                t.start()
+
+        section("必需前置", req, "required")
+        section("可选前置", opt, "optional")
+        if not req and not opt:
+            empty = QLabel("该版本没有声明前置资源。")
+            empty.setStyleSheet(f"font-size: 12px; color: {TEXT_SECONDARY};")
+            hl.addWidget(empty)
+        hl.addStretch()
+        scroll.setWidget(host)
+        lay.addWidget(scroll, 1)
+
+        close_btn = QPushButton("关闭")
+        close_btn.setFixedHeight(32)
+        close_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        close_btn.setStyleSheet(f"""
+            QPushButton {{ background: {glass_btn_bg()}; color: {TEXT_PRIMARY}; border: 1px solid {glass_btn_border()};
+                border-radius: 8px; padding: 0 18px; font-size: 12px; }}
+            QPushButton:hover {{ border: 1px solid {PRIMARY_COLOR}; }}
+        """)
+        close_btn.clicked.connect(self.close)
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btns.addWidget(close_btn)
+        lay.addLayout(btns)
+
+    def _make_row(self, pid, dtype, title_text):
+        row = QFrame()
+        row.setStyleSheet(f"QFrame {{ background: {card_surface_bg()}; border: 1px solid {BORDER_COLOR}; border-radius: {RADIUS_SM}px; }}")
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(10, 8, 10, 8)
+        rl.setSpacing(10)
+        icon = QLabel("?")
+        icon.setFixedSize(34, 34)
+        icon.setAlignment(Qt.AlignCenter)
+        icon.setStyleSheet(f"color: {PRIMARY_COLOR}; font-size: 18px; background: {overlay_surface_bg()}; border-radius: 4px;")
+        rl.addWidget(icon)
+        name = QLabel(title_text)
+        name.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 12px; font-weight: bold;")
+        rl.addWidget(name, 1)
+        tag = QLabel(DEP_TYPE_NAMES.get(dtype, dtype))
+        tag_color = "#E5484D" if dtype == "required" else "#F5A524"
+        tag.setStyleSheet(f"color: {tag_color}; font-size: 10px; border: 1px solid {tag_color}; border-radius: 4px; padding: 1px 5px;")
+        rl.addWidget(tag)
+        dl = QPushButton("下载")
+        dl.setFixedSize(56, 26)
+        dl.setCursor(QCursor(Qt.PointingHandCursor))
+        dl.setStyleSheet(f"""
+            QPushButton {{ background: {PRIMARY_COLOR}; color: white; border: none; border-radius: 6px; font-size: 11px; font-weight: 600; }}
+            QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
+        """)
+        dl.clicked.connect(lambda: self.download_requested.emit(pid, dtype))
+        rl.addWidget(dl)
+        row._name = name
+        row._icon = icon
+        return row
+
+    def _on_info(self, dep_id, info):
+        row = self._placeholders.get(dep_id)
+        if not row:
+            return
+        try:
+            row._name.setText(info.get("title", dep_id))
+        except Exception:
+            pass
+        # 加载前置项目图标，让弹窗信息更直观
+        icon_url = info.get("icon_url")
+        if icon_url and hasattr(row, "_icon") and getattr(row, "_loading_icon", False) is False:
+            try:
+                row._loading_icon = True
+                t = IconLoader(dep_id, icon_url)
+                t.loaded.connect(lambda p, data, lab=row._icon: self._set_icon_bytes(lab, data))
+                self._info_threads.append(t)
+                t.start()
+            except Exception:
+                pass
+
+    def _set_icon_bytes(self, label, data):
+        try:
+            pm = QPixmap()
+            if pm.loadFromData(data):
+                label.setPixmap(pm.scaled(34, 34, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        except Exception:
+            pass
+
+    def closeEvent(self, event):
+        for t in self._info_threads:
+            try:
+                if t.isRunning():
+                    t.quit()
+            except Exception:
+                pass
+        super().closeEvent(event)
+
+
 # ===================== 实例时间机器（增量快照 / 恢复 / 迁移） =====================
 import zipfile  # 模块级可用；旧代码在函数内另有局部 import，互不影响
 
@@ -9811,6 +10164,8 @@ class PCLDownloader(QMainWindow):
         self._pending_update_sha256 = ""
         self._pending_update_version = ""
         self._ms_dialog = None       # 登录弹窗引用，避免被 GC
+        self._download_dialog = None # HMCL 风格下载管理弹窗（延迟创建，保活引用）
+        self._dep_dialog = None      # 前置资源弹窗引用，避免被 GC
 
         self._init_ui()
         # 显式渲染默认页（启动器主页），避免首屏残留上一类目的下载内容与导航高亮错配
@@ -10881,18 +11236,36 @@ class PCLDownloader(QMainWindow):
         event.accept()
 
     def _load_versions(self):
-        """从 .minecraft/versions 读取版本列表"""
+        """从 .minecraft/versions 读取版本列表；默认选中启动页当前游戏版本。"""
         self.version_combo.clear()
         self.version_combo.addItem("全局（所有版本共享）", "")
 
         versions_path = Path(self.minecraft_dir) / "versions"
+        installed = []
         if versions_path.exists():
             for vdir in sorted(versions_path.iterdir()):
                 if vdir.is_dir():
                     # 检查是否有 json 文件
                     json_file = vdir / f"{vdir.name}.json"
                     if json_file.exists():
+                        installed.append(vdir.name)
                         self.version_combo.addItem(vdir.name, vdir.name)
+
+        # 默认选中启动页当前游戏版本：优先用持久化的 active_version，
+        # 其次用启动页 combo 当前选中，最后回退到第一个已安装版本；都不存在则保持“全局”。
+        target = ""
+        try:
+            target = str(CONFIG.get("active_version") or "")
+            if (not target or self.version_combo.findData(target) < 0) and hasattr(self, "launcher_version_combo"):
+                lv = self.launcher_version_combo.currentData()
+                if lv and self.version_combo.findData(lv) >= 0:
+                    target = lv
+        except Exception:
+            pass
+        if not target and installed:
+            target = installed[0]
+        if target and self.version_combo.findData(target) >= 0:
+            self.version_combo.setCurrentIndex(self.version_combo.findData(target))
 
     def _start_preload(self):
         """启动即后台预加载：MC 版本清单 + 四个分类的首页热门。
@@ -12588,6 +12961,24 @@ class PCLDownloader(QMainWindow):
                 self.launcher_version_combo.addItem(v, v)
         else:
             self.launcher_version_combo.addItem("（暂无已安装版本）", "")
+        # 回显并持久化当前游戏版本：资源页顶部版本栏默认与它一致
+        active = str(CONFIG.get("active_version") or "")
+        if active and self.launcher_version_combo.findData(active) >= 0:
+            self.launcher_version_combo.setCurrentIndex(self.launcher_version_combo.findData(active))
+
+        def _remember_version(_i=None):
+            v = self.launcher_version_combo.currentData()
+            if v and CONFIG.get("active_version") != v:
+                CONFIG["active_version"] = v
+                save_config()
+                # 同步资源页顶部版本栏，使两处选择始终一致
+                try:
+                    if hasattr(self, "version_combo") and self.version_combo.findData(v) >= 0:
+                        self.version_combo.setCurrentIndex(self.version_combo.findData(v))
+                except Exception:
+                    pass
+
+        self.launcher_version_combo.currentIndexChanged.connect(_remember_version)
         ver_row.addWidget(self.launcher_version_combo, 1)
         hl.addLayout(ver_row)
 
@@ -15798,6 +16189,7 @@ class PCLDownloader(QMainWindow):
 
     def _show_detail(self, project, versions):
         self._clear_results()
+        self._detail_project_title = project.get("title", "该资源")
 
         page = QWidget()
         page.setObjectName("detailPage")
@@ -15930,12 +16322,12 @@ class PCLDownloader(QMainWindow):
             }}
             QListWidget::item {{
                 padding: 8px 10px;
-                border-bottom: 1px solid {BG_COLOR};
+                border-bottom: 1px solid {BORDER_COLOR};
+                color: {TEXT_PRIMARY};
             }}
             QListWidget::item:selected {{
                 background: {NAV_SELECTED};
-                color: {PRIMARY_COLOR};
-                font-weight: bold;
+                color: {TEXT_PRIMARY};
             }}
             QListWidget::item:hover {{ background: {NAV_HOVER}; }}
         """)
@@ -15989,7 +16381,36 @@ class PCLDownloader(QMainWindow):
         if not versions:
             self.detail_dl_btn.setText("暂无可用版本")
         else:
-            self.detail_ver_list.setCurrentRow(0)
+            # 智能默认选中：优先匹配当前 MC 版本与加载器偏好的版本，省去用户翻找
+            best = self._pick_best_detail_row(versions)
+            self.detail_ver_list.setCurrentRow(best if best < self.detail_ver_list.count() else 0)
+
+    def _pick_best_detail_row(self, versions):
+        """在版本列表里挑选最匹配当前筛选条件的行号（仅在前 60 条已渲染范围内）。"""
+        try:
+            mcv = self.mc_version_combo.currentData() or ""
+            loader = self.loader_combo.currentData() or ""
+            shown = min(len(versions), getattr(self, "_detail_ver_shown", len(versions)))
+            best_idx, best_score = 0, -1
+            for i, v in enumerate(versions[:shown]):
+                score = 0
+                gvs = v.get("game_versions", []) or []
+                lds = v.get("loaders", []) or []
+                if mcv and mcv in gvs:
+                    score += 10
+                if loader and loader in lds:
+                    score += 6
+                elif lds:
+                    score += 1
+                # 同等条件下优先新版本（列表本身按发布时间倒序）
+                score += max(0, 5 - i) * 0.01
+                if score > best_score:
+                    best_score, best_idx = score, i
+                if score >= 16:
+                    break
+            return best_idx
+        except Exception:
+            return 0
 
     DETAIL_VER_PAGE = 60
 
@@ -16002,6 +16423,7 @@ class PCLDownloader(QMainWindow):
             end = min(start + self.DETAIL_VER_PAGE, len(all_v))
             if start >= end:
                 return
+            import html as _html
             lst = self.detail_ver_list
             lst.setUpdatesEnabled(False)
             for v in all_v[start:end]:
@@ -16009,7 +16431,16 @@ class PCLDownloader(QMainWindow):
                 ld = ", ".join(LOADER_NAMES.get(x, x) for x in v.get("loaders", [])[:4])
                 vnum = v.get("version_number", "")
                 date = (v.get("date_published", "") or "")[:10]
-                item = QListWidgetItem(f"v{vnum}    {gv}    [{ld}]    {date}")
+                # 富文本分区着色：暗黑/浅色主题下各字段都显式取色，层次清晰、不再糊成一片
+                def _e(s):
+                    return _html.escape(str(s or ""))
+                rich = (
+                    f'<span style="color:{TEXT_PRIMARY};font-weight:bold;">v{_e(vnum)}</span>'
+                    f'  <span style="color:{TEXT_SECONDARY};">{_e(gv)}</span>'
+                    f'  <span style="color:{PRIMARY_COLOR};">[{_e(ld)}]</span>'
+                    f'  <span style="color:{TEXT_SECONDARY};">{_e(date)}</span>'
+                )
+                item = QListWidgetItem(rich)
                 item.setData(Qt.UserRole, v)
                 lst.addItem(item)
             lst.setUpdatesEnabled(True)
@@ -16056,33 +16487,44 @@ class PCLDownloader(QMainWindow):
             return
         self.dep_title.show()
 
-        # 标题栏
-        hdr = QHBoxLayout()
-        label = QLabel(f"前置依赖（{len(req_deps)} 必需 / {len(opt_deps)} 可选）")
-        label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px;")
-        hdr.addWidget(label)
-        hdr.addStretch()
-        hw = QWidget()
-        hw.setLayout(hdr)
-        self.dep_layout.addWidget(hw)
+        # PCL2 风格：详情页内只放一条摘要 + “查看前置”按钮，点开用弹窗集中展示，
+        # 避免详情页被一长串前置列表撑爆；弹窗内可逐个下载。
+        self._current_deps = deps
+        self._current_deps_version = version
+        summary = QFrame()
+        summary.setStyleSheet(f"""
+            QFrame {{ background: {card_surface_bg()}; border: 1px solid {BORDER_COLOR}; border-radius: {RADIUS_MD}px; }}
+        """)
+        sr = QHBoxLayout(summary)
+        sr.setContentsMargins(12, 10, 12, 10)
+        sr.setSpacing(10)
+        txt = QLabel(f"本版本声明了 {len(req_deps)} 个必需前置、{len(opt_deps)} 个可选前置")
+        txt.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 12px;")
+        sr.addWidget(txt, 1)
+        view_btn = QPushButton("查看前置 →")
+        view_btn.setFixedHeight(30)
+        view_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        view_btn.setStyleSheet(f"""
+            QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 {PRIMARY_COLOR},stop:1 {PRIMARY_HOVER});
+                color: white; border: none; border-radius: 8px; padding: 0 14px; font-size: 12px; font-weight: 600; }}
+            QPushButton:hover {{ background: {PRIMARY_HOVER}; }}
+        """)
+        view_btn.clicked.connect(self._show_dependency_dialog)
+        sr.addWidget(view_btn)
+        self.dep_layout.addWidget(summary)
 
-        # 为每个依赖项目拉取信息并显示占位
-        self._dep_placeholders = {}
-        self._dep_threads = []
-        for d in deps:
-            if not d.get("project_id"):
-                continue
-            dtype = d.get("dependency_type", "required")
-            pid = d["project_id"]
-            # 占位行
-            row = self._make_dep_row(pid, dtype, "加载中...")
-            self.dep_layout.addWidget(row)
-            self._dep_placeholders[pid] = row
-            # 拉取信息
-            t = DependencyInfoThread(pid)
-            t.loaded.connect(self._on_dep_info)
-            self._dep_threads.append(t)
-            t.start()
+    def _show_dependency_dialog(self):
+        """PCL2 风格：弹出前置资源清单弹窗。"""
+        if getattr(self, "_closing", False):
+            return
+        deps = getattr(self, "_current_deps", [])
+        ver = getattr(self, "_current_deps_version", {}) or {}
+        ver_label = f"v{ver.get('version_number', '')}"
+        project_title = getattr(self, "_detail_project_title", "该资源")
+        dlg = DependencyDialog(project_title, ver_label, deps, self)
+        dlg.download_requested.connect(self._download_dependency)
+        self._dep_dialog = dlg  # 保活引用，避免被 GC
+        dlg.show()
 
     def _make_dep_row(self, pid, dtype, title_text, icon_url=None):
         row = QFrame()
@@ -16165,9 +16607,12 @@ class PCLDownloader(QMainWindow):
         self.download_status_label.setText(f"下载中: {filename}")
         self.download_progress_bar.setValue(0)
         self._stop_thread("download_thread")
+        # HMCL 风格下载弹窗：新增任务行并弹出，进度/结果按 task_id 回填
+        ver_label = f"v{ver.get('version_number', '')} · {self._version_target_label()}"
+        tid = self._dw_add_task(getattr(self, "_detail_project_title", filename), ver_label, save_dir)
         self.download_thread = DownloadThread(url, save_path)
-        self.download_thread.progress.connect(self._on_download_progress)
-        self.download_thread.finished.connect(self._on_download_finished)
+        self.download_thread.progress.connect(lambda p, t, k=tid: self._on_download_progress(p, t, k))
+        self.download_thread.finished.connect(lambda path, ok, msg, k=tid: self._on_download_finished(path, ok, msg, k))
         self.download_thread.start()
 
     def _back_to_list(self):
@@ -16191,6 +16636,7 @@ class PCLDownloader(QMainWindow):
         if not project_id:
             QMessageBox.warning(self, "错误", "无法获取项目信息")
             return
+        self._last_download_title = hit.get("title") or project_id
 
         mc_ver = self.mc_version_combo.currentData() or ""
         loader = self.loader_combo.currentData() or ""
@@ -16211,9 +16657,11 @@ class PCLDownloader(QMainWindow):
 
         self.download_status_label.setText(f"下载中: {filename}")
         self._stop_thread("download_thread")
+        title = getattr(self, "_last_download_title", "") or filename
+        tid = self._dw_add_task(title, self._version_target_label(), save_dir)
         self.download_thread = DownloadThread(download_url, save_path)
-        self.download_thread.progress.connect(self._on_download_progress)
-        self.download_thread.finished.connect(self._on_download_finished)
+        self.download_thread.progress.connect(lambda p, t, k=tid: self._on_download_progress(p, t, k))
+        self.download_thread.finished.connect(lambda path, ok, msg, k=tid: self._on_download_finished(path, ok, msg, k))
         self.download_thread.start()
 
     def _on_resolve_failed(self, message):
@@ -16222,14 +16670,51 @@ class PCLDownloader(QMainWindow):
         self.download_status_label.setText(f"✗ {message}")
         QMessageBox.warning(self, "下载准备失败", message)
 
-    def _on_download_progress(self, pct, text):
+    def _version_target_label(self):
+        """当前资源安装目标的可读描述（版本隔离/全局）。"""
+        try:
+            v = self.version_combo.currentData()
+            subdir = RESOURCE_DIRS.get(self.current_page, "mods")
+            if v:
+                return f"安装到 {v} · {subdir}"
+            return f"安装到全局 · {subdir}"
+        except Exception:
+            return ""
+
+    def _ensure_download_dialog(self):
+        """延迟创建 HMCL 风格下载弹窗并保活。"""
+        if self._download_dialog is None:
+            try:
+                self._download_dialog = ResourceDownloadDialog(self)
+            except Exception:
+                self._download_dialog = None
+        return self._download_dialog
+
+    def _dw_add_task(self, title, version_label, target_dir):
+        dlg = self._ensure_download_dialog()
+        tid = ""
+        if dlg is not None:
+            try:
+                tid = dlg.add_task(title, version_label, target_dir)
+                dlg.show()
+                dlg.raise_()
+            except Exception:
+                tid = ""
+        return tid or "default"
+
+    def _on_download_progress(self, pct, text, task_id="default"):
         if getattr(self, "_closing", False):
             return
         if pct >= 0:
             self.download_progress_bar.setValue(pct)
         self.download_status_label.setText(f"下载中... {text}")
+        if self._download_dialog is not None:
+            try:
+                self._download_dialog.set_progress(task_id, pct, f"下载中 {text}")
+            except Exception:
+                pass
 
-    def _on_download_finished(self, path, success, message):
+    def _on_download_finished(self, path, success, message, task_id="default"):
         if getattr(self, "_closing", False):
             return
         if success:
@@ -16238,6 +16723,11 @@ class PCLDownloader(QMainWindow):
         else:
             self.download_status_label.setText(f"✗ {message}")
             QMessageBox.warning(self, "下载失败", message)
+        if self._download_dialog is not None:
+            try:
+                self._download_dialog.finish_task(task_id, success, message, str(Path(path).parent) if success else "")
+            except Exception:
+                pass
 
     def _open_official_launcher(self):
         """打开官方 Minecraft 启动器（按平台查找；找不到则打开官网下载页）"""
