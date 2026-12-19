@@ -69,7 +69,7 @@ if sys.platform == "win32":
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.37.0"
+APP_VERSION = "1.37.2"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -1021,6 +1021,22 @@ def _video_error_cn(err, err_str=""):
 
 def _is_dark_theme():
     return str(CONFIG.get("theme", "light")) in ("dark", "tech")
+
+
+def _qt_alive(obj):
+    """判断 Qt 对象的 C++ 底层是否仍存活。
+
+    deleteLater() 后 Python 包装对象还在，但底层 C++ 对象已销毁，
+    此时调用 setText/setValue 会抛 “Internal C++ object already deleted”。
+    用 shiboken6.isValid 精确判定；拿不到 shiboken 时退化为 bool 判断。
+    """
+    if obj is None:
+        return False
+    try:
+        from shiboken6 import isValid
+        return isValid(obj)
+    except Exception:
+        return True
 
 
 # 当前自定义背景的平均亮度（0–255），由 _BgWidget 加载图片时写入；None 表示无背景图。
@@ -2650,7 +2666,9 @@ class DownloadManager(QObject):
                 t.error = error
             now = time.time()
             force = status in ("done", "error", "cancelled", "paused", "stopping")
-            if force or now - t._last_emit >= 0.12:
+            # 节流放宽到 0.25s：0.12s 在低配 Win10 上会让下载中心/右下角入口
+            # 每秒刷新 8 次以上，配合 QSS 解析造成 CPU 飙高；0.25s 视觉无差。
+            if force or now - t._last_emit >= 0.25:
                 t._last_emit = now
                 self.task_changed.emit(tid)
 
@@ -11895,6 +11913,13 @@ class PCLDownloader(QMainWindow):
             n = self.dm.active_count() if getattr(self, "dm", None) else 0
         except Exception:
             n = 0
+        # 性能：task_changed 在下载时高频触发，重复 setStyleSheet 会反复解析 QSS，
+        # 是低配 Win10 上 CPU 飙高的主因之一。仅当“活动数”变化时才重设样式。
+        cache = getattr(self, "_dl_entry_state", None)
+        state = ("active", n) if n > 0 else ("idle", 0)
+        if cache == state:
+            return
+        self._dl_entry_state = state
         if n > 0:
             btn.setText(f"下载中 {n}")
             btn.setStyleSheet(f"""
@@ -12059,13 +12084,18 @@ class PCLDownloader(QMainWindow):
             self.dm.task_changed.connect(self._dl_on_changed)
 
     def _dl_on_changed(self, tid):
-        # 页面未构建时忽略；卡片存在则局部刷新，否则重建
+        # 页面未构建 / 控件已销毁时忽略，避免访问野指针或向失效布局添加控件
         if not hasattr(self, "_dl_cards"):
+            return
+        host = getattr(self, "_dl_list_host", None)
+        if host is None or not _qt_alive(host):
             return
         if tid in self._dl_cards:
             self._dl_update_card(tid)
         else:
-            self._dl_refresh_list()
+            # 仅当前确实在下载中心页时才重建列表，避免切页后仍反复重建
+            if getattr(self, "current_page", "") == "下载":
+                self._dl_refresh_list()
 
     def _dl_clear_layout(self):
         while self._dl_list_layout.count():
@@ -12200,6 +12230,15 @@ class PCLDownloader(QMainWindow):
         c = self._dl_cards.get(tid)
         t = self.dm.get(tid) if getattr(self, "dm", None) else None
         if not c or not t:
+            return
+        # 关键修复：切页/重建后旧卡片被 deleteLater 销毁，但字典里可能还留着引用。
+        # 访问失效 QLabel 会抛 “Internal C++ object already deleted”，高频信号下
+        # 异常钩子反复写盘正是 Win10 上 CPU 98% 的元凶。这里统一校验并自愈。
+        if not _qt_alive(c.get("status")) or not _qt_alive(c.get("bar")):
+            try:
+                self._dl_cards.pop(tid, None)
+            except Exception:
+                pass
             return
         st = t.status
         c["status"].setText(self._DL_STATUS_TEXT.get(st, st))
@@ -16052,6 +16091,12 @@ class PCLDownloader(QMainWindow):
 
     def _clear_results(self):
         self._stop_loading_anim()
+        # 下载中心页面整体销毁时，卡片字典里残留的是已 deleteLater 的控件引用。
+        # 必须同步清空，否则高频 task_changed 回调会访问野指针抛异常（CPU 飙高）。
+        try:
+            self._dl_cards = {}
+        except Exception:
+            pass
         while self.results_layout.count():
             item = self.results_layout.takeAt(0)
             w = item.widget()
@@ -17181,12 +17226,33 @@ def _setup_error_log():
         except Exception:
             pass
 
+    benign_counts = {}
+
     def hook(exc_type, exc_value, exc_tb):
         try:
+            msg = str(exc_value or "")
+            # 已知 Qt 竞态（切页后访问已销毁控件）属于良性异常：它不影响功能，
+            # 但高频信号下每次都写盘会拖慢 GUI、拉高 CPU。这里按类型限流记录：
+            # 同类只写前 3 次 + 每 200 次汇总一次，避免日志刷屏。
+            benign = ("Internal C++ object" in msg and "already deleted" in msg)
             with log_lock:
+                if benign:
+                    key = "qt_deleted"
+                    benign_counts[key] = benign_counts.get(key, 0) + 1
+                    cnt = benign_counts[key]
+                    if cnt > 3 and cnt % 200 != 0:
+                        return
+                    if cnt == 4:
+                        _note = f"[同类 Qt 销毁竞态已抑制，累计 {cnt} 次；后续每 200 次记录一次]\n"
+                    else:
+                        _note = ""
+                else:
+                    _note = ""
                 rotate_if_needed()
                 with open(log_path, "a", encoding="utf-8") as f:
                     f.write("=" * 60 + "\n")
+                    if _note:
+                        f.write(_note)
                     f.write("".join(traceback.format_exception(exc_type, exc_value, exc_tb)) + "\n")
         except Exception:
             pass
