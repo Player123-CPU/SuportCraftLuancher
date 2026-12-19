@@ -231,6 +231,21 @@ jobs:
             echo "PCLUpdateHelper.bat -> GBK/CRLF $(stat -c%s release/PCLUpdateHelper.bat) bytes"
           fi
 
+          # 源码包：与历史版本命名一致，根目录 PCLDownloader-<tag>/，便于追溯与离线构建。
+          # 该 tag 的 checkout 即修复后源码（含本轮 UI 更新），无需再打补丁。
+          stage="release/_srcstage/PCLDownloader-${VER}"
+          mkdir -p "$stage"
+          for f in main.py pcl_updater.py requirements.txt README.md README_LINUX.md README_MACOS.md README_WINDOWS.md \
+                    SUCL.ico SUCL.png SUCL.icns build_windows.bat build_linux.sh build_macos.sh; do
+            [ -f "$f" ] && cp "$f" "$stage/" || true
+          done
+          [ -d scripts ] && cp -r scripts "$stage/" || true
+          [ -d docs ] && cp -r docs "$stage/" || true
+          [ -d .ci ] && cp -r .ci "$stage/" || true
+          (cd release/_srcstage && zip -qr "../PCLDownloader-${VER}-source.zip" "PCLDownloader-${VER}")
+          rm -rf release/_srcstage
+          echo "source.zip -> $(stat -c%s "release/PCLDownloader-${VER}-source.zip") bytes"
+
           # 全资产 SHA256 校验和（release 目录内除 SHA256SUMS.txt 自身外的全部文件）
           (cd release && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 \
             | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
