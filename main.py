@@ -69,7 +69,7 @@ if sys.platform == "win32":
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.37.2"
+APP_VERSION = "1.37.3"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -396,6 +396,13 @@ CONFIG = {
     "reduce_motion": False,     # 减少动态效果（无障碍）：关闭页面淡入/滑出与呼吸光，保留必要反馈
     "compact_layout": False,    # 简洁排版：收紧卡片留白与间距，界面更紧凑清爽
     "active_version": "",       # 启动页当前游戏版本；资源页顶部版本栏默认与它保持一致
+    # ---- 下载调优（设置自由）----
+    "seg_min_mb": 2,            # 分片体积阈值(MB)：≥该值才分片；小文件多连接反而更慢
+    "slow_abort_kbps": 300,     # 慢源切换阈值(KB/s)：有其他源时低于此值自动换源
+    # ---- 更新与内存（设置自由）----
+    "auto_update_check": True,  # 启动时自动检查更新（关闭后仍可手动检查）
+    "detail_cache_max": 30,     # 详情页内存缓存上限（项目数）
+    "search_cache_max": 40,     # 搜索结果内存缓存上限（查询数）
     "update_repo": "Player123-CPU/SuportCraftLuancher",  # GitHub 更新仓库 owner/name，留空不检查更新
     "backup_full": False,       # 实例备份是否默认完整备份（含版本配置）
 }
@@ -436,6 +443,17 @@ def cfg_int(key, default, lo, hi):
         return max(lo, min(hi, v))
     except Exception:
         return default
+
+
+# 下载调优：分片体积阈值与慢源切换阈值可由设置页调整，默认保持原行为
+def seg_min_size():
+    """≥该体积(字节)才启用分片；小文件多连接反而更慢。"""
+    return cfg_int("seg_min_mb", 2, 1, 16) << 20
+
+
+def slow_abort_bps():
+    """有其他候选源时，低于该速率(字节/秒)判为慢源并切换；0 表示关闭切换。"""
+    return cfg_int("slow_abort_kbps", 300, 0, 5000) << 10
 
 
 # ============ 内存智能推荐（参考 PCL2 / PiancraftLauncher） ============
@@ -1676,6 +1694,7 @@ def _cached_speed(url):
 def _store_speed(url, bps):
     try:
         SPEED_CACHE[_host_of(url)] = (time.time(), float(bps))
+        _trim_cache(SPEED_CACHE, SPEED_CACHE_MAX, drop_oldest_by_ts=True)
     except Exception:
         pass
 
@@ -2060,13 +2079,14 @@ def fast_download(urls, dest, headers=None, timeout=60, on_progress=None,
             if cancel_check and cancel_check():
                 return False
             has_alt = i < len(cands) - 1
-            abort_bps = SLOW_ABORT_BPS if has_alt else 0
+            abort_bps = slow_abort_bps() if has_alt else 0
             try:
-                if size_hint and int(size_hint) < SEG_MIN_SIZE:
+                min_seg = seg_min_size()
+                if size_hint and int(size_hint) < min_seg:
                     size, can_range = 0, False
                 else:
                     size, can_range = _remote_size(url, headers=headers, timeout=20)
-                if size >= SEG_MIN_SIZE and can_range:
+                if size >= min_seg and can_range:
                     if _segment_download(url, dest, size, headers=headers, timeout=timeout,
                                          on_progress=on_progress, cancel_check=cancel_check,
                                          segments=segments, low_speed_abort=abort_bps):
@@ -3030,6 +3050,28 @@ DETAIL_CACHE = {}        # project_id -> (project, versions) 详情页缓存
 SEARCH_CACHE = {}        # (page, query, mcv, loader) -> (timestamp, hits) 搜索结果缓存
 SEARCH_CACHE_TTL = 600   # 搜索结果缓存有效期（秒）
 ICON_CACHE_DIR = CONFIG_DIR / "icons"
+
+# ---- 内存优化：内存缓存容量上限（防止长时间浏览后无限增长）----
+DETAIL_CACHE_MAX = 30    # 详情页缓存最多保留的项目数
+SEARCH_CACHE_MAX = 40    # 搜索结果缓存最多保留的查询数
+SPEED_CACHE_MAX = 64     # 源测速缓存最多保留的主机数
+
+
+def _trim_cache(cache, max_items, drop_oldest_by_ts=False):
+    """把字典缓存裁剪到上限：优先删除最旧项（按时间戳或插入顺序）。纯内存操作，开销极小。"""
+    try:
+        if len(cache) <= max_items:
+            return
+        extra = len(cache) - max_items
+        if drop_oldest_by_ts:
+            # value 形如 (ts, data)：按时间升序删最旧
+            keys = sorted(cache.keys(), key=lambda k: (cache[k][0] if isinstance(cache[k], tuple) else 0))[:extra]
+        else:
+            keys = list(cache.keys())[:extra]  # dict 保序，删最早插入的
+        for k in keys:
+            cache.pop(k, None)
+    except Exception:
+        pass
 
 
 def _builtin_app_icon():
@@ -11445,7 +11487,8 @@ class PCLDownloader(QMainWindow):
         pending_marker = read_pending_update(UPDATE_DIR)
         if pending_marker:
             QTimer.singleShot(500, self._schedule_pending_update_recovery)
-        elif str(CONFIG.get("update_repo", "")).strip():
+        elif str(CONFIG.get("update_repo", "")).strip() and CONFIG.get("auto_update_check", True):
+            # 设置自由：用户可关闭启动自动检查更新（仍可在设置页手动检查）
             QTimer.singleShot(1200, lambda: self._check_updates(auto=True))
 
     def closeEvent(self, event):
@@ -13105,7 +13148,8 @@ class PCLDownloader(QMainWindow):
         """断点标记被判定无效并清理后，恢复启动时的静默更新检查。"""
         if getattr(self, "_closing", False):
             return
-        if str(CONFIG.get("update_repo", "") or "").strip():
+        if (str(CONFIG.get("update_repo", "") or "").strip()
+                and CONFIG.get("auto_update_check", True)):
             QTimer.singleShot(300, lambda: self._check_updates(auto=True))
 
     def _schedule_pending_update_recovery(self):
@@ -15341,6 +15385,16 @@ class PCLDownloader(QMainWindow):
             [(4, "4 段（保守）"), (8, "8 段（推荐）"),
              (12, "12 段（较快）"), (16, "16 段（极限）")],
             cfg_int("dl_segments", 8, 1, 16), "dl_segments", int)
+        self._settings_combo_row(
+            cl2, "分片启用阈值",
+            [(1, "1 MB（小文件也分片）"), (2, "2 MB（推荐）"),
+             (4, "4 MB（大文件才分片）"), (8, "8 MB（仅大文件）")],
+            cfg_int("seg_min_mb", 2, 1, 16), "seg_min_mb", int)
+        self._settings_combo_row(
+            cl2, "慢源自动切换",
+            [(100, "100 KB/s（激进）"), (300, "300 KB/s（推荐）"),
+             (600, "600 KB/s（保守）"), (0, "关闭（不切换）")],
+            cfg_int("slow_abort_kbps", 300, 0, 5000), "slow_abort_kbps", int)
         # 内存方案：自动按整机智能推荐 / 手动固定档位
         mem_mode_row = QHBoxLayout()
         mem_mode_row.setSpacing(10)
@@ -15567,6 +15621,17 @@ class PCLDownloader(QMainWindow):
         cache_note.setWordWrap(True)
         cache_note.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
         cl4.addWidget(cache_note)
+        # 内存优化：内存缓存上限可调，长时间浏览也不会无限占用内存
+        self._settings_combo_row(
+            cl4, "详情缓存上限",
+            [(10, "10 项（省内存）"), (30, "30 项（推荐）"),
+             (60, "60 项（更快回看）")],
+            cfg_int("detail_cache_max", 30, 5, 200), "detail_cache_max", int)
+        self._settings_combo_row(
+            cl4, "搜索缓存上限",
+            [(10, "10 项（省内存）"), (40, "40 项（推荐）"),
+             (80, "80 项（更快回看）")],
+            cfg_int("search_cache_max", 40, 5, 200), "search_cache_max", int)
         cache_row = QHBoxLayout()
         outline_btn = f"""
             QPushButton {{
@@ -15604,6 +15669,9 @@ class PCLDownloader(QMainWindow):
         ver_label = QLabel(f"当前版本：{APP_VERSION}")
         ver_label.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {TEXT_PRIMARY};")
         cl_u.addWidget(ver_label)
+        self._settings_check(
+            cl_u, "启动时自动检查更新（关闭后仍可手动检查）",
+            CONFIG.get("auto_update_check", True), "auto_update_check")
 
         # Java 运行环境检测
         _java = find_java_executable()
@@ -16222,6 +16290,8 @@ class PCLDownloader(QMainWindow):
         if seq is not None and getattr(self, "_search_key", None):
             try:
                 SEARCH_CACHE[self._search_key] = (time.time(), hits)
+                _trim_cache(SEARCH_CACHE, cfg_int("search_cache_max", SEARCH_CACHE_MAX, 5, 200),
+                            drop_oldest_by_ts=True)
             except Exception:
                 pass
         self._clear_results()
@@ -16530,7 +16600,10 @@ class PCLDownloader(QMainWindow):
         if seq is not None and seq != getattr(self, "_detail_seq", 0):
             return
         try:
+            # 已存在时先删再插，让它成为最新项（LRU 语义），再裁到容量上限
+            DETAIL_CACHE.pop(project_id, None)
             DETAIL_CACHE[project_id] = (project, versions)
+            _trim_cache(DETAIL_CACHE, cfg_int("detail_cache_max", DETAIL_CACHE_MAX, 5, 200))
         except Exception:
             pass
         self._show_detail(project, versions)
