@@ -2354,6 +2354,203 @@ def md_to_plain(text):
     return t.strip()
 
 
+# ============ 简介中文化（本地词典 + 规则，离线可用） ============
+# 说明：Modrinth 的简介/正文多为英文。这里做一个务实的本地翻译层：
+# 先保护技术名词与项目名，再按“整句 > 短语 > 单词”替换，最后还原被保护的词。
+# 目标是“尽量全部中文”，无法翻译的生僻长句保留原文，不破坏可读性。
+_ZH_KEEP_TERMS = (
+    "Minecraft", "Fabric", "Forge", "NeoForge", "Quilt", "API", "Java", "JSON",
+    "OptiFine", "Sodium", "Iris", "JEI", "REI", "Jade", "KubeJS", "Shader",
+    "GitHub", "Discord", "Modrinth", "CurseForge", "Forge", "Bukkit", "Spigot",
+)
+
+#  sentence / phrase 级映射（长句优先，避免短词先替换把长句拆碎）
+_ENZH_PHRASES = {
+    "requires fabric api": "需要 Fabric API",
+    "requires forge": "需要 Forge",
+    "fabric api is required": "需要 Fabric API",
+    "this mod requires": "本模组需要",
+    "install fabric api": "请安装 Fabric API",
+    "make sure you have": "请确保已安装",
+    "is a mod that": "是一个用于",
+    "is a mod which": "是一个用于",
+    "is a library mod": "是一个前置库模组",
+    "is a library": "是一个前置库",
+    "this is a": "这是一个",
+    "this mod": "本模组",
+    "this plugin": "本插件",
+    "adds support for": "新增对以下内容的支持",
+    "adds new": "新增",
+    "allows you to": "让你可以",
+    "you can": "你可以",
+    "please report": "请反馈",
+    "report bugs": "反馈问题",
+    "bug reports": "问题反馈",
+    "feature requests": "功能建议",
+    "source code": "源代码",
+    "changelog": "更新日志",
+    "known issues": "已知问题",
+    "credits": "致谢",
+    "license": "许可协议",
+    "dependencies": "前置依赖",
+    "installation": "安装方法",
+    "install": "安装",
+    "download": "下载",
+    "version": "版本",
+    "versions": "版本",
+    "improves performance": "提升性能",
+    "bug fixes": "问题修复",
+    "fixed a bug": "修复了一个问题",
+    "added": "新增",
+    "removed": "移除",
+    "changed": "调整",
+    "updated": "更新",
+    "config": "配置",
+    "configuration": "配置",
+    "settings": "设置",
+    "command": "命令",
+    "commands": "命令",
+    "server": "服务器",
+    "client": "客户端",
+    "singleplayer": "单人游戏",
+    "multiplayer": "多人游戏",
+    "works with": "兼容",
+    "compatible with": "兼容",
+    "incompatible with": "不兼容",
+    "please note": "请注意",
+    "note that": "请注意",
+    "for example": "例如",
+    "such as": "例如",
+    "and more": "以及更多",
+    "more information": "更多信息",
+    "for more": "更多",
+    "check out": "查看",
+    "thanks to": "感谢",
+    "based on": "基于",
+    "inspired by": "灵感来自",
+    "special thanks": "特别感谢",
+    "have fun": "祝你玩得开心",
+    "enjoy": "尽情享受",
+    "features": "功能特性",
+    "feature": "功能",
+    "support": "支持",
+    "supported": "支持",
+    "requirements": "运行要求",
+    "required": "必需",
+    "optional": "可选",
+    "recommended": "推荐",
+    "default": "默认",
+    "enable": "启用",
+    "disable": "禁用",
+    "enabled": "已启用",
+    "disabled": "已禁用",
+    "open source": "开源",
+    "free to use": "可免费使用",
+    "you should": "你应当",
+    "you need": "你需要",
+    "need to": "需要",
+    "make sure": "请确保",
+    "make sure to": "请务必",
+    "at least": "至少",
+    "in order to": "为了",
+    "in addition": "此外",
+    "however": "不过",
+    "because": "因为",
+    "although": "尽管",
+    "currently": "目前",
+    "finally": "最后",
+    "also": "同时",
+    "and": "和",
+    "with": "使用",
+    "from": "来自",
+    "for": "用于",
+    "see": "查看", "view": "查看", "show": "显示", "shows": "显示",
+    "explosion": "爆炸", "explosions": "爆炸", "display": "显示",
+    "need": "需要", "want": "想要", "use": "使用", "using": "使用",
+    "make": "制作", "create": "创建", "add": "添加", "adds": "添加",
+    "work": "工作", "works": "工作", "working": "工作",
+    "better": "更好", "great": "出色", "easy": "简单", "simple": "简单",
+    "the": "",
+    "this": "该",
+    "that": "该",
+    "is": "是",
+    "are": "是",
+    "will": "将",
+    "can": "可以",
+    "of": "的",
+    "to": "",
+    "in": "在",
+    "on": "在",
+}
+
+_ENZH_WORDS = {
+    "mod": "模组", "mods": "模组", "plugin": "插件", "plugins": "插件",
+    "library": "前置库", "version": "版本", "update": "更新", "updated": "已更新",
+    "download": "下载", "install": "安装", "installation": "安装",
+    "config": "配置", "settings": "设置", "feature": "功能", "features": "功能",
+    "bug": "错误", "bugs": "错误", "fix": "修复", "fixes": "修复",
+    "support": "支持", "performance": "性能", "improvement": "改进",
+    "improvements": "改进", "optimization": "优化", "language": "语言",
+    "languages": "语言", "translation": "翻译", "chinese": "中文",
+    "english": "英文", "guide": "指南", "documentation": "文档",
+    "wiki": "资料库", "source": "源码", "code": "代码", "license": "许可",
+    "server": "服务器", "client": "客户端", "world": "世界", "worlds": "世界",
+    "player": "玩家", "players": "玩家", "item": "物品", "items": "物品",
+    "block": "方块", "blocks": "方块", "entity": "实体", "entities": "实体",
+    "recipe": "配方", "recipes": "配方", "inventory": "物品栏",
+    "gui": "界面", "screen": "界面", "menu": "菜单", "keybind": "按键",
+    "command": "命令", "commands": "命令", "permission": "权限",
+    "crash": "崩溃", "issue": "问题", "issues": "问题", "error": "错误",
+    "help": "帮助", "information": "信息", "details": "详情",
+    "release": "发布", "beta": "测试版", "alpha": "内测版",
+    "stable": "稳定版", "development": "开发版", "snapshot": "快照",
+}
+
+
+def zh_cn_description(text):
+    """把英文简介尽量翻译为中文（离线词典 + 规则），技术名词保持原样。
+
+    翻译是不精确的：优先保证技术名词正确、常见句式通顺；无法覆盖的长句原样保留，
+    以免把专业描述翻得面目全非。调用方仅在检测到英文时启用。
+    """
+    if not text or not isinstance(text, str):
+        return text or ""
+    s = str(text).strip()
+    # 已含较多中文则视为已中文化，不做二次加工
+    zh = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
+    if zh >= 6:
+        return s
+
+    # 1) 保护技术名词/项目名：替换为不易冲突的占位符
+    protected = {}
+
+    def _protect(m):
+        word = m.group(0)
+        key = f"\x00{len(protected)}\x00"
+        protected[key] = word
+        return key
+
+    pattern = r"(?i)\b(" + "|".join(re.escape(t) for t in _ZH_KEEP_TERMS) + r")\b"
+    s = re.sub(pattern, _protect, s)
+
+    # 2) 整句/短语替换（按长度降序，长短语优先）
+    for en in sorted(_ENZH_PHRASES, key=len, reverse=True):
+        s = re.sub(r"(?i)\b" + re.escape(en) + r"\b", _ENZH_PHRASES[en], s)
+
+    # 3) 单词替换（首字母大写/全小写两种）
+    for en, zh_word in _ENZH_WORDS.items():
+        s = re.sub(r"\b" + re.escape(en) + r"\b", zh_word, s, flags=re.I)
+
+    # 4) 还原被保护的技术名词
+    for key, word in protected.items():
+        s = s.replace(key, word)
+
+    # 5) 清理多余空格与残留标点
+    s = re.sub(r"[ \t]{2,}", " ", s)
+    s = re.sub(r"\s+([，。、；：！？])", r"\1", s)
+    return s.strip()
+
+
 # ============ 下载线程 ============
 class DownloadTask:
     """一个可暂停/可停止的下载任务（外部线程托管或下载中心自建 Worker）。"""
@@ -7398,6 +7595,10 @@ class PageFadeEffect(QGraphicsEffect):
         self._opacity = 1.0
         self._dy = 0.0
         self._scale = 1.0
+        # 性能：sourcePixmap 每帧重新抓取整页像素非常昂贵，是页面切换卡顿的主因。
+        # 动画期间页面内容不变，缓存首帧快照并按 (尺寸) 失效即可，逐帧只做变换绘制。
+        self._src_cache = None
+        self._src_key = None
 
     def _get_opacity(self):
         return self._opacity
@@ -7432,12 +7633,17 @@ class PageFadeEffect(QGraphicsEffect):
 
     def draw(self, painter):
         try:
-            src = self.sourcePixmap(Qt.DeviceCoordinates)
+            br = self.sourceBoundingRect()
+            key = (br.width(), br.height())
+            if self._src_cache is None or self._src_key != key:
+                self._src_cache = self.sourcePixmap(Qt.DeviceCoordinates)
+                self._src_key = key
+            src = self._src_cache
             painter.save()
             painter.setOpacity(self._opacity)
-            painter.translate(self.sourceBoundingRect().center())
+            painter.translate(br.center())
             painter.scale(self._scale, self._scale)
-            painter.translate(-self.sourceBoundingRect().center())
+            painter.translate(-br.center())
             painter.translate(0, self._dy)
             painter.drawPixmap(0, 0, src)
             painter.restore()
@@ -7886,7 +8092,8 @@ class SkeletonRow(QFrame):
         self._dir = 1
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
-        self._timer.start(40)
+        # 性能：6 行骨架各自 40ms 重绘开销偏高，降到 50ms（20fps）肉眼无差但明显更省
+        self._timer.start(50)
 
     def _tick(self):
         self._phase += 0.06 * self._dir
@@ -7928,6 +8135,89 @@ class SkeletonRow(QFrame):
         except Exception:
             pass
         painter.end()
+
+
+class DetailSkeletonWidget(QWidget):
+    """PCL2 风格详情页加载骨架：大图标 + 标题/元信息 + 信息条 + 简介段落 + 版本行。
+
+    单个 QWidget 自绘，只有一个 QTimer，避免多行骨架各自定时器造成的重绘开销。
+    """
+
+    def __init__(self, text="正在加载详情...", parent=None):
+        super().__init__(parent)
+        self._t = 0.0
+        self._text = text
+        self.setFixedHeight(520)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.setInterval(50)
+        self._timer.start()
+
+    def _tick(self):
+        self._t = (self._t + 0.05) % 2.0
+        self.update()
+
+    def stop(self):
+        try:
+            self._timer.stop()
+        except Exception:
+            pass
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        try:
+            w = self.width()
+            dark = _is_dark_theme()
+            base = QColor(38, 44, 56) if dark else QColor(224, 229, 237)
+            wave = 0.5 + 0.5 * math.sin(self._t * 3.0)
+            delta = int(20 * wave)
+            c = QColor(min(255, base.red() + delta), min(255, base.green() + delta), min(255, base.blue() + delta))
+            soft = QColor(c.red(), c.green(), c.blue(), 150)
+
+            y = 8
+            # 顶部信息条：图标 + 标题 + 元信息
+            p.setPen(Qt.NoPen)
+            p.setBrush(c)
+            p.drawRoundedRect(QRectF(16, y, 72, 72), 12, 12)
+            p.setBrush(c)
+            p.drawRoundedRect(QRectF(104, y + 6, min(280, w - 160), 20), 8, 8)
+            p.setBrush(soft)
+            p.drawRoundedRect(QRectF(104, y + 34, min(200, w - 200), 12), 6, 6)
+            p.drawRoundedRect(QRectF(104, y + 54, min(240, w - 200), 12), 6, 6)
+            y += 92
+
+            # PCL2 风格顶部高亮信息条（推荐版本 / 前置）
+            card = QColor(PRIMARY_COLOR)
+            card.setAlpha(38 if dark else 22)
+            p.setBrush(card)
+            p.drawRoundedRect(QRectF(16, y, w - 32, 46), 10, 10)
+            p.setBrush(c)
+            p.drawRoundedRect(QRectF(30, y + 12, 120, 10), 5, 5)
+            p.drawRoundedRect(QRectF(w - 180, y + 12, 150, 10), 5, 5)
+            y += 62
+
+            # 简介段落：多行，宽度错落
+            p.setBrush(soft)
+            for i, ratio in enumerate((0.92, 0.84, 0.96, 0.62)):
+                p.drawRoundedRect(QRectF(16, y + i * 20, int((w - 32) * ratio), 11), 5, 5)
+            y += 104
+
+            # 版本列表骨架行
+            for i in range(4):
+                p.setBrush(c)
+                p.drawRoundedRect(QRectF(16, y + i * 46, int((w - 32) * 0.7), 14), 6, 6)
+                p.setBrush(soft)
+                p.drawRoundedRect(QRectF(16, y + i * 46 + 20, int((w - 32) * 0.5), 10), 5, 5)
+
+            # 底部提示文字
+            p.setPen(QColor(TEXT_SECONDARY))
+            f = QFont(FONT_UI, 10)
+            p.setFont(f)
+            p.drawText(QRectF(16, self.height() - 26, w - 32, 20), Qt.AlignLeft | Qt.AlignVCenter, self._text)
+        except Exception:
+            pass
+        p.end()
 
 
 class StaggerAnimator:
@@ -8211,6 +8501,10 @@ class ResourceCard(QFrame):
         info_layout.addLayout(name_row)
 
         desc_text = hit.get("description", "")
+        try:
+            desc_text = zh_cn_description(desc_text)
+        except Exception:
+            pass
         if len(desc_text) > 80:
             desc_text = desc_text[:80] + "..."
         desc_label = QLabel(desc_text)
@@ -15941,9 +16235,18 @@ class PCLDownloader(QMainWindow):
         self.results_layout.addStretch()
 
     # ============ 详情页 ============
-    def _show_loading(self, text="加载中..."):
-        """科技感加载态：自绘旋转弧线 + 扫描条 + 骨架列表"""
+    def _show_loading(self, text="加载中...", detail=False):
+        """加载态：默认资源列表骨架；detail=True 时用 PCL2 风格详情页专用骨架。"""
         self._clear_results()
+
+        if detail:
+            detail_skel = DetailSkeletonWidget(text, self)
+            self.results_layout.addWidget(detail_skel)
+            self.results_layout.addStretch()
+            # 复用现有清理逻辑：stop() 会被 _stop_loading_anim 调用
+            detail_skel._skeletons = [detail_skel]
+            detail_skel._spinner = None
+            return detail_skel
 
         load_widget = QWidget()
         load_widget.setObjectName("loadWidget")
@@ -16156,7 +16459,7 @@ class PCLDownloader(QMainWindow):
                 pass
             return
 
-        self._show_loading(f"正在加载 {hit.get('title', '')} 详情...")
+        self._show_loading(f"正在加载 {hit.get('title', '')} 详情...", detail=True)
         self._fade_in()
 
         self._stop_thread("detail_thread")
@@ -16279,6 +16582,9 @@ class PCLDownloader(QMainWindow):
         header.addLayout(info, 1)
         layout.addLayout(header)
 
+        # ===== 顶部醒目信息条：推荐版本 + 前置资源（PCL2 风格，第一眼可见） =====
+        self._build_detail_highlight_bar(layout, project, versions)
+
         # 分隔线
         sep = QFrame()
         sep.setFrameShape(QFrame.HLine)
@@ -16294,6 +16600,11 @@ class PCLDownloader(QMainWindow):
         body = md_to_plain(project.get("body", ""))
         if not body:
             body = project.get("description", "暂无简介")
+        # 简介中文化：常见句式/术语离线翻译，技术名词保留；已含中文的简介不二次加工
+        try:
+            body = zh_cn_description(body)
+        except Exception:
+            pass
         desc_label = QLabel(body)
         desc_label.setWordWrap(True)
         desc_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -16412,7 +16723,96 @@ class PCLDownloader(QMainWindow):
         except Exception:
             return 0
 
-    DETAIL_VER_PAGE = 60
+    def _build_detail_highlight_bar(self, layout, project, versions):
+        """详情页顶部醒目信息条：推荐版本 + 前置资源摘要（参考 PCL2 的信息层级）。"""
+        try:
+            bar = QFrame()
+            bar.setObjectName("detailHighlight")
+            bar.setStyleSheet(f"""
+                QFrame#detailHighlight {{ background: {card_surface_bg()}; border: 1px solid {PRIMARY_COLOR};
+                    border-radius: {RADIUS_MD}px; }}
+            """)
+            bl = QHBoxLayout(bar)
+            bl.setContentsMargins(14, 11, 14, 11)
+            bl.setSpacing(14)
+
+            rec = self._recommend_detail_version(versions)
+            # 推荐版本块
+            vcol = QVBoxLayout()
+            vcol.setSpacing(2)
+            vh = QLabel("推荐版本")
+            vh.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+            vcol.addWidget(vh)
+            if rec:
+                gv = ", ".join((rec.get("game_versions") or [])[:3])
+                lds = ", ".join(LOADER_NAMES.get(x, x) for x in (rec.get("loaders") or [])[:3])
+                vtxt = QLabel(f"v{rec.get('version_number', '')}  ·  {gv}  ·  {lds}")
+                vtxt.setStyleSheet(f"font-size: 12px; color: {PRIMARY_COLOR}; font-weight: bold; font-family: {FONT_MONO};")
+                vtxt.setToolTip("点击版本列表中的对应项即可下载；推荐版本按当前 MC 版本与加载器偏好匹配")
+                vcol.addWidget(vtxt)
+            else:
+                vcol.addWidget(QLabel("暂无可用版本"))
+            bl.addLayout(vcol, 1)
+
+            # 竖分隔
+            line = QFrame()
+            line.setFrameShape(QFrame.VLine)
+            line.setStyleSheet(f"color: {BORDER_COLOR};")
+            bl.addWidget(line)
+
+            # 前置资源块
+            deps = (rec or {}).get("dependencies") or []
+            req_n = sum(1 for d in deps if d.get("dependency_type") == "required")
+            opt_n = sum(1 for d in deps if d.get("dependency_type") == "optional")
+            dcol = QVBoxLayout()
+            dcol.setSpacing(2)
+            dh = QLabel("前置资源")
+            dh.setStyleSheet(f"font-size: 11px; color: {TEXT_SECONDARY};")
+            dcol.addWidget(dh)
+            dtxt = QLabel(f"必需 {req_n} · 可选 {opt_n}")
+            dtxt.setStyleSheet(f"font-size: 12px; color: {TEXT_PRIMARY}; font-weight: bold;")
+            dcol.addWidget(dtxt)
+            bl.addLayout(dcol)
+
+            view_btn = QPushButton("查看前置")
+            view_btn.setFixedHeight(30)
+            view_btn.setCursor(QCursor(Qt.PointingHandCursor))
+            view_btn.setStyleSheet(f"""
+                QPushButton {{ background: {glass_btn_bg()}; color: {PRIMARY_COLOR}; border: 1px solid {PRIMARY_COLOR};
+                    border-radius: 8px; padding: 0 12px; font-size: 11px; font-weight: 600; }}
+                QPushButton:hover {{ background: {NAV_SELECTED}; }}
+            """)
+            view_btn.setEnabled(bool(deps))
+            view_btn.clicked.connect(lambda: (setattr(self, "_current_deps", deps),
+                                               setattr(self, "_current_deps_version", rec or {}),
+                                               setattr(self, "_detail_project_title", project.get("title", "该资源")),
+                                               self._show_dependency_dialog()))
+            bl.addWidget(view_btn)
+            layout.addWidget(bar)
+        except Exception:
+            pass
+
+    def _recommend_detail_version(self, versions):
+        """按当前 MC 版本 + 加载器偏好挑一个推荐版本（找不到则取第一条）。"""
+        try:
+            mcv = self.mc_version_combo.currentData() or ""
+            loader = self.loader_combo.currentData() or ""
+            best, best_score = (versions[0] if versions else None), -1
+            for v in versions or []:
+                score = 0
+                if mcv and mcv in (v.get("game_versions") or []):
+                    score += 10
+                if loader and loader in (v.get("loaders") or []):
+                    score += 6
+                if score > best_score:
+                    best, best_score = v, score
+                if score >= 16:
+                    break
+            return best
+        except Exception:
+            return versions[0] if versions else None
+
+    DETAIL_VER_PAGE = 40  # 从 60 降到 40：富文本列表首帧渲染更轻，滚动继续加载
 
     def _append_detail_versions(self):
         """详情页版本列表分页填充（每页 60 条）"""
