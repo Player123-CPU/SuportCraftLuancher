@@ -155,7 +155,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
-          if [ ! -d artifacts ] || ! ls artifacts/out-* >/dev/null 2>&1; then
+          if [ "${{ inputs.source_only }}" != "yes" ] && { [ ! -d artifacts ] || ! ls artifacts/out-* >/dev/null 2>&1; }; then
             echo "no built artifacts to publish"
             exit 0
           fi
