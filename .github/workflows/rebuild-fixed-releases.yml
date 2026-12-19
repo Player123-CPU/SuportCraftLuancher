@@ -164,7 +164,7 @@ jobs:
             EXTRA="--legacy-tag v1.26.4_on_publish"
           fi
           if [ "${{ inputs.source_only }}" = "yes" ]; then
-            python3 tools/.ci/publish_assets.py artifacts $EXTRA --source-only
+            python3 tools/assets_publish.py artifacts $EXTRA --source-only
           else
-            python3 tools/.ci/publish_assets.py artifacts $EXTRA
+            python3 tools/assets_publish.py artifacts $EXTRA
           fi
