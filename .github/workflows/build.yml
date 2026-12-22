@@ -131,6 +131,7 @@ jobs:
 
   macos:
     name: macOS App
+    continue-on-error: true
     # macos-latest 当前是 Apple Silicon (arm64)。
     # 需要 Intel 版请改成 macos-13；需要同时出两个架构见下方 matrix 注释。
     runs-on: macos-15
@@ -191,7 +192,8 @@ jobs:
   release:
     name: Publish Release
     needs: [windows, linux, macos]
-    if: startsWith(github.ref, 'refs/tags/v')
+    # macOS runner may be cancelled while queued (no runner acquired); do not block release
+    if: startsWith(github.ref, 'refs/tags/v') && !cancelled()
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -212,14 +214,20 @@ jobs:
           # 版本名资产（保留可追溯性）
           cp artifacts/PCLDownloader-windows/PCLDownloader.exe "release/PCLDownloader-${VER}-windows.exe"
           cp artifacts/PCLDownloader-linux/PCLDownloader-linux "release/PCLDownloader-${VER}-linux"
-          cp artifacts/PCLDownloader-macos/PCLDownloader-macos.zip "release/PCLDownloader-${VER}-macos.zip"
+          if [ -f artifacts/PCLDownloader-macos/PCLDownloader-macos.zip ]; then
+            cp artifacts/PCLDownloader-macos/PCLDownloader-macos.zip "release/PCLDownloader-${VER}-macos.zip"
+          else
+            echo "::warning::macOS artifact missing; release without macOS package"
+          fi
 
           # 固定文件名资产：网页下载 / 自动更新始终是同一路径名，
           # 下载到原目录可直接覆盖旧版，不会因版本号不同而产生一堆副本。
           # Windows 直接叫 PCLDownloader.exe，与程序实际文件名一致，便于同名覆盖。
           cp artifacts/PCLDownloader-windows/PCLDownloader.exe "release/PCLDownloader.exe"
           cp artifacts/PCLDownloader-linux/PCLDownloader-linux "release/PCLDownloader-linux"
-          cp artifacts/PCLDownloader-macos/PCLDownloader-macos.zip "release/PCLDownloader-macos.zip"
+          if [ -f artifacts/PCLDownloader-macos/PCLDownloader-macos.zip ]; then
+            cp artifacts/PCLDownloader-macos/PCLDownloader-macos.zip "release/PCLDownloader-macos.zip"
+          fi
 
           # Linux 直接发布裸 ELF 可执行文件，不再额外打 tar.gz：
           # 自动更新和手动下载都能直接得到可运行文件，避免压缩包解压/路径问题。
