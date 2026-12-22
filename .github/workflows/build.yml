@@ -133,7 +133,7 @@ jobs:
     name: macOS App
     # macos-latest 当前是 Apple Silicon (arm64)。
     # 需要 Intel 版请改成 macos-13；需要同时出两个架构见下方 matrix 注释。
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
