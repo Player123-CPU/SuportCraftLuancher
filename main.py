@@ -69,7 +69,7 @@ if sys.platform == "win32":
 
 # ============ 全局配置 ============
 APP_NAME = "PCL 资源下载器"
-APP_VERSION = "1.37.4"
+APP_VERSION = "1.37.5"
 PRIMARY_COLOR = "#0078D7"
 PRIMARY_HOVER = "#1B85D9"
 PRIMARY_DARK = "#0063B1"
@@ -1896,8 +1896,24 @@ def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=Non
     segments = len(bounds)
 
     lock = threading.Lock()
-    state = {"bytes": 0, "done": 0, "failed": 0, "inflight": 0}
+    state = {"bytes": 0, "done": 0, "failed": 0, "inflight": 0,
+             "last_io": time.time(), "aborted": False}
     t0 = time.time()
+    # 卡死看门狗：分片连接看似有 read timeout，但若代理/源以极慢速度续命（每 20s 滴 1 字节）、
+    # 或某次 TLS/代理握手卡在底层阻塞调用里，iter_content 可能长时间不返回，
+    # as_completed 会一直等那个分片 → 整个更新界面永远停在“正在下载新版本…”。
+    # 主循环每秒检查一次「最后一次收到数据」的时间，超过死线就把 state 标记为 aborted
+    # 并提前放弃本轮：返回 False 保留 .parts，由 fast_download 换源续传。
+    # 注意：卡在底层 recv 的工作线程无法被强杀，这里只做逻辑放弃（不等它），
+    # 该线程会在下一次可读/写或连接超时后自行退出。
+    # 并提前放弃本轮：返回 False 保留 .parts，由 fast_download 换源续传。
+    stall_limit = max(45, min(int(timeout or 60), 90))   # 无任何新字节的最长容忍时间（秒）
+    overall_limit = max(300, int(timeout or 60) * 6)     # 无论是否还有进度，单源总时长上限（秒）
+    try:
+        if float(os.environ.get("PCL_SEG_STALL", "") or 0) > 0:
+            stall_limit = float(os.environ["PCL_SEG_STALL"])
+    except Exception:
+        pass
 
     def _report(force=False):
         if not on_progress:
@@ -1931,9 +1947,14 @@ def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=Non
             with lock:
                 state["bytes"] += want
                 state["done"] += 1
+                state["last_io"] = time.time()
             return True
         with lock:
             state["bytes"] += have
+            state["last_io"] = time.time()
+        return _seg_worker_body(idx, start, end, want, pf, have)
+
+    def _seg_worker_body(idx, start, end, want, pf, have):
         hs = dict(headers or {})
         hs["Range"] = f"bytes={start + have}-{end}"
         # 读间隔超时收敛到 30s：卡死的分片连接尽快释放，交给重试/换源，
@@ -1952,32 +1973,55 @@ def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=Non
                 raise IOError("range ignored: full body on resume")
             with open(pf, "ab") as f:
                 local = 0   # 本地累计，避免每 128KB 抢一次全局锁
-                for chunk in r.iter_content(131072):
-                    if not chunk:
-                        continue
-                    if cancel_check and cancel_check():
+                seg_t0 = time.time()
+                try:
+                    for chunk in r.iter_content(131072):
+                        if not chunk:
+                            continue
+                        if cancel_check and cancel_check():
+                            raise _Cancelled()
+                        if state.get("aborted"):
+                            # 看门狗已判本轮卡死/超时：停止写盘，保留已写部分供下次续传
+                            raise _Cancelled("stalled")
+                        _rate_throttle(len(chunk))
+                        f.write(chunk)
+                        local += len(chunk)
                         with lock:
-                            state["bytes"] += local
-                            state["inflight"] = max(0, state.get("inflight", 0) - local)
-                        raise _Cancelled()
-                    _rate_throttle(len(chunk))
-                    f.write(chunk)
-                    local += len(chunk)
+                            state["inflight"] = state.get("inflight", 0) + len(chunk)
+                            state["last_io"] = time.time()
+                        # 256KB 就把本地累计并入全局并尝试上报（_report 自带 0.25s 节流），
+                        # 旧阈值 1MB 在「小文件/多分片」时（如 6MB 分 8 片每片 768KB）
+                        # 永远达不到，导致下载全程进度不刷新、只能等结束才跳 100%。
+                        if local >= (256 << 10):
+                            with lock:
+                                state["bytes"] += local
+                                state["inflight"] = max(0, state.get("inflight", 0) - local)
+                            local = 0
+                            _report()
+                        # 分片级慢源早退：有其他源时，单片实测吞吐长期低于阈值就放弃本轮换源，
+                        # 不再让慢连接拖满整体（与 _stream_download 的 slow_abort 对齐）。
+                        if low_speed_abort:
+                            seg_el = time.time() - seg_t0
+                            if seg_el >= 8.0:
+                                try:
+                                    got_now = pf.stat().st_size
+                                except OSError:
+                                    got_now = 0
+                                if 0 < got_now < want and got_now / seg_el < low_speed_abort * 0.5:
+                                    raise _Cancelled("slow segment")
+                except BaseException:
+                    # 任何异常（取消/慢源/连接断开/卡死）退出时，把已写入但未并入
+                    # 全局计数的字节结算清楚，避免 inflight 泄漏使进度虚高。
                     with lock:
-                        state["inflight"] = state.get("inflight", 0) + len(chunk)
-                    # 256KB 就把本地累计并入全局并尝试上报（_report 自带 0.25s 节流），
-                    # 旧阈值 1MB 在「小文件/多分片」时（如 6MB 分 8 片每片 768KB）
-                    # 永远达不到，导致下载全程进度不刷新、只能等结束才跳 100%。
-                    if local >= (256 << 10):
-                        with lock:
-                            state["bytes"] += local
-                            state["inflight"] = max(0, state.get("inflight", 0) - local)
-                        local = 0
-                        _report()
+                        state["bytes"] += local
+                        state["inflight"] = max(0, state.get("inflight", 0) - local)
+                        state["last_io"] = time.time()
+                    raise
                 if local:
                     with lock:
                         state["bytes"] += local
                         state["inflight"] = max(0, state.get("inflight", 0) - local)
+                        state["last_io"] = time.time()
         if pf.stat().st_size != want:
             # 分片大小必须与区间严格一致；超长（服务器忽略 Range 的 end 边界）
             # 同样视为坏分片并清理，避免合并后体积错位或污染后续续传。
@@ -1998,11 +2042,31 @@ def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=Non
             # 用 as_completed 而不是 ex.map：map 按提交顺序逐个 yield，
             # 一个慢分片会把其他已完成分片的结果堵在后面，进度条看起来"卡住"；
             # as_completed 谁先完成谁先返回，取消也能更早生效。
-            from concurrent.futures import as_completed
-            for fut in as_completed(futures):
+            from concurrent.futures import as_completed, TimeoutError as _FutTimeout
+            pending = set(futures)
+            while pending and ok:
                 if cancel_check and cancel_check():
                     ok = False
                     break
+                done_set = as_completed(pending, timeout=1.0)
+                try:
+                    fut = next(done_set)
+                except _FutTimeout:
+                    # 1s 内没有分片完成：检查看门狗（是否卡死/超时）后继续等待。
+                    # 注意：所有分片都已完成时绝不会走到这里（as_completed 会立即返回）。
+                    now = time.time()
+                    with lock:
+                        since_io = now - state.get("last_io", t0)
+                        aborted = state.get("aborted", False)
+                    if aborted or since_io > stall_limit or now - t0 > overall_limit:
+                        with lock:
+                            state["aborted"] = True
+                        ok = False
+                        break
+                    continue
+                finally:
+                    done_set.close()
+                pending.discard(fut)
                 try:
                     if not fut.result():
                         ok = False
@@ -2010,9 +2074,42 @@ def _segment_download(url, dest, size, headers=None, timeout=60, on_progress=Non
                     raise
                 except Exception:
                     ok = False
+                if ok:
+                    # 每完成一个分片也刷新一次活跃时间（已完成的跳过不计入 IO）
+                    with lock:
+                        state["last_io"] = time.time()
         finally:
-            # 取消时不再等待剩余分片跑完，直接中断线程池
+            # 取消/卡死/超时不再等待剩余分片跑完，直接中断线程池；
+            # 工作线程会在下一个 chunk 处看到 aborted/cancel 标记退出。
+            with lock:
+                if not ok:
+                    state["aborted"] = True
             ex.shutdown(wait=False, cancel_futures=True)
+            if ok:
+                # 成功路径：等所有工作线程真正退出（它们已完成，几乎无等待），
+                # 确保 .parts 不会再被后台线程写入后才合并/删除。
+                try:
+                    for _f in futures:
+                        _f.result(timeout=5)
+                except Exception:
+                    pass
+            else:
+                # 失败路径：等少量时间让在跑的分片看到 aborted 后收尾退出
+                # （通常一个 chunk 内就会退出；僵死线程最多等 3s 后放弃等待）。
+                try:
+                    _wait_end = time.time() + 3.0
+                    for _f in futures:
+                        _left = _wait_end - time.time()
+                        if _left <= 0:
+                            break
+                        try:
+                            _f.result(timeout=_left)
+                        except _FutTimeout:
+                            break
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
     except _Cancelled:
         raise
     except Exception:
